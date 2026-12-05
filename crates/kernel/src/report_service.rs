@@ -2,7 +2,7 @@
 //! Adapters select model policy; this service owns evidence probing and coverage.
 
 use std::future::Future;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use traits::{
     AnswerProvider, ReportConfig, ReportError, ReportMode, ReportOutcome, ReportOutput,
@@ -98,7 +98,24 @@ where
         cancel,
     )
     .await
-    .map_err(|_| {
+    .map_err(|e| {
+        if cancel.load(Ordering::Relaxed) {
+            tracing::info!(
+                range = ?request.range,
+                start = request.start,
+                end = request.end,
+                error = %e,
+                "report generation cancelled"
+            );
+        } else {
+            tracing::warn!(
+                range = ?request.range,
+                start = request.start,
+                end = request.end,
+                error = %e,
+                "report generation failed"
+            );
+        }
         error(
             "GENERATION_FAILED",
             "Report generation failed or was cancelled; retry after checking the local model.",
@@ -108,6 +125,14 @@ where
     // truthfully claim NO_DATA, and blank model prose must not become a successful note.
     if (coverage_requested && output.mode == ReportMode::Empty) || output.markdown.trim().is_empty()
     {
+        tracing::warn!(
+            range = ?request.range,
+            start = request.start,
+            end = request.end,
+            mode = ?output.mode,
+            markdown_blank = output.markdown.trim().is_empty(),
+            "report generation produced no usable text despite captured evidence"
+        );
         return Err(error(
             "GENERATION_FAILED",
             "Report generation produced no usable text despite captured evidence; check the local model or retry.",
@@ -277,7 +302,24 @@ where
         cancel,
     )
     .await
-    .map_err(|_| {
+    .map_err(|e| {
+        if cancel.load(Ordering::Relaxed) {
+            tracing::info!(
+                start = request.start,
+                end = request.end,
+                daily_runs = consumed.len(),
+                error = %e,
+                "weekly synthesis cancelled"
+            );
+        } else {
+            tracing::warn!(
+                start = request.start,
+                end = request.end,
+                daily_runs = consumed.len(),
+                error = %e,
+                "weekly synthesis failed"
+            );
+        }
         error(
             "GENERATION_FAILED",
             "Weekly synthesis failed or was cancelled; retry after checking the local model.",
@@ -286,6 +328,14 @@ where
     // Saved dailies were found: an empty generation cannot truthfully claim NO_DATA and
     // blank prose must not become a successful note.
     if output.mode == ReportMode::Empty || output.markdown.trim().is_empty() {
+        tracing::warn!(
+            start = request.start,
+            end = request.end,
+            daily_runs = consumed.len(),
+            mode = ?output.mode,
+            markdown_blank = output.markdown.trim().is_empty(),
+            "weekly synthesis produced no usable text despite saved daily reports"
+        );
         return Err(error(
             "GENERATION_FAILED",
             "Weekly synthesis produced no usable text despite saved daily reports; check the local model or retry.",

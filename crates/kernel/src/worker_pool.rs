@@ -73,6 +73,15 @@ fn backoff_ms(attempts: i64) -> i64 {
         .min(BACKOFF_CAP_MS)
 }
 
+/// Whether failing this claimed job with a retry time dead-letters it instead of
+/// requeueing it. Mirrors the queue's own rule in `fail_job` (`03 §5`: a failed attempt
+/// always counts, and the job returns to `pending` only while `attempts + 1 <
+/// max_attempts`), read from the counters the claim returned. It only selects the log
+/// level of the failure; the queue alone decides the job's state.
+fn retry_exhausts_attempts(job: &Job) -> bool {
+    job.attempts.saturating_add(1) >= job.max_attempts
+}
+
 /// What to do with a job after running its provider. Shared with the work-graph job
 /// modules (`03 §7h.7`) and the insights generator (`03 §7j.3`, which re-exports it), so
 /// every producer lane names the same three outcomes the pool maps onto the queue. `Debug`
@@ -437,13 +446,39 @@ async fn process_job_with_providers(
             Ok(completion_info(job_id, kind, frame_id, changed_data))
         }
         Outcome::DeadLetter(err) => {
-            tracing::warn!(job = job.id, error = %err, "job dead-lettered");
+            tracing::error!(
+                job = job.id,
+                kind = ?kind,
+                attempt = job.attempts + 1,
+                max_attempts = job.max_attempts,
+                error = %err,
+                "job dead-lettered: unrecoverable failure"
+            );
             store.fail_job(job.id, &err, None).await?;
             Ok(None)
         }
         Outcome::Retry(err) => {
             let retry_at = now_ms() + backoff_ms(job.attempts);
-            tracing::debug!(job = job.id, error = %err, retry_at, "job retry scheduled");
+            if retry_exhausts_attempts(&job) {
+                tracing::error!(
+                    job = job.id,
+                    kind = ?kind,
+                    attempt = job.attempts + 1,
+                    max_attempts = job.max_attempts,
+                    error = %err,
+                    "job dead-lettered: attempts exhausted"
+                );
+            } else {
+                tracing::warn!(
+                    job = job.id,
+                    kind = ?kind,
+                    attempt = job.attempts + 1,
+                    max_attempts = job.max_attempts,
+                    error = %err,
+                    retry_at,
+                    "job failed; retry scheduled"
+                );
+            }
             store.fail_job(job.id, &err, Some(retry_at)).await?;
             Ok(None)
         }
@@ -934,6 +969,53 @@ mod tests {
                 assert_eq!(completed.job_id, 9);
             }
             other => panic!("expected a job_completed event, got {other:?}"),
+        }
+    }
+
+    /// The retry arm decides its log level (retry `warn` vs. final-failure `error`) from the
+    /// claimed job's counters, so that prediction has to agree with what the queue then does
+    /// with the same `fail_job(.., Some(retry_at))` call, on every attempt up to the last.
+    #[tokio::test]
+    async fn retry_exhaustion_prediction_matches_the_queue_dead_letter_rule() {
+        for max_attempts in 1..=4_i64 {
+            let store = test_store();
+            store
+                .enqueue_job(NewJob {
+                    kind: JobKind::GraphBackfill,
+                    frame_id: None,
+                    priority: 0,
+                    max_attempts,
+                    not_before: 0,
+                })
+                .await
+                .expect("enqueue");
+            let mut failures = 0_i64;
+            loop {
+                let job = store
+                    .claim_jobs(&[JobKind::GraphBackfill], 1, i64::MAX)
+                    .await
+                    .expect("claim")
+                    .pop()
+                    .expect("a job that is not dead is reclaimable");
+                let predicted_dead = retry_exhausts_attempts(&job);
+                store
+                    .fail_job(job.id, "boom", Some(1))
+                    .await
+                    .expect("fail_job");
+                failures += 1;
+                let dead = store.job_stats().await.expect("stats").dead == 1;
+                assert_eq!(
+                    predicted_dead, dead,
+                    "max_attempts={max_attempts}, failure #{failures}"
+                );
+                if dead {
+                    break;
+                }
+            }
+            assert_eq!(
+                failures, max_attempts,
+                "the queue dead-letters on exactly the last allowed attempt"
+            );
         }
     }
 }

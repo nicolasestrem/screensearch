@@ -241,7 +241,7 @@ pub async fn run_insight_generate(store: &Arc<dyn Store>, now_ms: i64) -> Outcom
         }
     }
 
-    tracing::debug!(inserted, "insight generation pass complete");
+    tracing::info!(inserted, "insight generation pass complete");
     Outcome::Complete {
         changed_data: inserted > 0,
     }
@@ -803,6 +803,7 @@ pub(crate) fn spawn(
     let (stop_tx, stop_rx) = watch::channel(false);
     let join = tokio::spawn(async move {
         let mut stop = stop_rx;
+        let mut state = TickState::default();
         // Idle by construction: wait a full tick before the first check, so starting the
         // producer never races a just-started app (or a test) with an immediate pass.
         loop {
@@ -814,7 +815,7 @@ pub(crate) fn spawn(
             if *stop.borrow() {
                 break;
             }
-            tick(store.as_ref(), &throttle_level, &idle).await;
+            tick(store.as_ref(), &throttle_level, &idle, &mut state).await;
         }
     });
     SchedulerHandle {
@@ -823,22 +824,46 @@ pub(crate) fn spawn(
     }
 }
 
+/// Kernel-local producer memory, mirroring [`crate::graph_scheduler`]'s normalization guard.
+/// Nothing here is persisted: a restart begins a fresh idle episode.
+#[derive(Debug, Default)]
+pub(crate) struct TickState {
+    /// Whether the current idle episode has already enqueued its generation pass.
+    enqueued_this_idle_episode: bool,
+}
+
 /// One producer iteration: paused by the enrichment throttle, only while the machine is idle,
-/// and with one queued pass at a time. Infallible by contract — every read error is logged and
-/// the next tick retries.
-pub(crate) async fn tick(store: &dyn Store, throttle_level: &AtomicU8, idle: &IdleSlot) {
+/// with one queued pass at a time and one timer pass per idle episode (a pass replaces every
+/// row, so repeating it on every tick of one unattended stretch is pure cost). Infallible by
+/// contract — every read error is logged and the next tick retries.
+pub(crate) async fn tick(
+    store: &dyn Store,
+    throttle_level: &AtomicU8,
+    idle: &IdleSlot,
+    state: &mut TickState,
+) {
+    // The idle reading comes first so a busy tick always ends the episode, even while the
+    // throttle pauses the producer.
+    let machine_idle = idle_ready(idle);
+    if !machine_idle {
+        state.enqueued_this_idle_episode = false;
+    }
     let level = throttle_level.load(Ordering::Relaxed);
     if level >= 1 {
         tracing::debug!(level, "insights are behind: enrichment throttle active");
         return;
     }
-    if !idle_ready(idle) {
+    if !machine_idle || state.enqueued_this_idle_episode {
         return;
     }
     if !pass_ready(store).await {
         return;
     }
-    enqueue(store).await;
+    // Only a pass this timer enqueued spends the episode: a failed enqueue, or a pass that
+    // was already queued, leaves the next idle tick free to try again.
+    if enqueue(store).await {
+        state.enqueued_this_idle_episode = true;
+    }
 }
 
 /// On-demand producer for [`crate::Kernel::request_insights_generation`] (P9's "regenerate
@@ -1732,9 +1757,16 @@ mod tests {
     async fn insights_scheduler_enqueues_one_pass_when_idle_and_throttled_gate_holds() {
         let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
         let throttle = AtomicU8::new(0);
+        let mut state = TickState::default();
 
         // Not idle: nothing is enqueued.
-        tick(store.as_ref(), &throttle, &idle_slot(Some(IDLE_MS - 1))).await;
+        tick(
+            store.as_ref(),
+            &throttle,
+            &idle_slot(Some(IDLE_MS - 1)),
+            &mut state,
+        )
+        .await;
         assert_eq!(
             store
                 .pending_jobs_of_kind(JobKind::InsightGenerate)
@@ -1745,7 +1777,7 @@ mod tests {
         );
 
         // No idle source attached: unknown is treated as busy.
-        tick(store.as_ref(), &throttle, &idle_slot(None)).await;
+        tick(store.as_ref(), &throttle, &idle_slot(None), &mut state).await;
         assert_eq!(
             store
                 .pending_jobs_of_kind(JobKind::InsightGenerate)
@@ -1755,7 +1787,13 @@ mod tests {
         );
 
         // Idle exactly at the dwell: one pass is enqueued.
-        tick(store.as_ref(), &throttle, &idle_slot(Some(IDLE_MS))).await;
+        tick(
+            store.as_ref(),
+            &throttle,
+            &idle_slot(Some(IDLE_MS)),
+            &mut state,
+        )
+        .await;
         assert_eq!(
             store
                 .pending_jobs_of_kind(JobKind::InsightGenerate)
@@ -1766,7 +1804,13 @@ mod tests {
         );
 
         // A second tick must not stack a redundant pass.
-        tick(store.as_ref(), &throttle, &idle_slot(Some(u64::MAX))).await;
+        tick(
+            store.as_ref(),
+            &throttle,
+            &idle_slot(Some(u64::MAX)),
+            &mut state,
+        )
+        .await;
         assert_eq!(
             store
                 .pending_jobs_of_kind(JobKind::InsightGenerate)
@@ -1785,7 +1829,13 @@ mod tests {
         store.complete_job(jobs[0].id).await.unwrap();
 
         throttle.store(1, Ordering::Relaxed);
-        tick(store.as_ref(), &throttle, &idle_slot(Some(u64::MAX))).await;
+        tick(
+            store.as_ref(),
+            &throttle,
+            &idle_slot(Some(u64::MAX)),
+            &mut state,
+        )
+        .await;
         assert_eq!(
             store
                 .pending_jobs_of_kind(JobKind::InsightGenerate)
@@ -1793,6 +1843,113 @@ mod tests {
                 .unwrap(),
             0,
             "the enrichment throttle pauses the insights producer"
+        );
+    }
+
+    /// Claims and completes the one queued pass, the way the worker pool would.
+    async fn drain_one_pass(store: &dyn Store) {
+        let jobs = store
+            .claim_jobs(&[JobKind::InsightGenerate], 1, NOW)
+            .await
+            .unwrap();
+        assert_eq!(jobs.len(), 1, "exactly one pass is queued");
+        store.complete_job(jobs[0].id).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn insights_scheduler_enqueues_one_pass_per_idle_episode() {
+        let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+        let throttle = AtomicU8::new(0);
+        let mut state = TickState::default();
+        let pending = || async {
+            store
+                .pending_jobs_of_kind(JobKind::InsightGenerate)
+                .await
+                .unwrap()
+        };
+
+        // First idle tick of the episode: one pass.
+        let idle = idle_slot(Some(IDLE_MS));
+        tick(store.as_ref(), &throttle, &idle, &mut state).await;
+        assert_eq!(pending().await, 1, "the idle episode enqueues its pass");
+        drain_one_pass(store.as_ref()).await;
+
+        // The machine stays idle and the queue is empty again: the pending guard alone
+        // would let every following tick enqueue another full pass.
+        for _ in 0..3 {
+            tick(store.as_ref(), &throttle, &idle, &mut state).await;
+            assert_eq!(
+                pending().await,
+                0,
+                "one idle episode enqueues exactly one pass"
+            );
+        }
+
+        // User input ends the episode; nothing is enqueued while the machine is busy.
+        tick(
+            store.as_ref(),
+            &throttle,
+            &idle_slot(Some(IDLE_MS - 1)),
+            &mut state,
+        )
+        .await;
+        assert_eq!(pending().await, 0);
+
+        // A new idle episode enqueues again, once.
+        tick(store.as_ref(), &throttle, &idle, &mut state).await;
+        assert_eq!(pending().await, 1, "a new idle episode enqueues a new pass");
+        drain_one_pass(store.as_ref()).await;
+        tick(store.as_ref(), &throttle, &idle, &mut state).await;
+        assert_eq!(pending().await, 0);
+    }
+
+    #[tokio::test]
+    async fn insights_idle_episode_ends_even_while_the_throttle_pauses_the_producer() {
+        let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+        let throttle = AtomicU8::new(0);
+        let mut state = TickState::default();
+        let idle = idle_slot(Some(IDLE_MS));
+
+        tick(store.as_ref(), &throttle, &idle, &mut state).await;
+        drain_one_pass(store.as_ref()).await;
+
+        // The episode ends while the throttle is active: the busy tick is still observed.
+        throttle.store(1, Ordering::Relaxed);
+        tick(store.as_ref(), &throttle, &idle_slot(Some(0)), &mut state).await;
+        throttle.store(0, Ordering::Relaxed);
+
+        tick(store.as_ref(), &throttle, &idle, &mut state).await;
+        assert_eq!(
+            store
+                .pending_jobs_of_kind(JobKind::InsightGenerate)
+                .await
+                .unwrap(),
+            1,
+            "the idle episode after a throttled busy period is a new one"
+        );
+    }
+
+    #[tokio::test]
+    async fn insights_failed_enqueue_precondition_does_not_spend_the_idle_episode() {
+        let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().expect("store"));
+        let throttle = AtomicU8::new(0);
+        let mut state = TickState::default();
+        let idle = idle_slot(Some(IDLE_MS));
+
+        // An on-demand pass is already queued when the episode starts: the timer enqueues
+        // nothing, so the episode has not had its pass yet.
+        enqueue_on_demand(store.as_ref()).await;
+        tick(store.as_ref(), &throttle, &idle, &mut state).await;
+        drain_one_pass(store.as_ref()).await;
+
+        tick(store.as_ref(), &throttle, &idle, &mut state).await;
+        assert_eq!(
+            store
+                .pending_jobs_of_kind(JobKind::InsightGenerate)
+                .await
+                .unwrap(),
+            1,
+            "only a pass the timer itself enqueued spends the idle episode"
         );
     }
 
