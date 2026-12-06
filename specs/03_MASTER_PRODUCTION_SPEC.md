@@ -587,7 +587,7 @@ by the baseline rule (0.4.5 D2): v14 is created whole, and this step survives on
   1. **On-demand** — a UI command for a frame or a time range.
   2. **Timer** — a scheduler enqueues up to *N* untagged frames every *interval*.
   3. **Idle** — when the OS reports user-idle ≥ threshold.
-- **Priority ladder (amended 2026-12, `06` #161).** Job priorities are named kernel constants, never settings: `PRIO_EMBED_TEXT = 20` > `PRIO_VISION_ONDEMAND = 10` (single frame and range) > `0` (timer/idle `vision_tag`, every `graph_*`, `session_embed`, `insight_generate`, `session_summarize`). A fresh frame becomes searchable before any vision backlog, including an explicit range request, is serviced. Equal priorities claim in `id` order.
+- **Priority ladder (amended 2026-12, `06` #161).** Job priorities are named kernel constants, never settings: `PRIO_EMBED_TEXT = 20` > `PRIO_VISION_ONDEMAND = 10` (single frame and range) > `0` (timer/idle `vision_tag`, every `graph_*`, `session_embed`, `insight_generate`, `session_summarize`). A fresh frame becomes searchable before any vision backlog, including an explicit range request, is serviced. Equal priorities claim in `id` order, except `session_summarize`, which is claimed only in a second step when no other kind is claimable (`§7e`; amended 2026-12-07, maintainer ruling).
 - **Default budget.** Idle drain is on by default (`enrich.vision_idle_enabled = true`) and a timer/idle tick enqueues up to `enrich.vision_batch_size = 200` frames. Idle is still one of the three triggers above, so vision is never enqueued per frame (no real-time vision).
 
 **Workers**
@@ -674,6 +674,11 @@ by the baseline rule (0.4.5 D2): v14 is created whole, and this step survives on
 ## 6. Inference sidecar — protocol & lifecycle (hard requirements)
 
 **Process:** one `llama-server` child, OpenAI-compatible HTTP on `127.0.0.1:<ephemeral>`.
+**Prompt cache (amended 2026-12-07, U7).** The vision lane launches with `--cache-ram 0` when the
+binary's `--help` lists `--cache-ram`: every vision request is an independent screenshot, so the
+host-RAM prompt cache is never reused, and with llama.cpp's default (8192 MiB) the process grew about
+165 MB per request until `sidecar.recycle_rss_mb` cut it (measured on build 12629). The answer lane
+keeps the default. The recycle valve stays as the backstop.
 **Model-agnostic, tiered:** the `ModelSupervisor` is given a `ModelSpec { lane, tier, gguf_path,
 mmproj_path?, ngl }` and starts the server for it. Switching lane/tier that needs a different model
 stops and restarts with the new GGUF (vision needs `--mmproj`; answer does not).
@@ -1131,8 +1136,10 @@ heuristic — zero model calls. Intelligence is generated **on demand**:
   summaries never interleave with a vision drain); and no relief cooldown is active (A161), so a summary
   job cannot reload the model right after relief released it.
 - **Execution-time exclusion with vision.** The enqueue-time checks above only keep the producer quiet;
-  the worker pool's claim gate (`worker_pool.rs` claim kinds, where the throttle gate already lives)
-  enforces the ordering when jobs run, because workers claim independently and `vision_scheduler`
+  the worker pool's claim gate enforces the ordering when jobs run: a `session_summarize` job is
+  claimed only in a second claim step, under the pool's claim lock, when no other kind is claimable,
+  and only that step reads the pending/running `vision_tag` count (amended 2026-12-07, maintainer
+  ruling), because workers claim independently and `vision_scheduler`
   (timer, idle) and on-demand requests enqueue `vision_tag` at any time. A `session_summarize` job is
   claimable only while no `vision_tag` job is pending or running. A `vision_tag` job is not claimable
   while a `session_summarize` job is running; it waits for that one job (bounded: `SUMMARY_BATCH`
@@ -1918,7 +1925,7 @@ Obsidian folder settings (`memory.*`, owned by those sections and not counted in
 | `privacy.excluded_apps` | `["1Password","KeePass","Bitwarden"]` | UI | Privacy | Skip the frame when the foreground app matches. |
 | `privacy.pause_on_lock` | `true` | UI | Privacy | Pause capture while the session is locked. |
 | `reports.daily_top_k` | `40` | UI | Intelligence | Per-period sampled-frame target (one local day = one period); clamp 1..=1000; never capped by `reports.weekly_top_k` for a single-period window (`§8b`). |
-| `reports.first_token_timeout_secs` | `120` | file-only | advanced.toml | Clamp 10..=600; a report pass with no response data (headers or the first SSE piece, reasoning or content) this long after dispatch fails and is retried once (`§8b`). Ask is unaffected. |
+| `reports.first_token_timeout_secs` | `120` | file-only | advanced.toml | Clamp 10..=600; a report pass with no SSE piece (reasoning or content; response headers alone do not count) this long after dispatch fails and is retried once (`§8b`). Ask is unaffected. |
 | `reports.map_reduce_min_frames` | `20` | file-only | advanced.toml | Frame count above which a range uses map-reduce (`§8b`); set at the worst-case single-pass fit so frames are batched, not dropped, before the 8192 answer context overflows: ~400 tok/frame × 20 ≈ 8192. |
 | `reports.reply_budget` | `2048` | file-only | advanced.toml | Clamp 256..=8192; per-pass reply reservation for every report pass (`§8b`), replacing the former hardcoded `REPORT_REPLY_BUDGET`; the effective value is capped at half the answer context (`effective_reply_budget`). |
 | `reports.run_deadline_secs` | `3600` | file-only | advanced.toml | Clamp 600..=21600; a daily or weekly run not finished this long after its claim settles FAILED/`GENERATION_FAILED` with a deadline message (`§8b`). Per attempt, not persisted. |
@@ -2051,11 +2058,13 @@ for that increment.
     sidecar spawn) contains `<think>`. A template without `<think>`, or a failed probe, gets no
     prefill. Ask, graph normalization and session summaries never get it. Server-wide reasoning
     flags stay unset because Ask shares the sidecar.
-  - *Bounds.* A report pass fails when no response data (headers or the first SSE piece,
-    reasoning or content) arrives within `reports.first_token_timeout_secs` of dispatch; the
-    existing inter-chunk idle bound applies afterwards. A daily or weekly run not finished within
-    `reports.run_deadline_secs` of its claim sets cancellation and settles
-    FAILED/`GENERATION_FAILED` with a deadline message. The deadline is per attempt and is not
+  - *Bounds.* A report pass fails when no SSE piece (reasoning or content) arrives within
+    `reports.first_token_timeout_secs` of dispatch; response headers alone do not satisfy the
+    bound, because the server sends them before it processes the prompt. The existing
+    inter-chunk idle bound applies afterwards. A daily or weekly run not finished within
+    `reports.run_deadline_secs` of its claim stops its generation (a deadline signal distinct
+    from shutdown cancellation) and settles FAILED/`GENERATION_FAILED` with a deadline message;
+    it is never requeued (amended 2026-12-07: maintainer ruling). The deadline is per attempt and is not
     persisted. No new error code.
 - **Honest framing:** "retrieve up to N, summarize what fits" — not a guarantee that all N frames
   are read. Empty / no-evidence ranges produce honest output (no fabrication), consistent with the

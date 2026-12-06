@@ -21,7 +21,7 @@ use traits::{FlashAttnSetting, KvCacheType, SidecarState, SidecarStatus};
 use crate::client::SidecarClient;
 use crate::flags::{FlashAttnKind, SidecarCaps};
 use crate::job_object::JobObject;
-use crate::models::ModelSpec;
+use crate::models::{ModelLane, ModelSpec};
 use crate::process;
 
 /// How often the idle-evictor wakes to check the model's idle time.
@@ -867,6 +867,15 @@ fn build_args(spec: &ModelSpec, port: u16, caps: &SidecarCaps) -> Vec<String> {
     }
     let flash = push_flash_attn(&mut args, caps.flash_attn_kind, spec.flash_attn);
     push_kv_cache(&mut args, caps, spec.kv_cache_type, flash);
+    // The vision lane turns off llama-server's host-RAM prompt cache (`03 §6`, amended
+    // 2026-12, U7): every vision request is an independent screenshot, so cached prompts are
+    // never reused, and with the default (8 GiB) the process grew about 165 MB per request
+    // until the recycle valve cut it. The answer lane keeps the default: Ask follow-ups can
+    // reuse the cache. Emitted only when the binary advertises the flag.
+    if spec.lane == ModelLane::Vision && caps.cache_ram {
+        args.push("--cache-ram".to_string());
+        args.push("0".to_string());
+    }
     args
 }
 
@@ -992,7 +1001,7 @@ fn free_port() -> Result<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{ModelLane, ModelTier};
+    use crate::models::ModelTier;
     use std::future::Future;
     use std::task::Context as TaskContext;
     use traits::BackfillControl;
@@ -1025,6 +1034,7 @@ mod tests {
             cache_type_k: true,
             cache_type_v: true,
             flash_attn_kind: FlashAttnKind::EnumOnOffAuto,
+            cache_ram: true,
         }
     }
 
@@ -1462,6 +1472,36 @@ mod tests {
         let mut fa = base.clone();
         fa.flash_attn = FlashAttnSetting::Off;
         assert!(needs_restart(&base, &fa), "flash_attn change → restart");
+    }
+
+    #[test]
+    fn vision_lane_disables_the_host_ram_prompt_cache() {
+        let vision = build_args(
+            &spec(r"C:\m\v.gguf", Some(r"C:\m\mmproj.gguf")),
+            8080,
+            &caps_full(),
+        );
+        assert_eq!(value_after(&vision, "--cache-ram"), Some("0"));
+
+        let answer = build_args(&spec(r"C:\m\a.gguf", None), 8080, &caps_full());
+        assert!(
+            !answer.iter().any(|a| a == "--cache-ram"),
+            "the answer lane keeps llama-server's default prompt cache"
+        );
+
+        let old_binary = SidecarCaps {
+            cache_ram: false,
+            ..caps_full()
+        };
+        let vision_old = build_args(
+            &spec(r"C:\m\v.gguf", Some(r"C:\m\mmproj.gguf")),
+            8080,
+            &old_binary,
+        );
+        assert!(
+            !vision_old.iter().any(|a| a == "--cache-ram"),
+            "never emitted when the binary does not advertise it"
+        );
     }
 
     #[test]
