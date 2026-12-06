@@ -38,9 +38,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{anyhow, Result};
 use traits::{
-    AnswerOpts, AnswerProvider, Insight, InsightFilter, InsightPayload, OpenLoopSource,
-    ReportConfig, ReportMode, ReportOutcome, ReportOutput, ReportRange, ReportRun, RetrievedChunk,
-    SearchHit, SearchQuery, SegmenterFrame, Store, TimeRange, TimelineBucket,
+    effective_reply_budget, is_first_data_timeout, report_pass_reserve, AnswerProvider, Insight,
+    InsightFilter, InsightPayload, OpenLoopSource, ReportConfig, ReportMode, ReportOutcome,
+    ReportOutput, ReportPassOpts, ReportRange, ReportRun, RetrievedChunk, SearchHit, SearchQuery,
+    SegmenterFrame, Store, TimeRange, TimelineBucket,
 };
 
 const DAY_MS: i64 = 86_400_000;
@@ -85,8 +86,6 @@ const INSIGHTS_CONTEXT_TOKEN_BUDGET: usize = 1_200;
 /// only — the inference crate's `build_summary_messages` is the hard bound that actually
 /// prevents an overflowing prompt.
 const REPORT_CTX_TOKENS: usize = 8192;
-const REPORT_TEMPLATE_OVERHEAD: usize = 96;
-const REPORT_ID_FRAMING: usize = 6;
 
 /// MAP step: summarize one slice (period / batch) into a terse paragraph.
 const MAP_SYSTEM_PROMPT: &str = "You summarize one slice of the user's screen activity \
@@ -115,6 +114,7 @@ than inventing activity.";
 pub type ReportProgress<'a> = dyn Fn(&str, u32, u32) + Send + Sync + 'a;
 
 /// One slice of work fed to the MAP step: a human label plus its content chunks.
+#[derive(Clone)]
 struct Group {
     label: String,
     chunks: Vec<RetrievedChunk>,
@@ -229,10 +229,6 @@ async fn generate_report_scoped(
         prompt
     };
     let prompt = prompt.map(str::trim).filter(|p| !p.is_empty());
-    let opts = AnswerOpts {
-        thinking: false,
-        max_tokens: cfg.reply_budget,
-    };
     // Budget the batch/reduce planning against the provider's *actual* answer-lane context
     // window — the user can lower `sidecar.ctx_size`, and assuming a larger window would let
     // the planner pack summaries the sidecar then silently truncates. Falls back to the
@@ -241,9 +237,28 @@ async fn generate_report_scoped(
         .answer_context_budget()
         .map(|c| c as usize)
         .unwrap_or(REPORT_CTX_TOKENS);
+    let budget = PassBudget::new(&cfg, ctx_tokens);
+
+    // --- Insights in window (P8 reports seam, `03 §8b`/`§8e`, 0.4.5 D12) ---
+    // Additive context for a window report: typed, evidenced statements already derived for
+    // `[start, end)`, rendered without a model call. A session recap keeps its own scope (the
+    // named session's frames) and gets no window block; a failed read, zero insights or an
+    // unrenderable payload leave the framing byte-for-byte unchanged. Rendered before
+    // planning because the final pass reserves its cost (`03 §8b`).
+    let insights_block = if matches!(scope, CoverageScope::TimeRange) {
+        insights_context_for_window(store, start, end).await
+    } else {
+        String::new()
+    };
+    let final_prompt = instruction_with_insights(
+        final_instruction(range, prompt, start, end),
+        &insights_block,
+    );
 
     // --- Grouping: relevance batches (prompt) vs coverage grid (time) ---
-    let (groups, periods_total, total_in_range) = if let Some(p) = prompt {
+    // `search_cap_hit` is the relevance path's only truncation signal (`03 §8c` Coverage
+    // outcome): more relevant frames likely existed beyond the search cap.
+    let (periods, periods_total, search_cap_hit, coverage) = if let Some(p) = prompt {
         let hits = store
             .hybrid_search(&SearchQuery {
                 text: p.to_string(),
@@ -254,7 +269,8 @@ async fn generate_report_scoped(
             .await?;
         let retrieved = hits.len() as u64;
         let chunks = hydrate_hits(store, hits).await?;
-        let batches = split_chunks_into_batches(chunks, cfg.reply_budget, ctx_tokens);
+        let per_batch = budget.map_content_budget(&map_instruction("part 9999", "range"));
+        let batches = split_chunks_into_batches(chunks, per_batch);
         let groups: Vec<Group> = batches
             .into_iter()
             .enumerate()
@@ -264,7 +280,12 @@ async fn generate_report_scoped(
             })
             .collect();
         let periods_total = groups.len() as u32;
-        (groups, periods_total, retrieved)
+        (
+            groups,
+            periods_total,
+            retrieved >= u64::from(cfg.weekly_top_k),
+            false,
+        )
     } else {
         // Coverage grid: legacy Daily/Weekly/Custom (and any window without a saved
         // zone) keep the uniform UTC grid. A durable memory report that carries its
@@ -303,7 +324,6 @@ async fn generate_report_scoped(
                 (buckets, grid, false)
             }
         };
-        let total_in_range: u64 = buckets.iter().map(|b| u64::from(b.count)).sum();
         let counts: Vec<u32> = buckets.iter().map(|b| b.count).collect();
         let quotas = plan_depth(&counts, cfg.daily_top_k, cfg.weekly_top_k);
         // Sample each active period's frames (one windowed query per period — inherent to
@@ -364,40 +384,30 @@ async fn generate_report_scoped(
                 });
             }
         }
-        (groups, periods_total, total_in_range)
+        (groups, periods_total, false, true)
     };
 
-    let frames_sampled: usize = groups.iter().map(|g| g.chunks.len()).sum();
+    // --- Thinning to the pass budget (`03 §8b` Sampling depth) ---
+    // After hydration and before any model call: a coverage sample whose planned map +
+    // reduce + final passes exceed `MAX_REPORT_PASSES` is thinned evenly per period (never
+    // below `MIN_FRAMES_PER_PERIOD`). The thinned sample is the sample — sampling, never
+    // truncation.
+    let periods = if coverage {
+        let min_frames = cfg.map_reduce_min_frames as usize;
+        thin_to_pass_budget(periods, |candidate| {
+            let groups = split_groups_to_fit(candidate.to_vec(), budget, "range");
+            let frames: usize = candidate.iter().map(|g| g.chunks.len()).sum();
+            let collapse = collapses(&groups, frames, min_frames, budget, &final_prompt);
+            planned_passes(groups.len(), 0, collapse)
+        })
+    } else {
+        periods
+    };
+
+    let frames_sampled: usize = periods.iter().map(|g| g.chunks.len()).sum();
     if frames_sampled == 0 {
         return Ok(empty_output(periods_total));
     }
-    // "Trimmed to fit" means evidence was left unsummarized, not merely filtered.
-    // - Coverage path: `total_in_range` is the real in-range frame count, so a sample
-    //   below it genuinely dropped frames.
-    // - Relevance path: `total_in_range` is the *pre-hydration* hit count; `hydrate_hits`
-    //   drops empty-text hits (no evidence), so `frames_sampled < total_in_range` fires
-    //   even when nothing useful was lost. The honest signal there is "did we hit the
-    //   search cap?" — i.e. more relevant frames likely existed beyond what we asked for.
-    let mut truncated = if prompt.is_some() {
-        total_in_range >= cfg.weekly_top_k as u64
-    } else {
-        (frames_sampled as u64) < total_in_range
-    };
-
-    // --- Insights in window (P8 reports seam, `03 §8b`/`§8e`, 0.4.5 D12) ---
-    // Additive context for a window report: typed, evidenced statements already derived for
-    // `[start, end)`, rendered without a model call. A session recap keeps its own scope (the
-    // named session's frames) and gets no window block; a failed read, zero insights or an
-    // unrenderable payload leave the framing byte-for-byte unchanged.
-    let insights_block = if matches!(scope, CoverageScope::TimeRange) {
-        insights_context_for_window(store, start, end).await
-    } else {
-        String::new()
-    };
-    let final_prompt = instruction_with_insights(
-        final_instruction(range, prompt, start, end),
-        &insights_block,
-    );
 
     // Bound every group to a single map pass. The map step summarizes each group in exactly
     // one pass, and a dense period — or a whole single-period Daily range, which is one
@@ -407,7 +417,7 @@ async fn generate_report_scoped(
     // an over-large group into pass-sized sub-batches lets the map fan out *within* the period
     // and the reduce fold the parts back, so coverage is complete, not merely per-period.
     // Preserve period membership before splitting; count only periods with actually read frames.
-    let period_frames: Vec<std::collections::HashSet<i64>> = groups
+    let period_frames: Vec<std::collections::HashSet<i64>> = periods
         .iter()
         .map(|group| group.chunks.iter().map(|chunk| chunk.frame_id).collect())
         .collect();
@@ -417,166 +427,78 @@ async fn generate_report_scoped(
             .filter(|period| ids.iter().any(|id| period.contains(id)))
             .count() as u32
     };
-    let groups = split_groups_to_fit(groups, cfg.reply_budget, ctx_tokens);
+    let groups = if coverage {
+        split_groups_to_fit(periods, budget, "range")
+    } else {
+        periods
+    };
+
+    let mut runner = PassRunner::new(answer, cfg.pass_opts(), cancel);
 
     // --- Single-pass fast path (small ranges that fit one window) ---
-    // Collapse to a single final pass only when the whole report genuinely fits one window:
-    // a lone fitted group always qualifies, and a small report (<= `map_reduce_min_frames`
-    // frames) collapses too *iff* its combined content still fits — never truncating, since a
-    // dense report falls through to map → reduce where every pass is already bounded above.
-    let collapse = groups.len() == 1
-        || (frames_sampled <= cfg.map_reduce_min_frames as usize
-            && chunks_fit_one_pass(&groups, cfg.reply_budget, ctx_tokens));
-    if collapse {
-        check_cancel(cancel)?;
+    // Collapse to a single final pass only when the whole report genuinely fits the final
+    // pass's own budget (its system prompt and the instruction with any insights block): a
+    // lone fitted group or a small report (<= `map_reduce_min_frames` frames) collapses
+    // *iff* its combined content fits, so the planner and the packer reserve the same cost
+    // and no planned frame is dropped at packing time.
+    let collapse = collapses(
+        &groups,
+        frames_sampled,
+        cfg.map_reduce_min_frames as usize,
+        budget,
+        &final_prompt,
+    );
+    let (markdown, read, mode) = if collapse {
         emit(progress, "Writing report", 1, 1);
         let mut all: Vec<RetrievedChunk> = groups.into_iter().flat_map(|g| g.chunks).collect();
         if prompt.is_none() {
             all.sort_by_key(|c| c.captured_at); // coverage report narrates a timeline
         }
-        let (markdown, cited) = answer
-            .summarize(FINAL_SYSTEM_PROMPT, &final_prompt, &all, opts)
-            .await?;
-        let (cited, frame_ids) = report_citations(cited);
-        let summarized = frame_ids.len() as u32;
-        let periods_covered = covered_periods(&frame_ids);
-        let truncated = truncated || summarized < frames_sampled as u32;
-        return Ok(ReportOutput {
-            markdown,
-            cited_frame_ids: cited,
-            frame_ids,
-            mode: ReportMode::SinglePass,
-            periods_total,
-            periods_covered,
-            frames_sampled: frames_sampled as u32,
-            frames_summarized: summarized,
-            passes: 1,
-            truncated,
-        });
-    }
-
-    // --- MAP: one summarize pass per group ---
-    let group_count = groups.len() as u32;
-    let mut nodes: Vec<String> = Vec::new();
-    let mut union: Vec<i64> = Vec::new();
-    let mut passes: u32 = 0;
-    for (i, g) in groups.into_iter().enumerate() {
-        check_cancel(cancel)?;
-        emit(
-            progress,
-            &format!("Summarizing {} of {}", i + 1, group_count),
-            i as u32 + 1,
-            group_count,
-        );
-        let instruction = format!("Summarize {} of this range.", g.label);
-        let (text, cited) = answer
-            .summarize(MAP_SYSTEM_PROMPT, &instruction, &g.chunks, opts)
-            .await?;
-        passes += 1;
-        if !text.trim().is_empty() {
-            for id in cited {
-                if !union.contains(&id) {
-                    union.push(id);
-                }
-            }
-            nodes.push(format!("{}: {}", g.label, text.trim()));
-        }
-        if passes >= MAX_REPORT_PASSES {
-            truncated = true;
-            break;
-        }
-    }
-    if nodes.is_empty() {
-        return Ok(empty_output(periods_total));
-    }
-
-    // --- REDUCE: bounded hierarchical fan-in, time order preserved ---
-    while nodes.len() > 1
-        && !fits_single_pass(
-            &nodes,
-            cfg.reply_budget,
-            ctx_tokens,
-            est_tokens(&final_prompt),
-        )
-    {
-        if passes >= MAX_REPORT_PASSES {
-            truncated = true;
-            break;
-        }
-        let mut next = Vec::with_capacity(nodes.len() / REDUCE_FANOUT + 1);
-        for chunk_group in nodes.chunks(REDUCE_FANOUT) {
-            // A trailing group of one needs no combining — pass it through untouched
-            // rather than spend a model call summarizing a single summary.
-            if chunk_group.len() == 1 {
-                next.push(chunk_group[0].clone());
-                continue;
-            }
-            check_cancel(cancel)?;
-            emit(progress, "Combining summaries", passes, MAX_REPORT_PASSES);
-            let (text, _) = answer
-                .summarize(
-                    REDUCE_SYSTEM_PROMPT,
-                    "",
-                    &nodes_as_chunks(chunk_group),
-                    opts,
-                )
-                .await?;
-            passes += 1;
-            next.push(text.trim().to_string());
-            if passes >= MAX_REPORT_PASSES {
-                truncated = true;
-                break;
-            }
-        }
-        nodes = next;
-        if truncated {
-            break;
-        }
-    }
-
-    // --- FINAL: the user-facing report ---
-    check_cancel(cancel)?;
-    emit(progress, "Writing report", group_count, group_count);
-    let (markdown, _) = answer
-        .summarize(
-            FINAL_SYSTEM_PROMPT,
+        let Some((markdown, cited)) = runner
+            .run(PassStage::Final, FINAL_SYSTEM_PROMPT, &final_prompt, &all)
+            .await?
+        else {
+            return Err(BlankFinalPass.into());
+        };
+        (markdown, cited, ReportMode::SinglePass)
+    } else {
+        let materials = groups.into_iter().map(Material::Group).collect();
+        let Some(done) = run_map_reduce(
+            &mut runner,
+            materials,
+            "range",
             &final_prompt,
-            &nodes_as_chunks(&nodes),
-            opts,
+            budget,
+            progress,
         )
-        .await?;
-    passes += 1;
+        .await?
+        else {
+            return Ok(empty_output(periods_total));
+        };
+        (done.markdown, done.frame_ids, ReportMode::MapReduce)
+    };
 
-    let (cited, frame_ids) = report_citations(union);
+    let (cited, frame_ids) = report_citations(read);
     let summarized = frame_ids.len() as u32;
+    let unsummarized = (frames_sampled as u32).saturating_sub(summarized);
     let periods_covered = covered_periods(&frame_ids);
-    let truncated = truncated || summarized < frames_sampled as u32;
     Ok(ReportOutput {
         markdown,
         cited_frame_ids: cited,
         frame_ids,
-        mode: ReportMode::MapReduce,
+        mode,
         periods_total,
         periods_covered,
         frames_sampled: frames_sampled as u32,
         frames_summarized: summarized,
-        passes,
-        truncated,
+        passes: runner.passes,
+        truncated: search_cap_hit || runner.ceiling || runner.blank > 0 || unsummarized > 0,
+        pass_ceiling_reached: runner.ceiling,
+        blank_passes: runner.blank,
+        pass_retries: runner.retries,
+        frames_unsummarized: unsummarized,
+        evidence_unreadable: false,
     })
-}
-
-/// One day of weekly synthesis material (`03 §8e`): either a group to summarize from that
-/// day's recorded evidence, or — when none of it is still readable — the saved daily
-/// prose carried as a pre-computed section node, together with the evidence IDs that
-/// daily still records. The carried IDs keep the day's provenance in the week's cited
-/// set after retention removed the raw frames.
-enum WeeklyMaterial {
-    Group(Group),
-    Saved {
-        date: String,
-        text: String,
-        frame_ids: Vec<i64>,
-    },
 }
 
 /// Weekly synthesis (`03 §8e`): one report over a week's saved daily reports, running
@@ -607,14 +529,11 @@ pub async fn generate_weekly_synthesis(
     progress: Option<&ReportProgress<'_>>,
     cancel: &AtomicBool,
 ) -> Result<ReportOutput> {
-    let opts = AnswerOpts {
-        thinking: false,
-        max_tokens: cfg.reply_budget,
-    };
     let ctx_tokens = answer
         .answer_context_budget()
         .map(|c| c as usize)
         .unwrap_or(REPORT_CTX_TOKENS);
+    let budget = PassBudget::new(&cfg, ctx_tokens);
     let days = weekly_day_periods(timezone, start, end)?;
     let periods_total = days.len() as u32;
     let week_label = crate::memory_schedule::week_label(timezone, start)?;
@@ -641,8 +560,10 @@ pub async fn generate_weekly_synthesis(
 
     // Day materials in persisted order (the store returns runs oldest first); every day is
     // labelled by its own persisted provenance, and the same labels form the consumed
-    // manifest the collapse/final framing carries.
-    let mut materials: Vec<WeeklyMaterial> = Vec::new();
+    // manifest the collapse/final framing carries. A day whose recorded evidence is no
+    // longer readable contributes its saved prose as a pre-computed section node, carrying
+    // the evidence IDs that daily still records, so retention never erases its provenance.
+    let mut materials: Vec<Material> = Vec::new();
     let mut manifest: Vec<String> = Vec::new();
     let mut frame_dates: std::collections::BTreeMap<i64, String> =
         std::collections::BTreeMap::new();
@@ -669,40 +590,34 @@ pub async fn generate_weekly_synthesis(
         if chunks.is_empty() {
             let prose = result.markdown.trim();
             if !prose.is_empty() {
-                materials.push(WeeklyMaterial::Saved {
-                    date: date.clone(),
+                materials.push(Material::Node(Node {
                     text: format!("{label}: {prose}"),
                     frame_ids: result.frame_ids.clone(),
-                });
+                    saved_dates: vec![date.clone()],
+                }));
             }
         } else {
             for chunk in &chunks {
                 frame_dates.insert(chunk.frame_id, date.clone());
             }
-            materials.push(WeeklyMaterial::Group(Group { label, chunks }));
+            materials.push(Material::Group(Group { label, chunks }));
         }
     }
-    // Sampled evidence is measured in distinct frame IDs — the same unit as
-    // `frames_summarized` — so a base daily and its regenerate revision consuming the same
-    // frames neither inflates the recorded total nor fakes a sampling shortfall.
-    let frames_sampled: usize = {
-        let mut sampled = std::collections::BTreeSet::new();
-        for material in &materials {
-            if let WeeklyMaterial::Group(group) = material {
-                for chunk in &group.chunks {
-                    sampled.insert(chunk.frame_id);
-                }
-            }
-        }
-        sampled.len()
-    };
     if materials.is_empty() {
         return Ok(empty_output(periods_total));
     }
-    // Recorded evidence that could not be read back (retention) or carried no text is
-    // unsummarized evidence, not a mere filter — the same honest truncation rule as the
-    // daily coverage path, over distinct frame IDs on both sides.
-    let mut truncated = (frames_sampled as u64) < (evidence_ids.len() as u64);
+    // Recorded evidence that could not be read back (retention) or carried no text is lost
+    // retained evidence, not sampling — the one weekly truncation cause that predates the
+    // engine. Measured over distinct frame IDs before any thinning.
+    let readable: std::collections::BTreeSet<i64> = materials
+        .iter()
+        .filter_map(|material| match material {
+            Material::Group(group) => Some(group.chunks.iter().map(|chunk| chunk.frame_id)),
+            Material::Node(_) => None,
+        })
+        .flatten()
+        .collect();
+    let evidence_unreadable = readable.len() < evidence_ids.len();
 
     // The consumed manifest rides the collapse/final framing: the citation demand names the
     // daily run of every day described, and the manifest makes it satisfiable on both paths
@@ -722,195 +637,147 @@ pub async fn generate_weekly_synthesis(
         &insights_block,
     );
 
-    // --- Single-pass fast path (mirrors the daily coverage path) ---
-    // Collapse only when every day contributes live evidence: a lone group always
-    // qualifies, and a small week collapses too iff its evidence still fits one window.
-    // With saved-prose nodes in play the reduce/final path runs so days keep their order.
-    let has_saved_nodes = materials
+    // --- Thinning to the pass budget (`03 §8b` Sampling depth), before any model call ---
+    // Each evidence day is a period; saved-prose days need no map pass but still feed the
+    // reduce, so they count as extra nodes in the plan.
+    let saved_nodes = materials
         .iter()
-        .any(|material| matches!(material, WeeklyMaterial::Saved { .. }));
+        .filter(|material| matches!(material, Material::Node(_)))
+        .count();
+    let min_frames = cfg.map_reduce_min_frames as usize;
+    let mut day_groups: Vec<Group> = Vec::new();
+    let mut order: Vec<Option<Node>> = Vec::new();
+    for material in materials {
+        match material {
+            Material::Group(group) => {
+                day_groups.push(group);
+                order.push(None);
+            }
+            Material::Node(node) => order.push(Some(node)),
+        }
+    }
+    let day_groups = thin_to_pass_budget(day_groups, |candidate| {
+        let groups = split_groups_to_fit(candidate.to_vec(), budget, "week");
+        let frames: usize = candidate.iter().map(|g| g.chunks.len()).sum();
+        let collapse =
+            saved_nodes == 0 && collapses(&groups, frames, min_frames, budget, &final_prompt);
+        planned_passes(groups.len(), saved_nodes, collapse)
+    });
+    // Sampled evidence is measured in distinct frame IDs — the same unit as
+    // `frames_summarized` — so a base daily and its regenerate revision consuming the same
+    // frames neither inflates the recorded total nor fakes a sampling shortfall.
+    let sampled: std::collections::BTreeSet<i64> = day_groups
+        .iter()
+        .flat_map(|group| group.chunks.iter().map(|chunk| chunk.frame_id))
+        .collect();
+    let frames_sampled = sampled.len();
+
+    // Re-interleave the (thinned) evidence days with the saved-prose days in day order, each
+    // evidence day split to fit one map pass.
+    let mut day_groups = day_groups.into_iter();
+    let mut materials: Vec<Material> = Vec::new();
+    for slot in order {
+        match slot {
+            Some(node) => materials.push(Material::Node(node)),
+            None => {
+                let group = day_groups
+                    .next()
+                    .expect("one thinned group per evidence day");
+                for part in split_groups_to_fit(vec![group], budget, "week") {
+                    materials.push(Material::Group(part));
+                }
+            }
+        }
+    }
+
+    let mut runner = PassRunner::new(answer, cfg.pass_opts(), cancel);
+
+    // --- Single-pass fast path (mirrors the daily coverage path) ---
+    // Collapse only when every day contributes live evidence and the evidence fits the final
+    // pass's own budget. With saved-prose nodes in play the reduce/final path runs so days
+    // keep their order.
     let groups_only: Vec<&Group> = materials
         .iter()
         .filter_map(|material| match material {
-            WeeklyMaterial::Group(group) => Some(group),
-            WeeklyMaterial::Saved { .. } => None,
+            Material::Group(group) => Some(group),
+            Material::Node(_) => None,
         })
         .collect();
-    let collapse = !has_saved_nodes
-        && (groups_only.len() == 1
-            || (frames_sampled <= cfg.map_reduce_min_frames as usize
-                && chunks_fit(
-                    groups_only.iter().flat_map(|group| &group.chunks),
-                    cfg.reply_budget,
-                    ctx_tokens,
-                )));
-    if collapse {
-        check_cancel(cancel)?;
+    let collapse = saved_nodes == 0
+        && collapses_refs(
+            &groups_only,
+            frames_sampled,
+            min_frames,
+            budget,
+            &final_prompt,
+        );
+    let (markdown, read, mode, consumed_saved_dates) = if collapse {
         emit(progress, "Writing report", 1, 1);
         let mut all: Vec<RetrievedChunk> = materials
             .into_iter()
             .flat_map(|material| match material {
-                WeeklyMaterial::Group(group) => group.chunks,
-                WeeklyMaterial::Saved { .. } => Vec::new(),
+                Material::Group(group) => group.chunks,
+                Material::Node(_) => Vec::new(),
             })
             .collect();
         all.sort_by_key(|chunk| chunk.captured_at); // the week narrates in day order
-        let (markdown, cited) = answer
-            .summarize(FINAL_SYSTEM_PROMPT, &final_prompt, &all, opts)
-            .await?;
-        let (cited, frame_ids) = report_citations(cited);
-        let summarized = frame_ids.len() as u32;
-        let truncated = truncated || summarized < frames_sampled as u32;
-        let periods_covered =
-            covered_local_days(&frame_dates, &std::collections::BTreeSet::new(), &frame_ids);
-        return Ok(ReportOutput {
+        let Some((markdown, cited)) = runner
+            .run(PassStage::Final, FINAL_SYSTEM_PROMPT, &final_prompt, &all)
+            .await?
+        else {
+            return Err(BlankFinalPass.into());
+        };
+        (
             markdown,
-            cited_frame_ids: cited,
-            frame_ids,
-            mode: ReportMode::SinglePass,
-            periods_total,
-            periods_covered,
-            frames_sampled: frames_sampled as u32,
-            frames_summarized: summarized,
-            passes: 1,
-            truncated,
-        });
-    }
-
-    // --- MAP: one pass per evidence day; saved-prose days pass through untouched ---
-    let group_count = groups_only.len() as u32;
-    let mut nodes: Vec<String> = Vec::new();
-    let mut consumed_saved_dates: std::collections::BTreeSet<String> =
-        std::collections::BTreeSet::new();
-    let mut union: Vec<i64> = Vec::new();
-    let mut passes: u32 = 0;
-    let mut done: u32 = 0;
-    for material in materials {
-        match material {
-            WeeklyMaterial::Saved {
-                date,
-                text,
-                frame_ids,
-            } => {
-                consumed_saved_dates.insert(date);
-                // `03 §8e`: the week consumed this daily's synthesis, so the evidence IDs
-                // that daily still records stay in the week's full frame-ID union even
-                // though retention removed the text. They are provenance carried by the
-                // saved prose, not re-read evidence: `frames_sampled` below stays
-                // Group-only.
-                for id in frame_ids {
-                    if !union.contains(&id) {
-                        union.push(id);
-                    }
-                }
-                nodes.push(text);
-            }
-            WeeklyMaterial::Group(group) => {
-                check_cancel(cancel)?;
-                done += 1;
-                emit(
-                    progress,
-                    &format!("Summarizing {done} of {group_count}"),
-                    done,
-                    group_count,
-                );
-                let instruction = format!("Summarize {} of this week.", group.label);
-                let (text, cited) = answer
-                    .summarize(MAP_SYSTEM_PROMPT, &instruction, &group.chunks, opts)
-                    .await?;
-                passes += 1;
-                if !text.trim().is_empty() {
-                    for id in cited {
-                        if !union.contains(&id) {
-                            union.push(id);
-                        }
-                    }
-                    nodes.push(format!("{}: {}", group.label, text.trim()));
-                }
-                if passes >= MAX_REPORT_PASSES {
-                    truncated = true;
-                    break;
-                }
-            }
-        }
-    }
-    if nodes.is_empty() {
-        return Ok(empty_output(periods_total));
-    }
-
-    // --- REDUCE: bounded hierarchical fan-in, day order preserved (mirrors the daily path) ---
-    while nodes.len() > 1
-        && !fits_single_pass(
-            &nodes,
-            cfg.reply_budget,
-            ctx_tokens,
-            est_tokens(&final_prompt),
+            cited,
+            ReportMode::SinglePass,
+            std::collections::BTreeSet::new(),
         )
-    {
-        if passes >= MAX_REPORT_PASSES {
-            truncated = true;
-            break;
-        }
-        let mut next = Vec::with_capacity(nodes.len() / REDUCE_FANOUT + 1);
-        for chunk_group in nodes.chunks(REDUCE_FANOUT) {
-            // A trailing group of one needs no combining — pass it through untouched
-            // rather than spend a model call summarizing a single summary.
-            if chunk_group.len() == 1 {
-                next.push(chunk_group[0].clone());
-                continue;
-            }
-            check_cancel(cancel)?;
-            emit(progress, "Combining summaries", passes, MAX_REPORT_PASSES);
-            let (text, _) = answer
-                .summarize(
-                    REDUCE_SYSTEM_PROMPT,
-                    "",
-                    &nodes_as_chunks(chunk_group),
-                    opts,
-                )
-                .await?;
-            passes += 1;
-            next.push(text.trim().to_string());
-            if passes >= MAX_REPORT_PASSES {
-                truncated = true;
-                break;
-            }
-        }
-        nodes = next;
-        if truncated {
-            break;
-        }
-    }
-
-    // --- FINAL: the user-facing weekly synthesis ---
-    check_cancel(cancel)?;
-    let sections = nodes.len() as u32;
-    emit(progress, "Writing report", sections, sections);
-    let (markdown, _) = answer
-        .summarize(
-            FINAL_SYSTEM_PROMPT,
+    } else {
+        let Some(done) = run_map_reduce(
+            &mut runner,
+            materials,
+            "week",
             &final_prompt,
-            &nodes_as_chunks(&nodes),
-            opts,
+            budget,
+            progress,
         )
-        .await?;
-    passes += 1;
+        .await?
+        else {
+            return Ok(empty_output(periods_total));
+        };
+        // `03 §8e`: a saved-prose day is represented when the final pass read the node that
+        // carries its prose.
+        let consumed: std::collections::BTreeSet<String> = done.saved_dates.into_iter().collect();
+        (
+            done.markdown,
+            done.frame_ids,
+            ReportMode::MapReduce,
+            consumed,
+        )
+    };
 
-    let (cited, frame_ids) = report_citations(union);
+    let (cited, frame_ids) = report_citations(read);
     let summarized = frame_ids.len() as u32;
+    let read_ids: std::collections::HashSet<i64> = frame_ids.iter().copied().collect();
+    let unsummarized = sampled.iter().filter(|id| !read_ids.contains(id)).count() as u32;
     let periods_covered = covered_local_days(&frame_dates, &consumed_saved_dates, &frame_ids);
-    let truncated = truncated || summarized < frames_sampled as u32;
     Ok(ReportOutput {
         markdown,
         cited_frame_ids: cited,
         frame_ids,
-        mode: ReportMode::MapReduce,
+        mode,
         periods_total,
         periods_covered,
         frames_sampled: frames_sampled as u32,
         frames_summarized: summarized,
-        passes,
-        truncated,
+        passes: runner.passes,
+        truncated: evidence_unreadable || runner.ceiling || runner.blank > 0 || unsummarized > 0,
+        pass_ceiling_reached: runner.ceiling,
+        blank_passes: runner.blank,
+        pass_retries: runner.retries,
+        frames_unsummarized: unsummarized,
+        evidence_unreadable,
     })
 }
 
@@ -1479,16 +1346,18 @@ fn sample_session_bucket(
 }
 
 /// Per-active-period frame quota (pure — the coverage guarantee lives here). Aims for
-/// `daily_top_k` frames per period, scaling down to fit the global `weekly_top_k` cap
-/// when there are many periods, but never below [`MIN_FRAMES_PER_PERIOD`] (the floor
-/// wins so every active period is represented). Each quota is capped at the period's
-/// actual frame count.
+/// `daily_top_k` frames per period. With two or more periods the summed quota scales down to
+/// fit the global `weekly_top_k` cap, but never below [`MIN_FRAMES_PER_PERIOD`] (the floor
+/// wins so every active period is represented). A single-period window (one local day) is
+/// never capped by `weekly_top_k` (`03 §8b` Sampling depth); the pass budget bounds it
+/// instead ([`thin_to_pass_budget`]). Each quota is capped at the period's actual frame
+/// count.
 fn plan_depth(period_counts: &[u32], daily_top_k: u32, weekly_top_k: u32) -> Vec<u32> {
     let a = period_counts.len() as u32;
     if a == 0 {
         return Vec::new();
     }
-    let per_period = if daily_top_k.saturating_mul(a) <= weekly_top_k {
+    let per_period = if a == 1 || daily_top_k.saturating_mul(a) <= weekly_top_k {
         daily_top_k
     } else {
         (weekly_top_k / a).max(MIN_FRAMES_PER_PERIOD)
@@ -1508,40 +1377,73 @@ fn grid_size(start: i64, end: i64, max_periods: u32) -> u32 {
     n_days.clamp(1, max_periods.max(1))
 }
 
-/// Whether the section summaries fit a single (final) pass within `ctx_tokens` (the
-/// provider's effective context window). Conservative heuristic; the inference budgeter
-/// is the hard bound.
-///
-/// `instruction_tokens` is the fitted prompt's own cost, which is not a constant: the P8
-/// insights block makes it data-dependent (`03 §8b`/`§8e`). Leaving it out here understated
-/// every real pass, so a window could be collapsed while its payload already overflowed.
-fn fits_single_pass(
-    nodes: &[String],
-    reply_budget: u32,
+/// The prompt budget every report pass plans against (`03 §8b`): the provider's context
+/// window and the reply reservation it will really use (`effective_reply_budget`). Content
+/// budgets come from [`traits::report_pass_reserve`], the same function the inference packer
+/// reserves with, so the planner and the packer agree on what fits.
+#[derive(Debug, Clone, Copy)]
+struct PassBudget {
     ctx_tokens: usize,
-    instruction_tokens: usize,
-) -> bool {
-    let reserve = reply_budget as usize
-        + est_tokens(FINAL_SYSTEM_PROMPT)
-        + REPORT_TEMPLATE_OVERHEAD
-        + instruction_tokens;
-    let budget = ctx_tokens.saturating_sub(reserve);
-    let used: usize = nodes
-        .iter()
-        .map(|n| est_tokens(n) + REPORT_ID_FRAMING)
-        .sum();
-    used <= budget
+    reply_tokens: u32,
 }
 
-/// Splits relevance chunks (prompt path) into batches each fitting one map pass within
-/// `ctx_tokens` (the provider's effective context window). Pure.
+impl PassBudget {
+    fn new(cfg: &ReportConfig, ctx_tokens: usize) -> Self {
+        Self {
+            ctx_tokens,
+            reply_tokens: effective_reply_budget(
+                cfg.reply_budget,
+                u32::try_from(ctx_tokens).unwrap_or(u32::MAX),
+            ),
+        }
+    }
+
+    /// Content tokens one pass can pack under `system_prompt` and `instruction`.
+    fn content_budget(&self, system_prompt: &str, instruction: &str) -> usize {
+        self.ctx_tokens.saturating_sub(report_pass_reserve(
+            system_prompt,
+            instruction,
+            self.reply_tokens,
+        ))
+    }
+
+    /// Content budget of a map pass sending `instruction`.
+    fn map_content_budget(&self, instruction: &str) -> usize {
+        self.content_budget(MAP_SYSTEM_PROMPT, instruction)
+    }
+
+    /// Content budget of the final pass, which carries the full final instruction.
+    fn final_content_budget(&self, final_prompt: &str) -> usize {
+        self.content_budget(FINAL_SYSTEM_PROMPT, final_prompt)
+    }
+}
+
+/// The map instruction for one slice; `scope` is `range` (daily/custom) or `week`.
+fn map_instruction(label: &str, scope: &str) -> String {
+    format!("Summarize {label} of this {scope}.")
+}
+
+/// The longest "(part k of n)" suffix [`split_groups_to_fit`] can add, reserved by the
+/// planner so the instruction it budgets is never shorter than the one a split pass sends.
+const WORST_PART_SUFFIX: &str = " (part 9999 of 9999)";
+
+/// Packed prompt cost of `chunks`, exactly as the inference packer charges them
+/// ([`RetrievedChunk::prompt_cost`]; blank chunks are skipped by both).
+fn chunks_cost<'a>(chunks: impl Iterator<Item = &'a RetrievedChunk>) -> usize {
+    chunks
+        .filter(|c| !c.text.trim().is_empty())
+        .map(RetrievedChunk::prompt_cost)
+        .sum()
+}
+
+/// Splits chunks into batches whose packed cost fits `per_batch` content tokens, in order.
+/// A chunk larger than a whole batch gets a batch of its own (the packer then grounds on its
+/// head). Pure.
 fn split_chunks_into_batches(
     chunks: Vec<RetrievedChunk>,
-    reply_budget: u32,
-    ctx_tokens: usize,
+    per_batch: usize,
 ) -> Vec<Vec<RetrievedChunk>> {
-    let reserve = reply_budget as usize + est_tokens(MAP_SYSTEM_PROMPT) + REPORT_TEMPLATE_OVERHEAD;
-    let per_batch = ctx_tokens.saturating_sub(reserve).max(1);
+    let per_batch = per_batch.max(1);
     let mut batches: Vec<Vec<RetrievedChunk>> = Vec::new();
     let mut cur: Vec<RetrievedChunk> = Vec::new();
     let mut spent = 0usize;
@@ -1549,7 +1451,7 @@ fn split_chunks_into_batches(
         if c.text.trim().is_empty() {
             continue;
         }
-        let cost = est_tokens(c.text.trim()) + REPORT_ID_FRAMING;
+        let cost = c.prompt_cost();
         if !cur.is_empty() && spent + cost > per_batch {
             batches.push(std::mem::take(&mut cur));
             spent = 0;
@@ -1564,15 +1466,19 @@ fn split_chunks_into_batches(
 }
 
 /// Bounds each group to a single map pass by splitting any whose content overflows one
-/// window into pass-sized sub-batches (via [`split_chunks_into_batches`]), preserving chunk
-/// order. A group that already fits is returned unchanged (its label preserved); a split
-/// group's parts are suffixed "(part k of n)" so the per-period structure stays legible.
-/// This is what guarantees within-period completeness — the map step summarizes each group
-/// in one pass, so an unsplit dense period would be truncated to whatever fits.
-fn split_groups_to_fit(groups: Vec<Group>, reply_budget: u32, ctx_tokens: usize) -> Vec<Group> {
+/// map pass into pass-sized sub-batches, preserving chunk order. A group that already fits
+/// is returned unchanged (its label preserved); a split group's parts are suffixed
+/// "(part k of n)" so the per-period structure stays legible. The budget reserves the
+/// group's own map instruction with the longest part suffix, so every planned frame is
+/// packed (`03 §8b`).
+fn split_groups_to_fit(groups: Vec<Group>, budget: PassBudget, scope: &str) -> Vec<Group> {
     let mut out = Vec::with_capacity(groups.len());
     for Group { label, chunks } in groups {
-        let batches = split_chunks_into_batches(chunks, reply_budget, ctx_tokens);
+        let per_batch = budget.map_content_budget(&map_instruction(
+            &format!("{label}{WORST_PART_SUFFIX}"),
+            scope,
+        ));
+        let batches = split_chunks_into_batches(chunks, per_batch);
         let n = batches.len();
         if n <= 1 {
             for chunks in batches {
@@ -1593,43 +1499,517 @@ fn split_groups_to_fit(groups: Vec<Group>, reply_budget: u32, ctx_tokens: usize)
     out
 }
 
-/// Whether all of `groups`' chunks fit a single pass within `ctx_tokens` — the gate for
-/// collapsing a small multi-period report into one final pass without truncating. Mirrors
-/// [`split_chunks_into_batches`]'s per-batch budget (a conservative heuristic; the inference
-/// budgeter is the hard bound).
-fn chunks_fit_one_pass(groups: &[Group], reply_budget: u32, ctx_tokens: usize) -> bool {
-    chunks_fit(
-        groups.iter().flat_map(|group| &group.chunks),
-        reply_budget,
-        ctx_tokens,
-    )
-}
-
-/// Whether the given chunks fit a single map/final pass within `ctx_tokens` (shared core
-/// of [`chunks_fit_one_pass`] and the weekly synthesis's collapse gate).
-fn chunks_fit<'a>(
-    chunks: impl Iterator<Item = &'a RetrievedChunk>,
-    reply_budget: u32,
-    ctx_tokens: usize,
+/// Whether a report collapses to one final pass: a lone fitted group or a small report
+/// (at most `min_frames` frames) whose whole content fits the **final** pass's own budget
+/// (its system prompt and instruction, insights block included).
+fn collapses(
+    groups: &[Group],
+    frames: usize,
+    min_frames: usize,
+    budget: PassBudget,
+    final_prompt: &str,
 ) -> bool {
-    let reserve = reply_budget as usize + est_tokens(MAP_SYSTEM_PROMPT) + REPORT_TEMPLATE_OVERHEAD;
-    let budget = ctx_tokens.saturating_sub(reserve);
-    let used: usize = chunks
-        .filter(|c| !c.text.trim().is_empty())
-        .map(|c| est_tokens(c.text.trim()) + REPORT_ID_FRAMING)
-        .sum();
-    used <= budget
+    let refs: Vec<&Group> = groups.iter().collect();
+    collapses_refs(&refs, frames, min_frames, budget, final_prompt)
 }
 
-/// Wraps section-summary strings as pseudo-chunks for a reduce/final pass (the frame
-/// tag is a harmless list marker; real citations are tracked separately).
-fn nodes_as_chunks(nodes: &[String]) -> Vec<RetrievedChunk> {
+fn collapses_refs(
+    groups: &[&Group],
+    frames: usize,
+    min_frames: usize,
+    budget: PassBudget,
+    final_prompt: &str,
+) -> bool {
+    (groups.len() == 1 || frames <= min_frames)
+        && chunks_cost(groups.iter().flat_map(|group| &group.chunks))
+            <= budget.final_content_budget(final_prompt)
+}
+
+/// Reduce passes the hierarchical fan-in can spend on `nodes` nodes in the worst case, when
+/// every level runs until one node remains (node sizes are unknown before the model runs).
+fn worst_case_reduce_passes(mut nodes: usize) -> u32 {
+    let mut passes = 0usize;
+    while nodes > 1 {
+        let full = nodes / REDUCE_FANOUT;
+        let rest = nodes % REDUCE_FANOUT;
+        passes += full + usize::from(rest >= 2);
+        nodes = full + usize::from(rest > 0);
+    }
+    u32::try_from(passes).unwrap_or(u32::MAX)
+}
+
+/// Planned passes of a report (`03 §8b`): one when it collapses, otherwise one map pass per
+/// group, the worst-case reduce over the map nodes plus `extra_nodes` (weekly saved-prose
+/// days), and the final pass.
+fn planned_passes(map_groups: usize, extra_nodes: usize, collapse: bool) -> u32 {
+    if collapse {
+        return 1;
+    }
+    let map = u32::try_from(map_groups).unwrap_or(u32::MAX);
+    map.saturating_add(worst_case_reduce_passes(map_groups + extra_nodes))
+        .saturating_add(1)
+}
+
+/// Keeps `keep` of `chunks`, evenly spread and in order (the first and the last always
+/// kept). Sampling, not truncation.
+fn thin_evenly(chunks: &[RetrievedChunk], keep: usize) -> Vec<RetrievedChunk> {
+    let n = chunks.len();
+    if keep >= n {
+        return chunks.to_vec();
+    }
+    match keep {
+        0 => Vec::new(),
+        1 => vec![chunks[0].clone()],
+        _ => (0..keep)
+            .map(|index| chunks[index * (n - 1) / (keep - 1)].clone())
+            .collect(),
+    }
+}
+
+/// `03 §8b` Sampling depth: thins every period evenly, to one common per-period cap never
+/// below [`MIN_FRAMES_PER_PERIOD`], until `planned` (the report's planned map + reduce +
+/// final passes for a candidate sample) fits [`MAX_REPORT_PASSES`]. Returns the sample
+/// unchanged when it already fits, the largest fitting cap otherwise, and the floor when even
+/// the floor does not fit (the run then reaches the pass ceiling and says so).
+fn thin_to_pass_budget(periods: Vec<Group>, planned: impl Fn(&[Group]) -> u32) -> Vec<Group> {
+    if planned(&periods) <= MAX_REPORT_PASSES {
+        return periods;
+    }
+    let thin = |cap: usize| -> Vec<Group> {
+        periods
+            .iter()
+            .map(|group| Group {
+                label: group.label.clone(),
+                chunks: thin_evenly(&group.chunks, cap),
+            })
+            .collect()
+    };
+    let floor = MIN_FRAMES_PER_PERIOD as usize;
+    let longest = periods.iter().map(|g| g.chunks.len()).max().unwrap_or(0);
+    let floor_sample = thin(floor);
+    if longest <= floor || planned(&floor_sample) > MAX_REPORT_PASSES {
+        return floor_sample;
+    }
+    // Largest cap in [floor, longest) whose plan fits; `floor` is known to fit.
+    let (mut lo, mut hi) = (floor, longest - 1);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if planned(&thin(mid)) <= MAX_REPORT_PASSES {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    thin(lo)
+}
+
+/// The final report pass returned no usable text after its retry (`03 §8b` Blank passes):
+/// the run is GENERATION_FAILED with the "no usable text" message, never a saved report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlankFinalPass;
+
+impl std::fmt::Display for BlankFinalPass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the final report pass returned no text after its retry")
+    }
+}
+
+impl std::error::Error for BlankFinalPass {}
+
+/// True when `error` (or any error in its chain) is [`BlankFinalPass`].
+pub fn is_blank_final_pass(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<BlankFinalPass>())
+}
+
+/// Retries a pass gets when it returns blank answer text or misses its first-data bound
+/// (`03 §8b` Blank passes; decision B). The retry counts in `passes`.
+const BLANK_PASS_RETRIES: u32 = 1;
+
+/// One section of the map → reduce tree: its summary text, the distinct frame IDs whose
+/// evidence it summarizes, and (weekly) the saved-prose days it carries.
+#[derive(Debug, Clone)]
+struct Node {
+    text: String,
+    frame_ids: Vec<i64>,
+    saved_dates: Vec<String>,
+}
+
+impl Node {
+    /// The parent of `children` (a reduce pass's output), carrying their provenance.
+    fn merged(text: String, children: &[&Node]) -> Self {
+        let mut frame_ids: Vec<i64> = Vec::new();
+        let mut saved_dates: Vec<String> = Vec::new();
+        for child in children {
+            for id in &child.frame_ids {
+                if !frame_ids.contains(id) {
+                    frame_ids.push(*id);
+                }
+            }
+            for date in &child.saved_dates {
+                if !saved_dates.contains(date) {
+                    saved_dates.push(date.clone());
+                }
+            }
+        }
+        Self {
+            text,
+            frame_ids,
+            saved_dates,
+        }
+    }
+}
+
+/// Map-step input in report order: a slice to summarize, or a pre-computed section (a
+/// weekly saved-prose day) that passes through to the reduce untouched.
+enum Material {
+    Group(Group),
+    Node(Node),
+}
+
+/// Which pass a [`PassRunner::run`] call is, for logs.
+#[derive(Debug, Clone, Copy)]
+enum PassStage {
+    Map,
+    Reduce,
+    Final,
+}
+
+impl PassStage {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Map => "map",
+            Self::Reduce => "reduce",
+            Self::Final => "final",
+        }
+    }
+}
+
+/// Runs report passes and keeps the run's pass accounting (`03 §8b`): every attempt counts
+/// in `passes`; a blank or first-data-timeout attempt is retried once; a pass still without
+/// text after its retry is counted in `blank`; `ceiling` records a stop at
+/// [`MAX_REPORT_PASSES`].
+struct PassRunner<'a> {
+    answer: &'a dyn AnswerProvider,
+    opts: ReportPassOpts,
+    cancel: &'a AtomicBool,
+    passes: u32,
+    retries: u32,
+    blank: u32,
+    ceiling: bool,
+}
+
+impl<'a> PassRunner<'a> {
+    fn new(answer: &'a dyn AnswerProvider, opts: ReportPassOpts, cancel: &'a AtomicBool) -> Self {
+        Self {
+            answer,
+            opts,
+            cancel,
+            passes: 0,
+            retries: 0,
+            blank: 0,
+            ceiling: false,
+        }
+    }
+
+    /// One pass with its retry. `Some((text, cited))` on usable text; `None` when the pass
+    /// is still blank (or without first data) after its retry. A map or reduce pass is not
+    /// retried past the pass ceiling; the final pass always gets its retry. Any other error
+    /// (sidecar failure, cancellation) propagates.
+    async fn run(
+        &mut self,
+        stage: PassStage,
+        system_prompt: &str,
+        instruction: &str,
+        chunks: &[RetrievedChunk],
+    ) -> Result<Option<(String, Vec<i64>)>> {
+        let mut attempt = 0u32;
+        loop {
+            check_cancel(self.cancel)?;
+            self.passes += 1;
+            let reason = match self
+                .answer
+                .summarize_report_pass(system_prompt, instruction, chunks, self.opts)
+                .await
+            {
+                Ok((text, cited)) if !text.trim().is_empty() => return Ok(Some((text, cited))),
+                Ok(_) => "blank answer text",
+                Err(error) if is_first_data_timeout(&error) => "no first data",
+                Err(error) => return Err(error),
+            };
+            let ceiling_blocks_retry =
+                !matches!(stage, PassStage::Final) && self.passes >= MAX_REPORT_PASSES;
+            if attempt >= BLANK_PASS_RETRIES || ceiling_blocks_retry {
+                tracing::warn!(
+                    stage = stage.as_str(),
+                    reason,
+                    attempts = attempt + 1,
+                    "report pass still without text after its retry"
+                );
+                self.blank += 1;
+                return Ok(None);
+            }
+            attempt += 1;
+            self.retries += 1;
+            tracing::info!(
+                stage = stage.as_str(),
+                reason,
+                "report pass retried once with the same input"
+            );
+        }
+    }
+}
+
+/// The map → reduce → final outcome: the report prose, the distinct frame IDs of every node
+/// the final pass read (in node order) and the saved-prose days it read.
+struct MapReduceDone {
+    markdown: String,
+    frame_ids: Vec<i64>,
+    saved_dates: Vec<String>,
+}
+
+/// Runs MAP over `materials` (one pass per group; pre-computed nodes pass through), the
+/// bounded hierarchical REDUCE (time order preserved) and the FINAL pass (`03 §8b`).
+/// Returns `None` when no map pass produced text and no node was carried (the service maps
+/// that to `GENERATION_FAILED`); an error when the final pass is still blank after its retry.
+///
+/// Frames are counted as summarized only through nodes the final pass actually read: a map
+/// pass still blank leaves its frames out; a reduce pass still blank carries its children
+/// forward when they fit the final pass, otherwise their frames are unsummarized; children a
+/// reduce pass could not pack are carried forward; and no pass ever yields an empty node.
+async fn run_map_reduce(
+    runner: &mut PassRunner<'_>,
+    materials: Vec<Material>,
+    scope: &str,
+    final_prompt: &str,
+    budget: PassBudget,
+    progress: Option<&ReportProgress<'_>>,
+) -> Result<Option<MapReduceDone>> {
+    // --- MAP ---
+    let group_count = materials
+        .iter()
+        .filter(|material| matches!(material, Material::Group(_)))
+        .count() as u32;
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut done = 0u32;
+    for material in materials {
+        match material {
+            Material::Node(node) => nodes.push(node),
+            Material::Group(group) => {
+                if runner.passes >= MAX_REPORT_PASSES {
+                    // The ceiling leaves this slice's frames unsummarized.
+                    runner.ceiling = true;
+                    continue;
+                }
+                done += 1;
+                emit(
+                    progress,
+                    &format!("Summarizing {done} of {group_count}"),
+                    done,
+                    group_count,
+                );
+                let instruction = map_instruction(&group.label, scope);
+                if let Some((text, cited)) = runner
+                    .run(
+                        PassStage::Map,
+                        MAP_SYSTEM_PROMPT,
+                        &instruction,
+                        &group.chunks,
+                    )
+                    .await?
+                {
+                    let mut frame_ids: Vec<i64> = Vec::new();
+                    for id in cited {
+                        if !frame_ids.contains(&id) {
+                            frame_ids.push(id);
+                        }
+                    }
+                    nodes.push(Node {
+                        text: format!("{}: {}", group.label, text.trim()),
+                        frame_ids,
+                        saved_dates: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+    if nodes.is_empty() {
+        return Ok(None);
+    }
+
+    // --- REDUCE: bounded hierarchical fan-in, time order preserved ---
+    let final_budget = budget.final_content_budget(final_prompt);
+    let reduce_budget = budget.content_budget(REDUCE_SYSTEM_PROMPT, "");
+    while nodes.len() > 1 && nodes_cost(&nodes) > final_budget {
+        if runner.passes >= MAX_REPORT_PASSES {
+            runner.ceiling = true;
+            break;
+        }
+        let before = nodes.len();
+        let mut next: Vec<Node> = Vec::with_capacity(before / REDUCE_FANOUT + 1);
+        for children in reduce_groups(&nodes, reduce_budget) {
+            let children = &nodes[children];
+            // A group of one needs no combining — pass it through untouched rather than
+            // spend a model call summarizing a single summary. Past the ceiling the
+            // remaining groups pass through for the final pass to read what fits.
+            if children.len() == 1 {
+                next.push(children[0].clone());
+                continue;
+            }
+            if runner.passes >= MAX_REPORT_PASSES {
+                runner.ceiling = true;
+                next.extend(children.iter().cloned());
+                continue;
+            }
+            emit(
+                progress,
+                "Combining summaries",
+                runner.passes,
+                MAX_REPORT_PASSES,
+            );
+            match runner
+                .run(
+                    PassStage::Reduce,
+                    REDUCE_SYSTEM_PROMPT,
+                    "",
+                    &nodes_as_chunks(children),
+                )
+                .await?
+            {
+                Some((text, cited)) => {
+                    let was_read = |index: usize| cited.contains(&(index as i64));
+                    let read: Vec<&Node> = children
+                        .iter()
+                        .enumerate()
+                        .filter(|(index, _)| was_read(*index))
+                        .map(|(_, node)| node)
+                        .collect();
+                    if read.is_empty() {
+                        // Text without a single packed child cannot carry provenance; keep
+                        // the children instead of inventing an empty-provenance node.
+                        next.extend(children.iter().cloned());
+                    } else {
+                        next.push(Node::merged(text.trim().to_string(), &read));
+                        // Children the packer could not fit move on unreduced.
+                        next.extend(
+                            children
+                                .iter()
+                                .enumerate()
+                                .filter(|(index, _)| !was_read(*index))
+                                .map(|(_, node)| node.clone()),
+                        );
+                    }
+                }
+                None => {
+                    // Still blank: carry the children forward when they fit the final pass;
+                    // otherwise their frames are unsummarized. Never an empty node.
+                    let children_cost = nodes_cost(children);
+                    if children_cost <= final_budget {
+                        next.extend(children.iter().cloned());
+                    }
+                }
+            }
+        }
+        let progressed = next.len() < before;
+        nodes = next;
+        if nodes.is_empty() {
+            return Err(anyhow!(
+                "every reduce pass returned no text after its retry"
+            ));
+        }
+        if !progressed {
+            // A level that combined nothing would repeat itself; the final pass reads what
+            // fits and the rest is reported as unsummarized.
+            break;
+        }
+    }
+
+    // --- FINAL: the user-facing report ---
+    emit(progress, "Writing report", group_count, group_count);
+    let Some((markdown, cited)) = runner
+        .run(
+            PassStage::Final,
+            FINAL_SYSTEM_PROMPT,
+            final_prompt,
+            &nodes_as_chunks(&nodes),
+        )
+        .await?
+    else {
+        return Err(BlankFinalPass.into());
+    };
+    let mut frame_ids: Vec<i64> = Vec::new();
+    let mut saved_dates: Vec<String> = Vec::new();
+    for (index, node) in nodes.iter().enumerate() {
+        if !cited.contains(&(index as i64)) {
+            continue;
+        }
+        for id in &node.frame_ids {
+            if !frame_ids.contains(id) {
+                frame_ids.push(*id);
+            }
+        }
+        for date in &node.saved_dates {
+            if !saved_dates.contains(date) {
+                saved_dates.push(date.clone());
+            }
+        }
+    }
+    Ok(Some(MapReduceDone {
+        markdown,
+        frame_ids,
+        saved_dates,
+    }))
+}
+
+/// Consecutive reduce groups over `nodes` (time order kept): up to [`REDUCE_FANOUT`]
+/// children whose packed cost fits one reduce pass, so the planner never hands a reduce
+/// pass more than the packer keeps. A node larger than a whole pass forms its own group
+/// (passed through unreduced).
+fn reduce_groups(nodes: &[Node], reduce_budget: usize) -> Vec<std::ops::Range<usize>> {
+    let mut groups = Vec::new();
+    let mut start = 0usize;
+    let mut spent = 0usize;
+    for (index, node) in nodes.iter().enumerate() {
+        let cost = nodes_cost(std::slice::from_ref(node));
+        let full = index - start >= REDUCE_FANOUT;
+        if index > start && (full || spent + cost > reduce_budget) {
+            groups.push(start..index);
+            start = index;
+            spent = 0;
+        }
+        spent += cost;
+    }
+    if start < nodes.len() {
+        groups.push(start..nodes.len());
+    }
+    groups
+}
+
+/// Packed prompt cost of `nodes` as reduce/final pseudo-chunks.
+fn nodes_cost<N: std::borrow::Borrow<Node>>(nodes: &[N]) -> usize {
+    nodes
+        .iter()
+        .map(|node| {
+            RetrievedChunk {
+                frame_id: 0,
+                text: node.borrow().text.clone(),
+                score: 0.0,
+                captured_at: 0,
+                session: None,
+            }
+            .prompt_cost()
+        })
+        .sum()
+}
+
+/// Wraps section nodes as pseudo-chunks for a reduce/final pass. The frame tag is the
+/// node's index, so the provider's returned citations name exactly the nodes it packed.
+fn nodes_as_chunks<N: std::borrow::Borrow<Node>>(nodes: &[N]) -> Vec<RetrievedChunk> {
     nodes
         .iter()
         .enumerate()
-        .map(|(i, t)| RetrievedChunk {
+        .map(|(i, node)| RetrievedChunk {
             frame_id: i as i64,
-            text: t.clone(),
+            text: node.borrow().text.clone(),
             score: 0.0,
             captured_at: i as i64,
             session: None,
@@ -1946,6 +2326,11 @@ fn empty_output(periods_total: u32) -> ReportOutput {
         frames_summarized: 0,
         passes: 0,
         truncated: false,
+        pass_ceiling_reached: false,
+        blank_passes: 0,
+        pass_retries: 0,
+        frames_unsummarized: 0,
+        evidence_unreadable: false,
     }
 }
 
@@ -1978,7 +2363,7 @@ mod tests {
     use std::sync::Arc;
     use store::SqliteStore;
     use traits::{
-        AnswerDelta, EvidenceKind, InsightEvidence, InsightGenerator, InsightKind,
+        AnswerDelta, AnswerOpts, EvidenceKind, InsightEvidence, InsightGenerator, InsightKind,
         MemoryReportRange, NewFrame, NewInsight, NewSession, OcrResult, OpenLoopPayload,
         RecurrencePayload, ReportError, ReportRunKind, ReportRunPhase, ResumptionPayload,
         SavedReport, SemanticNeighbourPayload, SessionHost, SessionKind, SessionNeighbour,
@@ -2024,27 +2409,35 @@ mod tests {
         assert!(q.iter().all(|&x| x >= MIN_FRAMES_PER_PERIOD));
     }
 
+    fn node(text: String) -> Node {
+        Node {
+            text,
+            frame_ids: Vec::new(),
+            saved_dates: Vec::new(),
+        }
+    }
+
     #[test]
-    fn fits_single_pass_detects_overflow() {
-        let small = vec!["short summary".to_string(); 3];
-        assert!(fits_single_pass(&small, 512, REPORT_CTX_TOKENS, 0));
-        let huge = vec!["x".repeat(8_000); 7]; // ~28k tokens >> 8192
-        assert!(!fits_single_pass(&huge, 512, REPORT_CTX_TOKENS, 0));
+    fn final_budget_detects_overflow() {
+        let budget = PassBudget::new(&cfg(), REPORT_CTX_TOKENS);
+        let small: Vec<Node> = (0..3).map(|_| node("short summary".into())).collect();
+        assert!(nodes_cost(&small) <= budget.final_content_budget(""));
+        let huge: Vec<Node> = (0..7).map(|_| node("x".repeat(8_000))).collect(); // ~28k tokens
+        assert!(nodes_cost(&huge) > budget.final_content_budget(""));
         // A smaller provider context tightens the gate: summaries that fit 8192 no longer
         // fit a lowered window (mirrors a user-lowered `sidecar.ctx_size`).
-        let medium = vec!["lorem ipsum dolor ".repeat(60); 4];
-        assert!(fits_single_pass(&medium, 512, REPORT_CTX_TOKENS, 0));
-        assert!(!fits_single_pass(&medium, 512, 1_024, 0));
+        let medium: Vec<Node> = (0..4)
+            .map(|_| node("lorem ipsum dolor ".repeat(60)))
+            .collect();
+        assert!(nodes_cost(&medium) <= budget.final_content_budget(""));
+        let lowered = PassBudget::new(&cfg(), 1_024);
+        assert!(nodes_cost(&medium) > lowered.final_content_budget(""));
         // The instruction is charged against the same window: summaries that fit with the
         // base framing no longer fit once a large prompt is added to them, which is what a
         // data-dependent insights block does (`03 §8b`/`§8e`).
-        let instruction_cost = REPORT_CTX_TOKENS;
+        let window_sized_instruction = "x".repeat(REPORT_CTX_TOKENS * 2);
         assert!(
-            fits_single_pass(&medium, 512, REPORT_CTX_TOKENS, 0),
-            "the summaries alone fit the window"
-        );
-        assert!(
-            !fits_single_pass(&medium, 512, REPORT_CTX_TOKENS, instruction_cost),
+            nodes_cost(&medium) > budget.final_content_budget(&window_sized_instruction),
             "an instruction as large as the window leaves nothing for the summaries"
         );
     }
@@ -2060,7 +2453,9 @@ mod tests {
                 session: None,
             })
             .collect();
-        let batches = split_chunks_into_batches(chunks, 512, REPORT_CTX_TOKENS);
+        let per_batch = PassBudget::new(&cfg(), REPORT_CTX_TOKENS)
+            .map_content_budget(&map_instruction("part 9999", "range"));
+        let batches = split_chunks_into_batches(chunks, per_batch);
         let total: usize = batches.iter().map(|b| b.len()).sum();
         assert_eq!(total, 50, "no chunk dropped");
         assert!(
@@ -2114,6 +2509,7 @@ mod tests {
             weekly_top_k: 200,
             map_reduce_min_frames: 20,
             reply_budget: 512,
+            first_token_timeout_secs: 120,
         }
     }
 
@@ -4810,5 +5206,639 @@ mod tests {
                 "a mixed slice must not keep the renderable half"
             );
         }
+    }
+
+    // ---- A160 (`03 §8b`/`§8c`): sampling is not loss; blank passes; bounded passes ----
+
+    /// One recorded report pass: its stage (by system prompt), instruction and packed texts.
+    #[derive(Clone, Debug)]
+    struct PassRecord {
+        stage: &'static str,
+        context: Vec<String>,
+    }
+
+    fn stage_of(system: &str) -> &'static str {
+        if system == MAP_SYSTEM_PROMPT {
+            "map"
+        } else if system == REDUCE_SYSTEM_PROMPT {
+            "reduce"
+        } else {
+            "final"
+        }
+    }
+
+    /// Which `(call_index, stage)` passes a [`ScriptedAnswer`] answers blank.
+    type BlankScript = Box<dyn Fn(usize, &str) -> bool + Send + Sync>;
+
+    /// A scripted report provider: `blank(call_index, stage)` decides which passes return
+    /// blank text; every other pass answers with `reply` (or a short tag) and cites every
+    /// chunk it was given. `ctx` is the reported answer context, and every pass asserts the
+    /// planned content fits the shared [`report_pass_reserve`] exactly as the packer would.
+    struct ScriptedAnswer {
+        log: Arc<std::sync::Mutex<Vec<PassRecord>>>,
+        blank: BlankScript,
+        reply: Option<String>,
+        ctx: Option<u32>,
+        strict: bool,
+    }
+
+    impl ScriptedAnswer {
+        fn new(blank: impl Fn(usize, &str) -> bool + Send + Sync + 'static) -> Self {
+            Self {
+                log: Arc::new(std::sync::Mutex::new(Vec::new())),
+                blank: Box::new(blank),
+                reply: None,
+                ctx: None,
+                strict: true,
+            }
+        }
+        fn stages(&self) -> Vec<&'static str> {
+            self.log.lock().unwrap().iter().map(|r| r.stage).collect()
+        }
+        fn records(&self) -> Vec<PassRecord> {
+            self.log.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl AnswerProvider for ScriptedAnswer {
+        async fn answer(
+            &self,
+            _query: &str,
+            _context: &[RetrievedChunk],
+            _opts: AnswerOpts,
+            _tx: tokio::sync::mpsc::Sender<AnswerDelta>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn summarize(
+            &self,
+            _system: &str,
+            _instruction: &str,
+            _context: &[RetrievedChunk],
+            _opts: AnswerOpts,
+        ) -> Result<(String, Vec<i64>)> {
+            panic!("report passes must use summarize_report_pass");
+        }
+        async fn summarize_report_pass(
+            &self,
+            system: &str,
+            instruction: &str,
+            context: &[RetrievedChunk],
+            pass: ReportPassOpts,
+        ) -> Result<(String, Vec<i64>)> {
+            let ctx = self.ctx.unwrap_or(REPORT_CTX_TOKENS as u32);
+            let reply = effective_reply_budget(pass.max_tokens, ctx);
+            let budget =
+                (ctx as usize).saturating_sub(report_pass_reserve(system, instruction, reply));
+            // Emulate the packer: keep the prefix that fits (a lone oversized chunk is
+            // still sent), and in strict mode require that nothing planned was dropped.
+            let mut kept = 0usize;
+            let mut spent = 0usize;
+            for chunk in context {
+                let cost = chunk.prompt_cost();
+                if kept > 0 && spent + cost > budget {
+                    break;
+                }
+                kept += 1;
+                spent += cost;
+            }
+            if self.strict {
+                assert_eq!(
+                    kept,
+                    context.len(),
+                    "planned {} content tokens into a {} pass with a {budget}-token budget",
+                    chunks_cost(context.iter()),
+                    stage_of(system)
+                );
+            }
+            let context = &context[..kept];
+            let stage = stage_of(system);
+            let index = {
+                let mut log = self.log.lock().unwrap();
+                log.push(PassRecord {
+                    stage,
+                    context: context.iter().map(|c| c.text.clone()).collect(),
+                });
+                log.len() - 1
+            };
+            if (self.blank)(index, stage) {
+                return Ok(("  \n".to_string(), Vec::new()));
+            }
+            let cited: Vec<i64> = context.iter().map(|c| c.frame_id).collect();
+            let text = self
+                .reply
+                .clone()
+                .unwrap_or_else(|| format!("[{} items]", context.len()));
+            Ok((text, cited))
+        }
+        fn answer_context_budget(&self) -> Option<u32> {
+            self.ctx
+        }
+    }
+
+    fn cfg_with(daily_top_k: u32, map_reduce_min_frames: u32) -> ReportConfig {
+        ReportConfig {
+            daily_top_k,
+            map_reduce_min_frames,
+            ..cfg()
+        }
+    }
+
+    async fn daily(
+        store: &SqliteStore,
+        answer: &dyn AnswerProvider,
+        start: i64,
+        end: i64,
+        config: ReportConfig,
+    ) -> Result<ReportOutput> {
+        generate_report(
+            store,
+            answer,
+            ReportRange::Custom,
+            start,
+            end,
+            None,
+            None,
+            config,
+            None,
+            &AtomicBool::new(false),
+        )
+        .await
+    }
+
+    #[test]
+    fn plan_depth_single_period_ignores_weekly_cap() {
+        // One local day with ~2,000 frames and a 398 target: the 200 weekly cap no longer
+        // bounds a single-period window (decision C(a)).
+        assert_eq!(plan_depth(&[2_000], 398, 200), vec![398]);
+        // Still capped at the period's own frame count.
+        assert_eq!(plan_depth(&[150], 398, 200), vec![150]);
+    }
+
+    #[test]
+    fn multi_period_still_capped_by_weekly_top_k() {
+        assert_eq!(plan_depth(&[2_000, 2_000], 398, 200), vec![100, 100]);
+        let week = plan_depth(&[2_000; 7], 40, 200);
+        assert_eq!(week.iter().sum::<u32>(), 7 * (200 / 7));
+    }
+
+    #[test]
+    fn thinning_keeps_the_floor_and_spreads_evenly() {
+        let chunks: Vec<RetrievedChunk> = (0..10)
+            .map(|i| RetrievedChunk {
+                frame_id: i,
+                text: format!("frame {i}"),
+                score: 0.0,
+                captured_at: i,
+                session: None,
+            })
+            .collect();
+        let kept: Vec<i64> = thin_evenly(&chunks, 4).iter().map(|c| c.frame_id).collect();
+        assert_eq!(kept, vec![0, 3, 6, 9]);
+        let groups = vec![Group {
+            label: "day 1".into(),
+            chunks: chunks.clone(),
+        }];
+        // A plan that never fits returns the floor sample, never fewer frames.
+        let floor = thin_to_pass_budget(groups, |_| MAX_REPORT_PASSES + 1);
+        assert_eq!(floor[0].chunks.len(), MIN_FRAMES_PER_PERIOD as usize);
+    }
+
+    #[tokio::test]
+    async fn sample_thinned_to_pass_budget_is_not_truncated() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        // ~2,000 tokens per frame: three frames per map pass, so 600 frames would plan ~200
+        // map passes — far past the 64-pass ceiling before any model call.
+        let text = "dense screen text ".repeat(220);
+        seed_day_text(&store, 0, 600, &text).await;
+        let answer = ScriptedAnswer::new(|_, _| false);
+        let output = daily(&store, &answer, 0, DAY_MS, cfg_with(1_000, 20))
+            .await
+            .unwrap();
+        assert!(output.frames_sampled < 600, "the sample was thinned");
+        assert!(output.frames_sampled >= MIN_FRAMES_PER_PERIOD);
+        assert!(
+            output.passes <= MAX_REPORT_PASSES,
+            "{} passes",
+            output.passes
+        );
+        assert_eq!(output.frames_summarized, output.frames_sampled);
+        assert!(!output.pass_ceiling_reached);
+        assert!(!output.truncated, "thinning is sampling, not truncation");
+    }
+
+    #[tokio::test]
+    async fn coverage_sampling_alone_is_ok() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        seed_day(&store, 0, 2_000).await;
+        let answer = ScriptedAnswer::new(|_, _| false);
+        let output = daily(&store, &answer, 0, DAY_MS, cfg()).await.unwrap();
+        assert_eq!(output.frames_sampled, cfg().daily_top_k);
+        assert_eq!(output.frames_summarized, output.frames_sampled);
+        assert!(
+            !output.truncated,
+            "a 40-of-2,000 sample fully summarized is OK, not PARTIAL"
+        );
+        assert_eq!(output.frames_unsummarized, 0);
+    }
+
+    #[tokio::test]
+    async fn unsummarized_sampled_frames_are_partial() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        seed_day(&store, 0, 5).await;
+        let answer = FirstFrameOnly(FakeAnswer {
+            calls: Arc::new(AtomicUsize::new(0)),
+            big: false,
+        });
+        let output = daily(&store, &answer, 0, DAY_MS, cfg()).await.unwrap();
+        assert_eq!(output.frames_sampled, 5);
+        assert_eq!(output.frames_summarized, 1);
+        assert_eq!(output.frames_unsummarized, 4);
+        assert!(output.truncated);
+    }
+
+    #[tokio::test]
+    async fn blank_map_pass_retried_once_then_partial() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let day_one = seed_day(&store, 0, 4).await;
+        let day_two = seed_day(&store, DAY_MS, 4).await;
+        // Day 1's map pass and its retry are blank; everything else answers.
+        let answer = ScriptedAnswer::new(|index, stage| stage == "map" && index < 2);
+        let output = daily(&store, &answer, 0, 2 * DAY_MS, cfg_with(40, 0))
+            .await
+            .unwrap();
+        assert_eq!(answer.stages(), vec!["map", "map", "map", "final"]);
+        assert_eq!(output.passes, 4, "the retry counts in passes");
+        assert_eq!(output.pass_retries, 1);
+        assert_eq!(output.blank_passes, 1);
+        assert_eq!(output.frames_unsummarized, day_one.len() as u32);
+        assert_eq!(output.frame_ids, day_two);
+        assert!(output.truncated);
+    }
+
+    #[tokio::test]
+    async fn blank_map_pass_recovered_by_its_retry_is_ok() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        seed_day(&store, 0, 4).await;
+        seed_day(&store, DAY_MS, 4).await;
+        let answer = ScriptedAnswer::new(|index, _| index == 0);
+        let output = daily(&store, &answer, 0, 2 * DAY_MS, cfg_with(40, 0))
+            .await
+            .unwrap();
+        assert_eq!(output.pass_retries, 1);
+        assert_eq!(output.blank_passes, 0);
+        assert_eq!(output.frames_summarized, 8);
+        assert!(!output.truncated);
+    }
+
+    #[tokio::test]
+    async fn blank_reduce_never_yields_empty_node() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        for day in 0..7 {
+            seed_day(&store, day * DAY_MS, 3).await;
+        }
+        // ~2.1k-token map summaries force a reduce level; every reduce pass is blank.
+        let mut answer = ScriptedAnswer::new(|_, stage| stage == "reduce");
+        answer.reply = Some("lorem ".repeat(700));
+        answer.strict = false;
+        let output = daily(&store, &answer, 0, 7 * DAY_MS, cfg_with(40, 0))
+            .await
+            .unwrap();
+        let records = answer.records();
+        assert!(records.iter().any(|r| r.stage == "reduce"));
+        for record in records.iter().filter(|r| r.stage != "map") {
+            assert!(
+                record.context.iter().all(|text| !text.trim().is_empty()),
+                "a {} pass was handed an empty node",
+                record.stage
+            );
+        }
+        assert!(output.blank_passes >= 1);
+        assert!(output.truncated);
+        assert!(output.frames_unsummarized > 0);
+    }
+
+    #[tokio::test]
+    async fn blank_reduce_carries_children_that_fit_forward() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        for day in 0..7 {
+            seed_day(&store, day * DAY_MS, 3).await;
+        }
+        // Map summaries of ~1,100 tokens: seven do not fit the final pass, but six do, so a
+        // blank reduce carries its six children forward; the final reads what fits.
+        let mut answer = ScriptedAnswer::new(|_, stage| stage == "reduce");
+        answer.reply = Some("lorem ".repeat(370));
+        answer.strict = false;
+        let output = daily(&store, &answer, 0, 7 * DAY_MS, cfg_with(40, 0))
+            .await
+            .unwrap();
+        let finals: Vec<PassRecord> = answer
+            .records()
+            .into_iter()
+            .filter(|r| r.stage == "final")
+            .collect();
+        assert_eq!(finals.len(), 1);
+        assert!(output.blank_passes >= 1, "the reduce stayed blank");
+        assert!(
+            output.frames_summarized >= 6 * 3,
+            "the carried children were read by the final pass"
+        );
+        assert!(output.truncated, "a blank pass is a named loss");
+    }
+
+    #[tokio::test]
+    async fn blank_final_after_retry_is_generation_failed() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        seed_day(&store, 0, 5).await;
+        let answer = ScriptedAnswer::new(|_, stage| stage == "final");
+        let error = daily(&store, &answer, 0, DAY_MS, cfg()).await.unwrap_err();
+        assert!(is_blank_final_pass(&error));
+        assert_eq!(answer.stages(), vec!["final", "final"], "retried once");
+        let service = crate::report_service::execute(
+            &store,
+            crate::report_service::ReportExecutionRequest {
+                range: ReportRange::MemoryDaily,
+                start: 0,
+                end: DAY_MS,
+                prompt: None,
+                timezone: None,
+                config: cfg(),
+            },
+            || async {
+                Ok(Arc::new(ScriptedAnswer::new(|_, stage| stage == "final"))
+                    as Arc<dyn AnswerProvider>)
+            },
+            None,
+            &AtomicBool::new(false),
+        )
+        .await;
+        let Err(error) = service else {
+            panic!("a final pass still blank must fail");
+        };
+        assert_eq!(error.code, "GENERATION_FAILED");
+        assert!(error.message.contains("no usable text"));
+    }
+
+    #[tokio::test]
+    async fn pass_ceiling_is_partial() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        // 31 periods at the 3-frame floor with one-frame-per-pass text: 93 map passes even
+        // after thinning, so the run reaches the ceiling and says so.
+        let text = "oversized frame text ".repeat(900);
+        for day in 0..31 {
+            seed_day_text(&store, day * DAY_MS, 3, &text).await;
+        }
+        let answer = ScriptedAnswer::new(|_, _| false);
+        let output = daily(&store, &answer, 0, 31 * DAY_MS, cfg_with(3, 0))
+            .await
+            .unwrap();
+        assert!(output.pass_ceiling_reached);
+        assert!(output.truncated);
+        assert!(output.frames_unsummarized > 0);
+        assert!(output.passes <= MAX_REPORT_PASSES + 1, "{}", output.passes);
+    }
+
+    #[tokio::test]
+    async fn planner_batches_fit_inference_packer() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        // Uneven frame sizes and a lowered context: every batch the planner builds must fit
+        // the shared reserve with its real instruction (ScriptedAnswer asserts per pass).
+        for (day, words) in [(0i64, 37usize), (1, 211), (2, 90)] {
+            let text = "word ".repeat(words);
+            seed_day_text(&store, day * DAY_MS, 60, &text).await;
+        }
+        let mut answer = ScriptedAnswer::new(|_, _| false);
+        answer.ctx = Some(4_096);
+        let output = daily(&store, &answer, 0, 3 * DAY_MS, cfg_with(60, 0))
+            .await
+            .unwrap();
+        assert!(
+            answer.stages().iter().filter(|s| **s == "map").count() > 3,
+            "dense days split into several map passes"
+        );
+        assert_eq!(output.frames_summarized, output.frames_sampled);
+        assert!(!output.truncated);
+    }
+
+    #[tokio::test]
+    async fn relevance_path_truncation_unchanged() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        seed_day_text(&store, 0, 6, "quarterly planning spreadsheet review").await;
+        let run = |weekly_top_k: u32| {
+            let store = &store;
+            async move {
+                let answer = ScriptedAnswer::new(|_, _| false);
+                generate_report(
+                    store,
+                    &answer,
+                    ReportRange::Custom,
+                    0,
+                    DAY_MS,
+                    Some("quarterly planning"),
+                    None,
+                    ReportConfig {
+                        weekly_top_k,
+                        ..cfg()
+                    },
+                    None,
+                    &AtomicBool::new(false),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let capped = run(3).await;
+        assert_eq!(capped.frames_sampled, 3);
+        assert!(capped.truncated, "the search cap hit stays truncation");
+        let uncapped = run(50).await;
+        assert_eq!(uncapped.frames_sampled, 6);
+        assert!(!uncapped.truncated);
+    }
+
+    /// Seven OK dailies (each a sample of a much denser day) under the new rule.
+    async fn ok_week(store: &SqliteStore, frames_per_day: usize) -> (i64, i64) {
+        let (start, end) = week_bounds();
+        for (offset, date) in week_dates().iter().enumerate() {
+            let day_start = start + offset as i64 * DAY_MS;
+            let frames = seed_day(store, day_start + 1_000, frames_per_day).await;
+            store
+                .create_report_run(weekly_run(
+                    &format!("daily-{date}"),
+                    day_start,
+                    day_start + DAY_MS,
+                    date,
+                    frames,
+                    false,
+                    ReportOutcome::Ok,
+                ))
+                .await
+                .unwrap();
+        }
+        (start, end)
+    }
+
+    async fn week(
+        store: &SqliteStore,
+        answer: Arc<dyn AnswerProvider>,
+        start: i64,
+        end: i64,
+    ) -> Result<crate::report_service::WeeklyExecution, ReportError> {
+        execute_weekly(
+            store,
+            WeeklyExecutionRequest {
+                start,
+                end,
+                timezone: "Etc/UTC",
+                config: cfg_with(40, 0),
+            },
+            move || {
+                let answer = answer.clone();
+                async move { Ok(answer) }
+            },
+            None,
+            &AtomicBool::new(false),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn weekly_over_ok_sampled_dailies_is_ok() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let (start, end) = ok_week(&store, 4).await;
+        let answer: Arc<dyn AnswerProvider> = Arc::new(FakeAnswer {
+            calls: Arc::new(AtomicUsize::new(0)),
+            big: false,
+        });
+        let execution = week(&store, answer, start, end).await.unwrap();
+        assert!(execution.missing_local_dates.is_empty());
+        assert!(!execution.output.truncated);
+        assert_eq!(
+            execution.output.frames_summarized,
+            execution.output.frames_sampled
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_partial_daily_still_marks_day_missing() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let (start, end) = week_bounds();
+        let date = &week_dates()[0];
+        let frames = seed_day(&store, start + 1_000, 3).await;
+        // A daily saved PARTIAL under the old rule (sampling counted as loss) keeps its
+        // stored outcome: the week still reports the day as missing complete coverage.
+        store
+            .create_report_run(weekly_run(
+                "legacy-partial",
+                start,
+                start + DAY_MS,
+                date,
+                frames,
+                true,
+                ReportOutcome::Partial,
+            ))
+            .await
+            .unwrap();
+        let answer: Arc<dyn AnswerProvider> = Arc::new(FakeAnswer {
+            calls: Arc::new(AtomicUsize::new(0)),
+            big: false,
+        });
+        let execution = week(&store, answer, start, end).await.unwrap();
+        assert!(execution.missing_local_dates.contains(date));
+    }
+
+    #[tokio::test]
+    async fn weekly_blank_map_pass_retried_once_then_partial() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let (start, end) = ok_week(&store, 3).await;
+        let mut scripted = ScriptedAnswer::new(|index, stage| stage == "map" && index < 2);
+        scripted.reply = Some(format!(
+            "The week's work is described by daily run daily-{}.",
+            week_dates()[1]
+        ));
+        let scripted = Arc::new(scripted);
+        let execution = week(&store, scripted.clone(), start, end).await.unwrap();
+        let output = execution.output;
+        assert_eq!(&scripted.stages()[..3], &["map", "map", "map"]);
+        assert_eq!(output.pass_retries, 1);
+        assert_eq!(output.blank_passes, 1);
+        assert_eq!(output.frames_unsummarized, 3);
+        assert!(output.truncated);
+    }
+
+    #[tokio::test]
+    async fn weekly_blank_reduce_never_yields_empty_node() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let (start, end) = ok_week(&store, 3).await;
+        let mut scripted = ScriptedAnswer::new(|_, stage| stage == "reduce");
+        scripted.reply = Some("lorem ".repeat(700));
+        scripted.strict = false;
+        let scripted = Arc::new(scripted);
+        let execution = week(&store, scripted.clone(), start, end).await;
+        for record in scripted.records().iter().filter(|r| r.stage != "map") {
+            assert!(record.context.iter().all(|text| !text.trim().is_empty()));
+        }
+        assert!(scripted.records().iter().any(|r| r.stage == "reduce"));
+        // The weekly's citation gate may still refuse the synthesized prose; when it saves,
+        // the blank reduce is a named loss.
+        if let Ok(execution) = execution {
+            assert!(execution.output.blank_passes >= 1);
+            assert!(execution.output.truncated);
+        }
+    }
+
+    #[tokio::test]
+    async fn weekly_blank_final_after_retry_is_generation_failed() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let (start, end) = ok_week(&store, 3).await;
+        let scripted = Arc::new(ScriptedAnswer::new(|_, stage| stage == "final"));
+        let Err(error) = week(&store, scripted.clone(), start, end).await else {
+            panic!("a final weekly pass still blank must fail");
+        };
+        assert_eq!(error.code, "GENERATION_FAILED");
+        assert!(error.message.contains("no usable text"));
+        let finals = scripted.stages().iter().filter(|s| **s == "final").count();
+        assert_eq!(finals, 2, "the final pass is retried once");
+    }
+
+    #[tokio::test]
+    async fn weekly_sample_thinned_to_pass_budget_is_not_truncated() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let (start, end) = week_bounds();
+        let text = "dense screen text ".repeat(220);
+        let mut runs = Vec::new();
+        for (offset, date) in week_dates().iter().enumerate() {
+            let day_start = start + offset as i64 * DAY_MS;
+            let frames = seed_day_text(&store, day_start + 1_000, 40, &text).await;
+            runs.push(weekly_run(
+                &format!("daily-{date}"),
+                day_start,
+                day_start + DAY_MS,
+                date,
+                frames,
+                false,
+                ReportOutcome::Ok,
+            ));
+        }
+        let output = generate_weekly_synthesis(
+            &store,
+            &ScriptedAnswer::new(|_, _| false),
+            &runs,
+            start,
+            end,
+            "Etc/UTC",
+            cfg_with(40, 0),
+            None,
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+        assert!(
+            output.frames_sampled < 7 * 40,
+            "the week's evidence was thinned"
+        );
+        assert!(output.passes <= MAX_REPORT_PASSES);
+        assert_eq!(output.frames_unsummarized, 0);
+        assert!(!output.truncated, "thinning is sampling, not truncation");
     }
 }

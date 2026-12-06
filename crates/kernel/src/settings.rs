@@ -434,7 +434,10 @@ pub fn load_advanced_config_with_provenance(data_dir: &Path) -> AdvancedConfigLo
         max_results => "max_results",
     });
     let reports = advanced_section!(table, dirty, from_file, "reports", defaults.reports.clone(), {
+        first_token_timeout_secs => "first_token_timeout_secs",
         map_reduce_min_frames => "map_reduce_min_frames",
+        reply_budget => "reply_budget",
+        run_deadline_secs => "run_deadline_secs",
         weekly_top_k => "weekly_top_k",
     });
     let resume = advanced_section!(table, dirty, from_file, "resume", defaults.resume.clone(), {

@@ -530,6 +530,68 @@ pub fn effective_reply_budget(requested: u32, ctx_size: u32) -> u32 {
     requested.min((ctx_size / 2).max(1))
 }
 
+/// Chat-template and role-tag overhead the summary packer reserves on top of its prompts, so
+/// the assembled prompt leaves headroom for llama.cpp's own template tokens.
+pub const SUMMARY_TEMPLATE_OVERHEAD_TOKENS: usize = 96;
+
+/// The assistant prefill that requests reasoning off on a report pass (`03 §8b` Reasoning):
+/// a closed, non-empty think block. Measured 2026-12-06 on llama.cpp build 12629 with the
+/// Quality answer model: the per-request switches (`chat_template_kwargs.enable_thinking`,
+/// `reasoning_effort`, `reasoning_budget`) are ignored and the model spends the whole reply on
+/// reasoning, while a prefilled closed think block with one sentence inside makes it answer
+/// directly. An empty block (`<think>\n\n</think>`) and a bare `</think>` did not. Sent only
+/// when the loaded chat template uses `<think>`.
+pub const REPORT_REASONING_OFF_PREFILL: &str =
+    "<think>\nI will write the summary directly from the provided material.\n</think>\n\n";
+
+/// Prompt tokens a recall-report pass reserves before packing content (`03 §8b`): the reply
+/// reservation, the system prompt, the instruction, the reasoning-off prefill (reserved even
+/// when the template takes none, so the budget never depends on the loaded model) and the
+/// template overhead. The single definition the inference packer and the kernel batch
+/// planner share, so every frame the planner puts in a batch is packed.
+pub fn report_pass_reserve(system_prompt: &str, instruction: &str, reply_tokens: u32) -> usize {
+    reply_tokens as usize
+        + estimate_prompt_tokens(system_prompt)
+        + estimate_prompt_tokens(instruction)
+        + estimate_prompt_tokens(REPORT_REASONING_OFF_PREFILL)
+        + SUMMARY_TEMPLATE_OVERHEAD_TOKENS
+}
+
+/// Per-pass options of a recall-report pass (`03 §8b`), carried from [`ReportConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReportPassOpts {
+    /// Reply reservation (`reports.reply_budget`), capped by [`effective_reply_budget`].
+    pub max_tokens: u32,
+    /// No response data (headers or the first SSE piece) within this long of dispatch fails
+    /// the pass with [`FirstDataTimeout`] (`reports.first_token_timeout_secs`).
+    pub first_token_timeout: std::time::Duration,
+}
+
+/// A report pass that received no response data within its first-data bound (`03 §8b`
+/// Bounds). Typed so the report engine retries it like a blank pass instead of matching on
+/// error text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FirstDataTimeout {
+    pub after: std::time::Duration,
+}
+
+impl std::fmt::Display for FirstDataTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "report pass received no response data within {} s",
+            self.after.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for FirstDataTimeout {}
+
+/// True when `error` (or any error in its chain) is a [`FirstDataTimeout`].
+pub fn is_first_data_timeout(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<FirstDataTimeout>())
+}
+
 impl RetrievedChunk {
     /// The snippet header as placed in the prompt: `[frame <id>]`, or
     /// `[frame <id> | session <sid>: <label>]` when the chunk carries session context.
@@ -739,8 +801,35 @@ pub struct ReportConfig {
     pub weekly_top_k: u32,
     /// `reports.map_reduce_min_frames` — at/below ⇒ single pass; above ⇒ map-reduce.
     pub map_reduce_min_frames: u32,
-    /// Reply token budget (`n_predict`) for each summarize pass.
+    /// Reply token budget (`n_predict`) for each summarize pass (`reports.reply_budget`).
     pub reply_budget: u32,
+    /// First-data bound of each report pass (`reports.first_token_timeout_secs`).
+    pub first_token_timeout_secs: u32,
+}
+
+impl ReportConfig {
+    /// The report knobs from the daily UI key and the `[reports]` advanced section. The one
+    /// constructor daily, weekly and on-demand Recall reports share, so the reply budget and
+    /// first-data bound come from `advanced.toml` on every path (`03 §8`).
+    pub fn from_settings(daily_top_k: u32, reports: &crate::ReportsAdvanced) -> Self {
+        Self {
+            daily_top_k,
+            weekly_top_k: reports.weekly_top_k,
+            map_reduce_min_frames: reports.map_reduce_min_frames,
+            reply_budget: reports.reply_budget,
+            first_token_timeout_secs: reports.first_token_timeout_secs,
+        }
+    }
+
+    /// The per-pass options handed to [`crate::AnswerProvider::summarize_report_pass`].
+    pub fn pass_opts(&self) -> ReportPassOpts {
+        ReportPassOpts {
+            max_tokens: self.reply_budget,
+            first_token_timeout: std::time::Duration::from_secs(u64::from(
+                self.first_token_timeout_secs,
+            )),
+        }
+    }
 }
 
 /// The result of a report generation (`generate_report`, `03 §8b`). Carries the
@@ -765,8 +854,24 @@ pub struct ReportOutput {
     pub frames_summarized: u32,
     /// Total sidecar passes (map + reduce + final); `0` for a no-evidence report.
     pub passes: u32,
-    /// A structural bound forced coarser sampling than requested (honest framing).
+    /// The engine lost evidence it planned to read (`03 §8c` Coverage outcome): sampled
+    /// frames left unsummarized, the pass ceiling reached or a pass still blank after its
+    /// retry; on the prompt-based Recall path also the search-cap hit. Sampling never sets it.
     pub truncated: bool,
+    /// The run stopped adding passes at `MAX_REPORT_PASSES`. Not persisted; it names the
+    /// PARTIAL cause in the saved banner.
+    pub pass_ceiling_reached: bool,
+    /// Passes still blank (or without first data) after their one retry. Not persisted.
+    pub blank_passes: u32,
+    /// Retries spent on blank or first-data-timeout passes (counted in `passes`). Not
+    /// persisted; logged for the native check.
+    pub pass_retries: u32,
+    /// Sampled frames no read node carried into the final pass. Not persisted; it names the
+    /// PARTIAL cause in the saved banner.
+    pub frames_unsummarized: u32,
+    /// Weekly only: recorded daily evidence that could no longer be read back (retention).
+    /// Not persisted; it names the PARTIAL cause in the saved banner.
+    pub evidence_unreadable: bool,
 }
 
 #[cfg(test)]

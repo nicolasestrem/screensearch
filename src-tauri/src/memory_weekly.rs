@@ -588,6 +588,7 @@ mod tests {
             report_settings: kernel::settings::load_settings(&store).await,
             model_at_enqueue: None,
             advanced: None,
+            coverage_rule: None,
         })
         .unwrap();
         let now = stamp("2026-02-02T12:00:00Z");
@@ -658,6 +659,7 @@ mod tests {
             report_settings: kernel::settings::load_settings(&store).await,
             model_at_enqueue: None,
             advanced: None,
+            coverage_rule: None,
         })
         .unwrap();
         let now = stamp("2026-02-02T12:00:00Z");

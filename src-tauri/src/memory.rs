@@ -27,6 +27,10 @@ pub struct MemoryRuntime {
     wake: Notify,
     stopping: AtomicBool,
     cancel: Arc<AtomicBool>,
+    /// Set when the claimed run reached `reports.run_deadline_secs` (`03 §8b` Bounds).
+    /// Distinct from `cancel`/`stopping`: a deadline settles FAILED and never requeues;
+    /// cleared at every claim by [`arm_cancel_for_claim`].
+    deadline_hit: AtomicBool,
     active: AtomicBool,
     inference_settled: AtomicBool,
     join: StdMutex<Option<tokio::task::JoinHandle<()>>>,
@@ -39,6 +43,7 @@ impl MemoryRuntime {
             wake: Notify::new(),
             stopping: AtomicBool::new(false),
             cancel: Arc::new(AtomicBool::new(false)),
+            deadline_hit: AtomicBool::new(false),
             active: AtomicBool::new(false),
             inference_settled: AtomicBool::new(false),
             join: StdMutex::new(None),
@@ -97,6 +102,7 @@ fn shutdown_requested(runtime: &MemoryRuntime) -> bool {
 /// the reset cannot erase a `stop()` that raced the claim and generation still stops
 /// cooperatively.
 fn arm_cancel_for_claim(runtime: &MemoryRuntime) {
+    runtime.deadline_hit.store(false, Ordering::Release);
     runtime.cancel.store(false, Ordering::Release);
     if runtime.stopping.load(Ordering::Acquire) {
         runtime.cancel.store(true, Ordering::Release);
@@ -355,7 +361,15 @@ struct RunSnapshot {
     /// configuration.
     #[serde(default)]
     advanced: Option<RunAdvancedSnapshot>,
+    /// The coverage rule the run is generated under (`03 §8c` Coverage outcome): `2` for
+    /// every run enqueued since sampling stopped counting as loss. Absent in older
+    /// snapshots; the saved note's frontmatter carries it when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    coverage_rule: Option<u32>,
 }
+
+/// The `03 §8c` coverage rule stamped on new runs: PARTIAL means real loss, never sampling.
+pub(crate) const COVERAGE_RULE: u32 = 2;
 
 /// The `file-only` slice a saved report depends on (`03 §8`, 0.4.5 D6): report depth and
 /// the answer sidecar launch parameters. Captured at enqueue so Retry/restart keeps the
@@ -368,6 +382,12 @@ struct RunAdvancedSnapshot {
     weekly_top_k: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     map_reduce_min_frames: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reply_budget: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_token_timeout_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run_deadline_secs: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ngl: Option<u32>,
     /// Captured device selector. The outer option is "was it captured", the inner one is
@@ -402,6 +422,9 @@ impl RunAdvancedSnapshot {
         Self {
             weekly_top_k: Some(advanced.reports.weekly_top_k),
             map_reduce_min_frames: Some(advanced.reports.map_reduce_min_frames),
+            reply_budget: Some(advanced.reports.reply_budget),
+            first_token_timeout_secs: Some(advanced.reports.first_token_timeout_secs),
+            run_deadline_secs: Some(advanced.reports.run_deadline_secs),
             ngl: Some(advanced.sidecar.ngl),
             device: Some(advanced.sidecar.device.clone()),
             ctx_size: Some(advanced.sidecar.ctx_size),
@@ -419,6 +442,15 @@ impl RunAdvancedSnapshot {
         }
         if let Some(value) = self.map_reduce_min_frames {
             effective.reports.map_reduce_min_frames = value;
+        }
+        if let Some(value) = self.reply_budget {
+            effective.reports.reply_budget = value;
+        }
+        if let Some(value) = self.first_token_timeout_secs {
+            effective.reports.first_token_timeout_secs = value;
+        }
+        if let Some(value) = self.run_deadline_secs {
+            effective.reports.run_deadline_secs = value;
         }
         if let Some(value) = self.ngl {
             effective.sidecar.ngl = value;
@@ -497,6 +529,10 @@ fn legacy_advanced(snapshot: &str) -> Option<RunAdvancedSnapshot> {
     Some(RunAdvancedSnapshot {
         weekly_top_k: legacy.reports_weekly_top_k,
         map_reduce_min_frames: legacy.reports_map_reduce_min_frames,
+        // Keys that never lived in the typed settings: the startup values apply.
+        reply_budget: None,
+        first_token_timeout_secs: None,
+        run_deadline_secs: None,
         ngl: legacy.sidecar_ngl,
         device,
         ctx_size: legacy.sidecar_ctx_size,
@@ -519,6 +555,7 @@ async fn snapshot(state: &AppState, config: MemorySettings) -> Result<String, Re
         report_settings,
         model_at_enqueue,
         advanced: Some(RunAdvancedSnapshot::capture(&state.advanced)),
+        coverage_rule: Some(COVERAGE_RULE),
     })
     .map_err(storage)
 }
@@ -1047,7 +1084,45 @@ fn run_advanced(
         .unwrap_or_else(|| state_advanced.clone())
 }
 
-async fn generate(state: &AppState, run: &mut ReportRun) -> Result<(), ReportError> {
+/// The `03 §8b` run deadline message: no new error code, the deadline named in the text.
+fn run_deadline_error(deadline_secs: u32) -> ReportError {
+    fail(
+        "GENERATION_FAILED",
+        &format!(
+            "Report generation did not finish within its {deadline_secs} s run deadline (reports.run_deadline_secs); retry after checking the local model."
+        ),
+    )
+}
+
+/// Bounds one claimed daily or weekly generation by its run deadline (`03 §8b` Bounds).
+/// On expiry the generation future is dropped — which aborts the in-flight report pass
+/// and its sidecar stream — `deadline_hit` is set and the run fails with
+/// [`run_deadline_error`]. The shared `cancel` flag is left alone, so a deadline is never
+/// mistaken for shutdown and never requeues; a `stop()` that races it still wins.
+async fn with_run_deadline<T>(
+    runtime: &MemoryRuntime,
+    deadline: tokio::time::Instant,
+    deadline_secs: u32,
+    generation: impl std::future::Future<Output = Result<T, ReportError>>,
+) -> Result<T, ReportError> {
+    match tokio::time::timeout_at(deadline, generation).await {
+        Ok(result) => result,
+        Err(_) => {
+            runtime.deadline_hit.store(true, Ordering::Release);
+            tracing::warn!(
+                deadline_secs,
+                "memory report run reached its run deadline; the generation was stopped"
+            );
+            Err(run_deadline_error(deadline_secs))
+        }
+    }
+}
+
+async fn generate(
+    state: &AppState,
+    run: &mut ReportRun,
+    claimed_at: tokio::time::Instant,
+) -> Result<(), ReportError> {
     if run.result.is_some() {
         return Ok(());
     }
@@ -1061,31 +1136,35 @@ async fn generate(state: &AppState, run: &mut ReportRun) -> Result<(), ReportErr
     // when neither is present does the startup configuration apply.
     let advanced = run_advanced(&state.advanced, &config, &run.config_snapshot);
     let answer = state.answer.lock().expect("answer slot").clone();
-    let report_config = ReportConfig {
-        daily_top_k: settings.reports_daily_top_k,
-        weekly_top_k: advanced.reports.weekly_top_k,
-        map_reduce_min_frames: advanced.reports.map_reduce_min_frames,
-        reply_budget: crate::REPORT_REPLY_BUDGET,
-    };
+    let report_config =
+        ReportConfig::from_settings(settings.reports_daily_top_k, &advanced.reports);
+    let deadline_secs = advanced.reports.run_deadline_secs;
+    let deadline = claimed_at + Duration::from_secs(u64::from(deadline_secs));
+    let runtime = &state.memory_runtime;
     let resolve = move || {
         let advanced = advanced.clone();
         async move { resolve_answer(answer.clone(), settings, &advanced) }
     };
     match run.kind {
         ReportRunKind::Daily => {
-            let execution = kernel::report_service::execute(
-                store.as_ref(),
-                kernel::report_service::ReportExecutionRequest {
-                    range: ReportRange::MemoryDaily,
-                    start: run.window_start,
-                    end: run.window_end,
-                    prompt: None,
-                    timezone: Some(run.timezone.as_str()),
-                    config: report_config,
-                },
-                resolve,
-                None,
-                &state.memory_runtime.cancel,
+            let execution = with_run_deadline(
+                runtime,
+                deadline,
+                deadline_secs,
+                kernel::report_service::execute(
+                    store.as_ref(),
+                    kernel::report_service::ReportExecutionRequest {
+                        range: ReportRange::MemoryDaily,
+                        start: run.window_start,
+                        end: run.window_end,
+                        prompt: None,
+                        timezone: Some(run.timezone.as_str()),
+                        config: report_config,
+                    },
+                    resolve,
+                    None,
+                    &state.memory_runtime.cancel,
+                ),
             )
             .await?;
             let evidence = store
@@ -1095,17 +1174,22 @@ async fn generate(state: &AppState, run: &mut ReportRun) -> Result<(), ReportErr
             save_execution(run, execution, evidence)
         }
         ReportRunKind::WeeklySynthesis => {
-            let execution = kernel::report_service::execute_weekly(
-                store.as_ref(),
-                kernel::report_service::WeeklyExecutionRequest {
-                    start: run.window_start,
-                    end: run.window_end,
-                    timezone: run.timezone.as_str(),
-                    config: report_config,
-                },
-                resolve,
-                None,
-                &state.memory_runtime.cancel,
+            let execution = with_run_deadline(
+                runtime,
+                deadline,
+                deadline_secs,
+                kernel::report_service::execute_weekly(
+                    store.as_ref(),
+                    kernel::report_service::WeeklyExecutionRequest {
+                        start: run.window_start,
+                        end: run.window_end,
+                        timezone: run.timezone.as_str(),
+                        config: report_config,
+                    },
+                    resolve,
+                    None,
+                    &state.memory_runtime.cancel,
+                ),
             )
             .await?;
             let evidence = store
@@ -1124,9 +1208,9 @@ fn save_execution(
 ) -> Result<(), ReportError> {
     let out = execution.output;
     let in_progress = requested_range_in_progress(run)?;
-    let partial = out.truncated
-        || !evidence.missing_frame_ids.is_empty()
-        || (in_progress && out.mode != ReportMode::Empty);
+    let missing_evidence = !evidence.missing_frame_ids.is_empty();
+    let partial =
+        out.truncated || missing_evidence || (in_progress && out.mode != ReportMode::Empty);
     let as_of = if in_progress {
         format!("**In-progress coverage:** Selected dates are covered only as of {} (UTC); the final selected day was still in progress at enqueue time.\n\n", chrono::DateTime::<chrono::Utc>::from_timestamp_millis(run.window_end).ok_or_else(||fail("INVALID_CONFIG","Invalid saved cutoff."))?.to_rfc3339())
     } else {
@@ -1140,11 +1224,15 @@ fn save_execution(
         ReportOutcome::Ok
     });
     run.result = Some(SavedReport {
-        markdown: if partial {
-            format!("{as_of}**Partial coverage:** This report uses sampled evidence and does not cover all requested activity.\n\n{}",out.markdown)
-        } else {
-            format!("{as_of}{}", out.markdown)
-        },
+        markdown: format!(
+            "{as_of}{}{}",
+            if partial {
+                loss_banner(engine_loss_causes(&out, missing_evidence))
+            } else {
+                String::new()
+            },
+            out.markdown
+        ),
         model: execution.model,
         frame_ids: out.frame_ids,
         session_ids: evidence.session_ids,
@@ -1163,11 +1251,48 @@ fn save_execution(
     Ok(())
 }
 
-/// The weekly PARTIAL lead names the concrete gaps (`03 §8e`) — days without complete
-/// saved daily coverage, bounded sampling or deleted evidence — instead of reusing the
-/// daily sampled-evidence sentence, which would misstate a week whose gap is specific days.
+/// The losses a PARTIAL report names (`03 §8c` Coverage outcome): sampled frames left
+/// unsummarized, the pass limit, a pass still blank after its retry and recorded evidence no
+/// longer retained. Sampling is never named — it is not loss. A `truncated` output with no
+/// specific engine cause still names a loss rather than an empty banner.
+fn engine_loss_causes(out: &ReportOutput, missing_evidence: bool) -> Vec<String> {
+    let mut causes: Vec<String> = Vec::new();
+    if out.frames_unsummarized > 0 {
+        causes.push(format!(
+            "{} of {} sampled frames could not be summarized",
+            out.frames_unsummarized, out.frames_sampled
+        ));
+    }
+    if out.pass_ceiling_reached {
+        causes.push("the pass limit was reached".into());
+    }
+    if out.blank_passes > 0 {
+        causes.push("a summary pass returned no text".into());
+    }
+    if missing_evidence || out.evidence_unreadable {
+        causes.push("some recorded evidence is no longer retained".into());
+    }
+    if out.truncated && causes.is_empty() {
+        causes.push("some planned evidence could not be summarized".into());
+    }
+    causes
+}
+
+/// `**Partial coverage:** cause; cause.` — empty when no loss is named (an in-progress
+/// range is explained by its own as-of lead).
+fn loss_banner(causes: Vec<String>) -> String {
+    if causes.is_empty() {
+        String::new()
+    } else {
+        format!("**Partial coverage:** {}.\n\n", causes.join("; "))
+    }
+}
+
+/// The weekly PARTIAL lead names the concrete gaps (`03 §8e`): days without complete saved
+/// daily coverage, then the engine's own losses (`03 §8c` Coverage outcome). Sampling is
+/// never named.
 fn weekly_partial_banner(
-    truncated: bool,
+    out: &ReportOutput,
     missing_evidence: bool,
     missing_local_dates: &[String],
 ) -> String {
@@ -1178,15 +1303,8 @@ fn weekly_partial_banner(
             missing_local_dates.join(", ")
         ));
     }
-    if truncated {
-        causes.push("sampling was bounded below the week's observed activity".into());
-    }
-    if missing_evidence {
-        causes.push(
-            "some evidence recorded by the week's daily reports has since been deleted".into(),
-        );
-    }
-    format!("**Partial coverage:** {}.\n\n", causes.join("; "))
+    causes.extend(engine_loss_causes(out, missing_evidence));
+    loss_banner(causes)
 }
 
 /// Saves a weekly synthesis with the `03 §8e` truthful statuses: `NO_DATA` for a week
@@ -1211,7 +1329,7 @@ fn save_weekly_execution(
         ReportOutcome::Ok
     });
     let banner = if partial && out.mode != ReportMode::Empty {
-        weekly_partial_banner(out.truncated, missing_evidence, &missing_local_dates)
+        weekly_partial_banner(&out, missing_evidence, &missing_local_dates)
     } else {
         String::new()
     };
@@ -1966,14 +2084,20 @@ fn settle_failed_generation(
     }
 }
 
-async fn process_run(state: &AppState, mut run: ReportRun) -> Result<(), ReportError> {
+async fn process_run(
+    state: &AppState,
+    mut run: ReportRun,
+    claimed_at: tokio::time::Instant,
+) -> Result<(), ReportError> {
     let store = db(state)?;
     let config: RunSnapshot = serde_json::from_str(&run.config_snapshot).map_err(storage)?;
-    let settled = match generate(state, &mut run).await {
+    let settled = match generate(state, &mut run, claimed_at).await {
         Err(error) => {
             // Only `stop()` sets these flags. A genuine failure (e.g. model unavailable) that
             // coincides with a quit is requeued too, on purpose: the next start retries the run
             // and settles BLOCKED/FAILED then if the cause persists, so nothing is lost.
+            // A run deadline is not shutdown (`03 §8b`): it settles FAILED. A `stop()` that
+            // lands during or after it still wins and requeues.
             let interrupted = shutdown_requested(&state.memory_runtime);
             settle_failed_generation(&mut run, error, interrupted)
         }
@@ -1993,7 +2117,7 @@ async fn process_run(state: &AppState, mut run: ReportRun) -> Result<(), ReportE
         return Ok(());
     }
     // Error codes and messages are product-authored (no report text, OCR or chat_id), `03 §8c`.
-    tracing::info!(run_id=%run.run_id, kind=?run.kind, outcome=?run.outcome, frames_summarized=run.result.as_ref().map(|r|r.frames_summarized), error_code=run.error.as_ref().map(|e|e.code.as_str()), error_message=run.error.as_ref().map(|e|e.message.as_str()), "memory report generation finished");
+    tracing::info!(run_id=%run.run_id, kind=?run.kind, outcome=?run.outcome, frames_summarized=run.result.as_ref().map(|r|r.frames_summarized), run_deadline_hit=state.memory_runtime.deadline_hit.load(Ordering::Acquire), error_code=run.error.as_ref().map(|e|e.code.as_str()), error_message=run.error.as_ref().map(|e|e.message.as_str()), "memory report generation finished");
     let file_result = write_files(store.as_ref(), &run, &config).await;
     let telegram_result = deliver_telegram(state, &run, &config).await;
     file_result?;
@@ -2055,7 +2179,8 @@ pub fn start(app: &AppHandle) {
                     };
                     if claimed{
                         arm_cancel_for_claim(&runtime);notify(&handle);
-                        let result=process_run(&state,run).await;
+                        let claimed_at=tokio::time::Instant::now();
+                        let result=process_run(&state,run,claimed_at).await;
                         runtime.active.store(false,Ordering::Release);notify(&handle);
                         if let Err(error) = result { batch_error.get_or_insert(error); }
                     }else if run.result.is_some(){
@@ -3103,6 +3228,11 @@ mod tests {
                 frames_summarized: 1,
                 passes: 1,
                 truncated,
+                pass_ceiling_reached: false,
+                blank_passes: 0,
+                pass_retries: 0,
+                frames_unsummarized: 0,
+                evidence_unreadable: false,
             },
             model: Some("local-model".into()),
         };
@@ -3181,6 +3311,7 @@ mod tests {
             report_settings: Settings::default(),
             model_at_enqueue: None,
             advanced: None,
+            coverage_rule: None,
         };
         let mut first = run_fixture();
         first.run_id = uuid();
@@ -3243,6 +3374,7 @@ mod tests {
             report_settings: Settings::default(),
             model_at_enqueue: None,
             advanced: None,
+            coverage_rule: None,
         }
     }
 
@@ -3263,6 +3395,7 @@ mod tests {
             report_settings: Settings::default(),
             model_at_enqueue: None,
             advanced: Some(RunAdvancedSnapshot::capture(&advanced)),
+            coverage_rule: None,
         };
         let json = serde_json::to_string(&snapshot).unwrap();
         let restored: RunSnapshot = serde_json::from_str(&json).unwrap();
@@ -3294,6 +3427,199 @@ mod tests {
             effective.sidecar.idle_ttl_secs,
             startup.sidecar.idle_ttl_secs
         );
+    }
+
+    // ---- A160 (`03 §8b` Bounds, `03 §8c` Coverage outcome): run deadline, stamp, knobs ----
+
+    fn running_run() -> ReportRun {
+        let mut run = run_fixture();
+        run.phase = ReportRunPhase::Running;
+        run.outcome = None;
+        run.result = None;
+        run
+    }
+
+    #[tokio::test]
+    async fn run_deadline_settles_failed_with_deadline_message() {
+        let runtime = MemoryRuntime::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        let error = with_run_deadline(
+            &runtime,
+            deadline,
+            3_600,
+            std::future::pending::<Result<(), ReportError>>(),
+        )
+        .await
+        .expect_err("a generation past its deadline fails");
+        assert_eq!(error.code, "GENERATION_FAILED");
+        assert!(
+            error.message.contains("3600 s run deadline"),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("reports.run_deadline_secs"));
+        assert!(runtime.deadline_hit.load(Ordering::Acquire));
+        assert!(
+            !runtime.cancel.load(Ordering::Acquire),
+            "a deadline never raises the shutdown flag"
+        );
+        // A generation that finishes in time is untouched.
+        let finished = with_run_deadline(
+            &MemoryRuntime::new(),
+            tokio::time::Instant::now() + Duration::from_secs(60),
+            3_600,
+            async { Ok::<u32, ReportError>(7) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(finished, 7);
+    }
+
+    #[tokio::test]
+    async fn run_deadline_is_failed_not_requeued() {
+        let runtime = MemoryRuntime::new();
+        let error = with_run_deadline(
+            &runtime,
+            tokio::time::Instant::now() + Duration::from_millis(20),
+            600,
+            std::future::pending::<Result<(), ReportError>>(),
+        )
+        .await
+        .unwrap_err();
+        let mut run = running_run();
+        let interrupted = shutdown_requested(&runtime);
+        assert!(!interrupted, "a deadline is not shutdown");
+        assert_eq!(
+            settle_failed_generation(&mut run, error, interrupted),
+            FailedGeneration::Settled
+        );
+        assert_eq!(run.phase, ReportRunPhase::Finished);
+        assert_eq!(run.outcome, Some(ReportOutcome::Failed));
+        let error = run.error.expect("deadline error is persisted");
+        assert_eq!(error.code, "GENERATION_FAILED");
+        assert!(error.message.contains("run deadline"));
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_a_deadline_still_requeues() {
+        let runtime = MemoryRuntime::new();
+        let error = with_run_deadline(
+            &runtime,
+            tokio::time::Instant::now() + Duration::from_millis(20),
+            600,
+            std::future::pending::<Result<(), ReportError>>(),
+        )
+        .await
+        .unwrap_err();
+        // `stop()` lands while the deadline settles: shutdown wins.
+        runtime.stopping.store(true, Ordering::Release);
+        runtime.cancel.store(true, Ordering::Release);
+        let mut run = running_run();
+        assert_eq!(
+            settle_failed_generation(&mut run, error, shutdown_requested(&runtime)),
+            FailedGeneration::Requeued
+        );
+        assert_eq!(run.phase, ReportRunPhase::Queued);
+        assert_eq!(run.error, None);
+    }
+
+    #[test]
+    fn deadline_flag_is_cleared_at_the_next_claim() {
+        let runtime = MemoryRuntime::new();
+        runtime.deadline_hit.store(true, Ordering::Release);
+        arm_cancel_for_claim(&runtime);
+        assert!(!runtime.deadline_hit.load(Ordering::Acquire));
+        assert!(!runtime.cancel.load(Ordering::Acquire));
+        // A shutdown that already began is still re-asserted at the claim.
+        runtime.deadline_hit.store(true, Ordering::Release);
+        runtime.stopping.store(true, Ordering::Release);
+        arm_cancel_for_claim(&runtime);
+        assert!(!runtime.deadline_hit.load(Ordering::Acquire));
+        assert!(runtime.cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn new_runs_carry_coverage_rule_2_and_old_runs_parse_without_it() {
+        let snapshot = RunSnapshot {
+            version: 1,
+            memory: MemorySettings::default(),
+            report_settings: Settings::default(),
+            model_at_enqueue: None,
+            advanced: Some(RunAdvancedSnapshot::capture(&AdvancedConfig::default())),
+            coverage_rule: Some(COVERAGE_RULE),
+        };
+        let json = serde_json::to_string(&snapshot).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["coverage_rule"], 2);
+        // The note frontmatter reads the stamp from the run's snapshot.
+        let mut run = run_fixture();
+        run.config_snapshot = json;
+        run.outcome = Some(ReportOutcome::Ok);
+        let note = crate::memory_files::daily_note(&run, None).unwrap();
+        let metadata = crate::memory_files::parse_frontmatter(&note).unwrap();
+        assert_eq!(metadata.coverage_rule, Some(2));
+        assert_eq!(metadata.schema, 1, "an additive key needs no schema bump");
+        // A snapshot written before the stamp still parses and carries none.
+        let mut old_value = value.clone();
+        old_value
+            .as_object_mut()
+            .unwrap()
+            .remove("coverage_rule")
+            .expect("the stamp was written");
+        let old = old_value.to_string();
+        let parsed: RunSnapshot = serde_json::from_str(&old).unwrap();
+        assert_eq!(parsed.coverage_rule, None);
+        let mut legacy = run_fixture();
+        legacy.config_snapshot = old;
+        legacy.outcome = Some(ReportOutcome::Ok);
+        let note = crate::memory_files::daily_note(&legacy, None).unwrap();
+        assert!(!note.contains("coverage_rule"));
+        assert_eq!(
+            crate::memory_files::parse_frontmatter(&note)
+                .unwrap()
+                .coverage_rule,
+            None
+        );
+    }
+
+    #[test]
+    fn reply_budget_setting_replaces_the_constant_for_daily_weekly_and_recall() {
+        let mut enqueued = AdvancedConfig::default();
+        enqueued.reports.reply_budget = 4_096;
+        enqueued.reports.first_token_timeout_secs = 45;
+        enqueued.reports.run_deadline_secs = 900;
+        let snapshot = RunSnapshot {
+            version: 1,
+            memory: MemorySettings::default(),
+            report_settings: Settings::default(),
+            model_at_enqueue: None,
+            advanced: Some(RunAdvancedSnapshot::capture(&enqueued)),
+            coverage_rule: Some(COVERAGE_RULE),
+        };
+        let json = serde_json::to_string(&snapshot).unwrap();
+        let restored: RunSnapshot = serde_json::from_str(&json).unwrap();
+        // A later `advanced.toml` edit does not change a resumed daily/weekly run.
+        let mut startup = AdvancedConfig::default();
+        startup.reports.reply_budget = 1_024;
+        startup.reports.first_token_timeout_secs = 300;
+        startup.reports.run_deadline_secs = 7_200;
+        let effective = run_advanced(&startup, &restored, &json);
+        let daily_and_weekly = ReportConfig::from_settings(40, &effective.reports);
+        assert_eq!(daily_and_weekly.reply_budget, 4_096);
+        assert_eq!(daily_and_weekly.first_token_timeout_secs, 45);
+        assert_eq!(effective.reports.run_deadline_secs, 900);
+        // On-demand Recall reads the startup configuration directly.
+        let recall = ReportConfig::from_settings(40, &startup.reports);
+        assert_eq!(recall.reply_budget, 1_024);
+        assert_eq!(recall.first_token_timeout_secs, 300);
+        // A snapshot captured before these keys existed follows the startup values.
+        let mut older = RunAdvancedSnapshot::capture(&enqueued);
+        older.reply_budget = None;
+        older.first_token_timeout_secs = None;
+        older.run_deadline_secs = None;
+        let resolved = older.resolve(&startup);
+        assert_eq!(resolved.reports.reply_budget, 1_024);
+        assert_eq!(resolved.reports.run_deadline_secs, 7_200);
     }
 
     #[test]
@@ -3345,6 +3671,7 @@ mod tests {
             report_settings: Settings::default(),
             model_at_enqueue: None,
             advanced: Some(RunAdvancedSnapshot::capture(&captured)),
+            coverage_rule: None,
         };
         let json = serde_json::to_string(&snapshot).unwrap();
         let effective = run_advanced(&startup, &snapshot, &json);
@@ -3496,6 +3823,11 @@ mod tests {
                 frames_summarized: 2,
                 passes: 2,
                 truncated,
+                pass_ceiling_reached: false,
+                blank_passes: 0,
+                pass_retries: 0,
+                frames_unsummarized: 0,
+                evidence_unreadable: false,
             },
             model: Some("local-model".into()),
             daily_run_ids: vec!["daily-run-a".into(), "daily-run-b".into()],
@@ -3519,7 +3851,8 @@ mod tests {
                     daily_top_k: 24,
                     weekly_top_k: 200,
                     map_reduce_min_frames: 24,
-                    reply_budget: crate::REPORT_REPLY_BUDGET,
+                    reply_budget: traits::ReportsAdvanced::default().reply_budget,
+                    first_token_timeout_secs: 120,
                 },
             },
             || async {
@@ -3707,7 +4040,8 @@ mod tests {
             session_ids: vec![7],
             missing_frame_ids: vec![],
         };
-        // Truncated output is PARTIAL with a bounded-sampling banner naming no dates.
+        // Truncated output is PARTIAL with a loss banner naming no dates and never sampling
+        // (`03 §8c` Coverage outcome).
         let mut truncated = weekly_run_fixture();
         save_weekly_execution(
             &mut truncated,
@@ -3717,7 +4051,8 @@ mod tests {
         .unwrap();
         assert_eq!(truncated.outcome, Some(ReportOutcome::Partial));
         let saved = truncated.result.as_ref().unwrap();
-        assert!(saved.markdown.contains("sampling was bounded"));
+        assert!(saved.markdown.contains("could not be summarized"));
+        assert!(!saved.markdown.contains("sampl"));
         assert!(!saved
             .markdown
             .contains("missing complete saved daily coverage"));
@@ -3738,7 +4073,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .markdown
-            .contains("has since been deleted"));
+            .contains("some recorded evidence is no longer retained"));
         // Complete measured coverage is OK, with no banner at all.
         let mut complete = weekly_run_fixture();
         save_weekly_execution(
@@ -3756,39 +4091,71 @@ mod tests {
         assert_eq!(saved.frames_summarized, 2);
     }
 
-    #[test]
-    fn daily_run_partial_wording_is_unchanged() {
-        // The daily save path keeps its exact sampled-evidence wording (`03 §8c`);
-        // the weekly banner change must not leak into daily output.
+    fn daily_output(frames_sampled: u32, frames_summarized: u32) -> ReportOutput {
+        ReportOutput {
+            markdown: "Observed activity".into(),
+            frame_ids: (1..=i64::from(frames_summarized)).collect(),
+            cited_frame_ids: (1..=i64::from(frames_summarized)).collect(),
+            mode: ReportMode::MapReduce,
+            periods_total: 1,
+            periods_covered: 1,
+            frames_sampled,
+            frames_summarized,
+            passes: 3,
+            truncated: frames_summarized < frames_sampled,
+            pass_ceiling_reached: false,
+            blank_passes: 0,
+            pass_retries: 0,
+            frames_unsummarized: frames_sampled - frames_summarized,
+            evidence_unreadable: false,
+        }
+    }
+
+    fn save_daily(output: ReportOutput, missing_frame_ids: Vec<i64>) -> ReportRun {
         let mut run = run_fixture();
         save_execution(
             &mut run,
             kernel::report_service::ReportExecution {
-                output: ReportOutput {
-                    markdown: "Observed activity".into(),
-                    frame_ids: vec![1],
-                    cited_frame_ids: vec![1],
-                    mode: ReportMode::SinglePass,
-                    periods_total: 1,
-                    periods_covered: 1,
-                    frames_sampled: 1,
-                    frames_summarized: 1,
-                    passes: 1,
-                    truncated: true,
-                },
+                output,
                 model: Some("local-model".into()),
             },
             ReportEvidence {
                 session_ids: vec![],
-                missing_frame_ids: vec![],
+                missing_frame_ids,
             },
         )
         .unwrap();
+        run
+    }
+
+    #[test]
+    fn daily_partial_banner_names_the_loss() {
+        // `03 §8c` Coverage outcome: the banner names the loss that occurred, never
+        // "sampled evidence".
+        let run = save_daily(daily_output(40, 31), vec![]);
         assert_eq!(run.outcome, Some(ReportOutcome::Partial));
         assert_eq!(
             run.result.as_ref().unwrap().markdown,
-            "**Partial coverage:** This report uses sampled evidence and does not cover all requested activity.\n\nObserved activity"
+            "**Partial coverage:** 9 of 40 sampled frames could not be summarized.\n\nObserved activity"
         );
+        let mut output = daily_output(40, 40);
+        output.truncated = true;
+        output.pass_ceiling_reached = true;
+        output.blank_passes = 1;
+        let run = save_daily(output, vec![7]);
+        assert_eq!(
+            run.result.as_ref().unwrap().markdown,
+            "**Partial coverage:** the pass limit was reached; a summary pass returned no text; some recorded evidence is no longer retained.\n\nObserved activity"
+        );
+    }
+
+    #[test]
+    fn daily_sampling_alone_is_ok_without_a_banner() {
+        // 40 sampled frames of a much denser day, all summarized: OK, no banner.
+        let run = save_daily(daily_output(40, 40), vec![]);
+        assert_eq!(run.outcome, Some(ReportOutcome::Ok));
+        assert_eq!(run.result.as_ref().unwrap().markdown, "Observed activity");
+        assert!(!run.result.as_ref().unwrap().truncated);
     }
 
     #[tokio::test]

@@ -67,6 +67,10 @@ impl AdvancedConfig {
         self.reports.map_reduce_min_frames =
             clamp_u32(self.reports.map_reduce_min_frames, 1, 1_000);
         self.reports.weekly_top_k = clamp_u32(self.reports.weekly_top_k, 1, 2_000);
+        self.reports.reply_budget = clamp_u32(self.reports.reply_budget, 256, 8_192);
+        self.reports.first_token_timeout_secs =
+            clamp_u32(self.reports.first_token_timeout_secs, 10, 600);
+        self.reports.run_deadline_secs = clamp_u32(self.reports.run_deadline_secs, 600, 21_600);
 
         self.resume.min_dwell_secs = clamp_u32(self.resume.min_dwell_secs, 10, 86_400);
 
@@ -246,16 +250,28 @@ impl Default for OverlayAdvanced {
 #[ts(export, export_to = "../../../ui/src/bindings/")]
 #[serde(default)]
 pub struct ReportsAdvanced {
+    /// `reports.first_token_timeout_secs` - a report pass with no response data this long
+    /// after dispatch fails and is retried once (`03 §8b`), clamp 10..=600. Ask is unaffected.
+    pub first_token_timeout_secs: u32,
     /// `reports.map_reduce_min_frames` - frame count above which a range uses map-reduce.
     pub map_reduce_min_frames: u32,
-    /// `reports.weekly_top_k` - weekly report frame cap.
+    /// `reports.reply_budget` - per-pass reply reservation of every report pass, clamp
+    /// 256..=8192; capped at half the answer context by `effective_reply_budget`.
+    pub reply_budget: u32,
+    /// `reports.run_deadline_secs` - a daily or weekly run not finished this long after its
+    /// claim settles FAILED/`GENERATION_FAILED` (`03 §8b`), clamp 600..=21600.
+    pub run_deadline_secs: u32,
+    /// `reports.weekly_top_k` - summed sampled-frame cap for windows of two or more periods.
     pub weekly_top_k: u32,
 }
 
 impl Default for ReportsAdvanced {
     fn default() -> Self {
         Self {
+            first_token_timeout_secs: 120,
             map_reduce_min_frames: 20,
+            reply_budget: 2_048,
+            run_deadline_secs: 3_600,
             weekly_top_k: 200,
         }
     }

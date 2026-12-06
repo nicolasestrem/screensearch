@@ -70,6 +70,11 @@ pub struct Frontmatter {
     pub requested_range: Option<MemoryReportRange>,
     #[serde(default)]
     pub base_run_id: Option<String>,
+    /// `03 §8c` Coverage outcome: `2` on notes of runs generated under the rule that
+    /// sampling is not loss. Additive with a default like `requested_range`, so no schema
+    /// bump; absent on older notes, whose stored status keeps its original meaning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_rule: Option<u32>,
     pub schema: u32,
     pub run_id: String,
     pub source_id: String,
@@ -114,6 +119,24 @@ impl Frontmatter {
             1
         }
     }
+}
+
+/// The coverage rule stamped in the run's configuration snapshot at enqueue (`03 §8c`),
+/// `None` for runs enqueued before the stamp existed.
+fn run_coverage_rule(run: &ReportRun) -> Option<u32> {
+    serde_json::from_str::<serde_json::Value>(&run.config_snapshot)
+        .ok()?
+        .get("coverage_rule")?
+        .as_u64()
+        .and_then(|rule| u32::try_from(rule).ok())
+}
+
+/// `03 §8c`: every OK/PARTIAL note states its sampled and summarized counts.
+fn coverage_counts_line(report: &traits::SavedReport) -> String {
+    format!(
+        "\n\nCoverage: {} frames sampled, {} summarized. A sample is not an exhaustive account of captured activity.",
+        report.frames_sampled, report.frames_summarized
+    )
 }
 
 pub fn report_label(run: &ReportRun) -> String {
@@ -200,6 +223,7 @@ pub fn daily_note(run: &ReportRun, base_run_id: Option<&str>) -> anyhow::Result<
     let metadata = Frontmatter {
         requested_range: run.requested_range.clone(),
         base_run_id: base_run_id.map(str::to_owned),
+        coverage_rule: run_coverage_rule(run),
         // Stamped by `serialize_frontmatter` from the carried fields.
         schema: 1,
         run_id: run.run_id.clone(),
@@ -231,6 +255,9 @@ pub fn daily_note(run: &ReportRun, base_run_id: Option<&str>) -> anyhow::Result<
         text.push_str("> PARTIAL — coverage is incomplete; this is not an exhaustive account.\n\n");
     }
     text.push_str(&r.markdown);
+    if status != ReportOutcome::NoData {
+        text.push_str(&coverage_counts_line(r));
+    }
     text.push_str("\n\nEvidence IDs identify captured sources at generation time; later retention may remove them.\n");
     Ok(text)
 }
@@ -290,6 +317,7 @@ pub fn weekly_note(run: &ReportRun) -> anyhow::Result<String> {
     let metadata = Frontmatter {
         requested_range: run.requested_range.clone(),
         base_run_id: None,
+        coverage_rule: run_coverage_rule(run),
         schema: 2,
         run_id: run.run_id.clone(),
         source_id: run.source_id.clone(),
@@ -319,6 +347,7 @@ pub fn weekly_note(run: &ReportRun) -> anyhow::Result<String> {
         kernel::week_label(&run.timezone, run.window_start)?
     );
     text.push_str(&r.markdown);
+    text.push_str(&coverage_counts_line(r));
     text.push_str("\n\nEvidence IDs identify captured sources at generation time; later retention may remove them.\n");
     Ok(text)
 }
@@ -985,6 +1014,7 @@ mod tests {
         let m = Frontmatter {
             requested_range: None,
             base_run_id: None,
+            coverage_rule: None,
             schema: 1,
             run_id: "r".into(),
             source_id: "s".into(),
@@ -1016,6 +1046,7 @@ mod tests {
         Frontmatter {
             requested_range: None,
             base_run_id: None,
+            coverage_rule: None,
             schema: 2,
             run_id: "9b1f3d4e-5a6c-4f70-8a9b-0c1d2e3f4a5b".into(),
             source_id: "6c7d8e9f-0a1b-4c2d-8e3f-4a5b6c7d8e9f".into(),
@@ -1116,6 +1147,7 @@ body
         Frontmatter {
             requested_range: None,
             base_run_id: None,
+            coverage_rule: None,
             schema: 1,
             run_id: "3f2b6b1e-8a4c-4c3e-9b6a-1f2e3d4c5b6a".into(),
             source_id: "7c9d0e1f-2a3b-4c5d-8e9f-0a1b2c3d4e5f".into(),

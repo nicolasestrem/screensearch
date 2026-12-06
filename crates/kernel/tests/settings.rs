@@ -1006,6 +1006,61 @@ max_results = 1
 }
 
 #[test]
+fn advanced_report_pass_keys_parse_and_clamp() {
+    // `03 §8` A160 rows: `reports.reply_budget` 256..=8192, `first_token_timeout_secs`
+    // 10..=600, `run_deadline_secs` 600..=21600.
+    let defaults = AdvancedConfig::default();
+    assert_eq!(defaults.reports.reply_budget, 2_048);
+    assert_eq!(defaults.reports.first_token_timeout_secs, 120);
+    assert_eq!(defaults.reports.run_deadline_secs, 3_600);
+
+    let dir = tempfile::tempdir().unwrap();
+    write_advanced(
+        dir.path(),
+        r#"
+[reports]
+reply_budget = 4096
+first_token_timeout_secs = 45
+run_deadline_secs = 900
+"#,
+    );
+    let loaded = kernel::settings::load_advanced_config_with_provenance(dir.path());
+    assert_eq!(loaded.config.reports.reply_budget, 4_096);
+    assert_eq!(loaded.config.reports.first_token_timeout_secs, 45);
+    assert_eq!(loaded.config.reports.run_deadline_secs, 900);
+    assert_eq!(
+        loaded.from_file,
+        [
+            "reports.first_token_timeout_secs",
+            "reports.reply_budget",
+            "reports.run_deadline_secs"
+        ]
+    );
+
+    for (body, reply, first, deadline) in [
+        (
+            "reply_budget = 1\nfirst_token_timeout_secs = 1\nrun_deadline_secs = 1",
+            256,
+            10,
+            600,
+        ),
+        (
+            "reply_budget = 999999\nfirst_token_timeout_secs = 999999\nrun_deadline_secs = 999999",
+            8_192,
+            600,
+            21_600,
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        write_advanced(dir.path(), &format!("[reports]\n{body}\n"));
+        let config = kernel::settings::load_advanced_config_with_provenance(dir.path()).config;
+        assert_eq!(config.reports.reply_budget, reply);
+        assert_eq!(config.reports.first_token_timeout_secs, first);
+        assert_eq!(config.reports.run_deadline_secs, deadline);
+    }
+}
+
+#[test]
 fn advanced_reports_which_keys_came_from_the_file_not_the_defaults() {
     let dir = tempfile::tempdir().unwrap();
     write_advanced(
