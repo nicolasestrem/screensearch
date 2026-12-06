@@ -2909,6 +2909,7 @@ mod observed_health {
                 config_snapshot: "{}".into(),
                 created_at: 10,
                 updated_at: 10,
+                auto_retry: None,
             })
             .await
             .unwrap();

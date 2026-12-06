@@ -414,6 +414,7 @@ mod health_read_tests {
             config_snapshot: "{}".to_owned(),
             created_at,
             updated_at: created_at,
+            auto_retry: None,
         }
     }
 
