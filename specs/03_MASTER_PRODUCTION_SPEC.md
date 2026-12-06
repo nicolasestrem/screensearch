@@ -218,7 +218,7 @@ CREATE TABLE frames (
   monitor_index INTEGER NOT NULL,
   width         INTEGER NOT NULL,
   height        INTEGER NOT NULL,
-  image_path    TEXT    NOT NULL,          -- relative path to JPEG on disk
+  image_path    TEXT    NOT NULL,          -- relative path to the lossless WebP on disk
   content_hash  TEXT    NOT NULL,
   app_hint      TEXT, window_title TEXT, browser_url TEXT,  -- context (nullable)
   activity_type TEXT,                       -- filled by vision (nullable)
@@ -1937,7 +1937,7 @@ Obsidian folder settings (`memory.*`, owned by those sections and not counted in
 | `sidecar.recycle_rss_mb` | `0` = auto | file-only | advanced.toml | Auto → ceiling derived from total installed RAM, else clamp 8192..=131072 — the committed-RAM ceiling in MiB at which the sidecar is recycled. The 8 GiB floor matches the auto-ceiling minimum so an explicit value clears the vision model's ~6.8 GB warmup baseline and cannot trigger a recycle loop; 0 is recommended for most users. Resolved once at supervisor construction like `sidecar.idle_ttl_secs`, so changes apply on app restart. |
 | `storage.jpeg_quality` | `—` | deleted | — | Retired 0.3.2 PR5, provably inert since the lossless-WebP storage path (its own UI hint said it "has no effect today"); no live consumer. |
 | `storage.max_width` | `1280` | UI | Data | Stored frame width cap; OCR runs on the full-res frame before this resize. |
-| `storage.retention_days` | `0` = keep | UI | Data | `0` keeps everything; any other value prunes older frames. |
+| `storage.retention_days` | `30` | UI | Data | Days before a screenshot is deleted and its frame degrades to text (row, raw/content text, line spans, embeddings kept; `image_purged=1`); `0` keeps screenshots. Retention never deletes rows. |
 | `text.chrome_protect_min_chars` | `48` | file-only | advanced.toml | Lines longer than this are never suppressed for repeating. |
 | `text.chrome_region_buckets` | `8` | file-only | advanced.toml | Grid resolution for `region_bucket`. |
 | `text.chrome_suppress_min_seen` | `12` | file-only | advanced.toml | Appearances before a signature is marked chrome. |
