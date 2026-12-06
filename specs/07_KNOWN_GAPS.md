@@ -524,3 +524,29 @@ a windows only app RTFM").
   generated without `--persona` writes no such key and exports with the documented
   `northwind-tech` identity. Dev-only: no schema, settings, IPC, runtime or network change, and
   nothing outside the dev-only crate.
+
+## 2026-12-06 — Reliability arc: spec-silent points (maintainer decisions pending)
+
+Found while drafting the SPEC units of `docs/kickoffs/RELIABILITY-2026-12.md`. Each point is
+silent in `02`/`03`; none was guessed in code. Proposals are in `06` (#157–#168).
+
+1. **Windows session end.** `03 §7d` defines quit (tray menu, or window close with close-to-tray
+   off) as a clean shutdown but says nothing about sign-out, restart or power-off. Production log
+   gaps were all power-offs (step 1, `05`). Question: should `WM_ENDSESSION` run the graceful
+   shutdown, and within what budget? → `06` #168.
+2. **On-demand vision vs `embed_text` priority.** The code gives on-demand vision priority 10 and
+   cites `03 §5`, but `§5` only says "`embed_text` (priority normal)" (`03:579`). Question: which
+   lane is claimed first when both are queued? → `06` #161 / A161.
+3. **A failed scheduled week is a missed week.** This rule (PR #140) is recorded only in
+   `specs/archive/07_KNOWN_GAPS.v0.4.2.md:16-26`, never in `03 §8e`; its edge cases (a)–(d) are
+   still open. Question: write it into `§8e`, and does it hold once automatic retry exists? →
+   `06` #157 / A157 (d).
+4. **Reasoning in report passes.** `03 §8b`/`§8c` budget report passes in tokens but do not say
+   whether a reasoning model may think inside them; both registry answer models reason and the
+   reasoning shares the 2048-token reply budget. Question: request reasoning off per pass? →
+   `06` #160 / A160 (decision T).
+
+**Resolved in this arc, recorded elsewhere:** crash tracing (panic hook, unclean-exit marker, log
+retention) was spec-silent and is now normative in `03 §9`/`§6` on PR #185 (`06` #155). Shutdown
+cancellation of a report run was not silent: `03 §8c` already requires the run to return to
+queued; the code is fixed on `fix/memory-pipeline-visibility` (U2).

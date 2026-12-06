@@ -671,3 +671,16 @@ the command now rejects a destination that canonicalises to the source database 
 writing (usage text updated). Verified: direct and `./` spellings exit 1, the database is unchanged,
 and a normal export still succeeds. fmt/clippy clean, `cargo test -p evalfixture` 28 passed with the
 default digest still matching. Fourth commit on the PR; no merge, no bot replies.
+
+### 2026-12-06: Reliability arc, SPEC proposals (step 4)
+
+Wrote the SPEC units of `docs/kickoffs/RELIABILITY-2026-12.md` into `06` as rows #157–#168 with
+amendment texts A157–A166, and four spec-silent questions into `07`. Covered:
+- U2 automatic retry, U3 health, U4 capture supervisor, U5 PARTIAL semantics;
+- U6 vision budget, U8 background summaries, U9 hubs and extraction, U10 UIA, U11 storage;
+- the F16 wildcard API bind (configuration check, no spec change);
+- Windows session-end shutdown (#168).
+
+Each unit was drafted from a read-only reading of the cited `03` sections and code at `1335a5a`.
+Q5 entity names from the personal database are quoted as published in `05`, with local paths
+redacted. Nothing is implemented; every unit waits for a maintainer decision.
