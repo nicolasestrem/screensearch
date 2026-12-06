@@ -47,10 +47,10 @@ use rusqlite::{
 use traits::{
     AliasSource, ConnectedThread, EntityCatalogRow, EntityKind, EntitySummary, GraphBackfillStatus,
     GraphClusterInput, GraphClusterLink, GraphFrameInput, GraphHit, GraphProgress,
-    GraphSessionInput, GraphSessionInterval, GraphSessionLinkAggregate, GraphTableCounts,
-    NormalizationOutcome, NormalizationProposal, Result, SessionHost, SessionSummaryInput,
-    StoredThread, ThreadDraft, ThreadMemberDraft, ThreadOverrideDraft, ThreadOverrideKind,
-    ThreadOverridePayload, ThreadOverrideRow, ThreadPlan, ThreadSummary,
+    GraphRebuildCounts, GraphSessionInput, GraphSessionInterval, GraphSessionLinkAggregate,
+    GraphTableCounts, NormalizationOutcome, NormalizationProposal, Result, SessionHost,
+    SessionSummaryInput, StoredThread, ThreadDraft, ThreadMemberDraft, ThreadOverrideDraft,
+    ThreadOverrideKind, ThreadOverridePayload, ThreadOverrideRow, ThreadPlan, ThreadSummary,
 };
 
 use crate::insights::{decode_thread_summary, THREAD_SUMMARY_SELECT};
@@ -1459,6 +1459,107 @@ impl SqliteStore {
             }
             tx.commit()?;
             Ok(outcome)
+        })
+        .await
+    }
+
+    /// The rules-versioned rebuild (`03 §7h.6`, `06` #164): see the `Store` contract. One
+    /// transaction, so a crash leaves either the old graph and version or the deleted rows,
+    /// the new version and the pause target, never a half state. The deletes run in an order
+    /// that fires no `ON DELETE CASCADE`: links first, then heuristic aliases, then the
+    /// heuristic entities that no `llm`/`user` alias still names.
+    pub async fn graph_rules_rebuild(&self, version: u32) -> Result<Option<GraphRebuildCounts>> {
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let stored: Option<String> = tx
+                .query_row(
+                    "SELECT value FROM settings WHERE key = ?1",
+                    params![traits::GRAPH_RULES_VERSION_KEY],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let from_version = match stored {
+                None => 1,
+                Some(value) => value.trim().parse::<u32>().map_err(|error| {
+                    anyhow::anyhow!(
+                        "{} holds {value:?}, not a version number: {error}",
+                        traits::GRAPH_RULES_VERSION_KEY
+                    )
+                })?,
+            };
+            if from_version >= version {
+                return Ok(None);
+            }
+            let target_frame_id: Option<i64> = tx.query_row(
+                "SELECT MAX(frame_id) FROM jobs WHERE kind = 'graph_extract'",
+                [],
+                |row| row.get(0),
+            )?;
+            let links_deleted = tx.execute("DELETE FROM session_entities", [])? as u64;
+            let heuristic_aliases_deleted =
+                tx.execute("DELETE FROM entity_aliases WHERE source = 'heuristic'", [])? as u64;
+            let heuristic_entities_deleted = tx.execute(
+                "DELETE FROM entities
+                 WHERE source = 'heuristic'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM entity_aliases a WHERE a.entity_id = entities.id
+                   )",
+                [],
+            )? as u64;
+            let extract_jobs_deleted =
+                tx.execute("DELETE FROM jobs WHERE kind = 'graph_extract'", [])? as u64;
+            match target_frame_id {
+                Some(target) => {
+                    tx.execute(
+                        "INSERT INTO settings(key, value) VALUES (?1, ?2)
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                        params![traits::GRAPH_REBUILD_TARGET_KEY, target.to_string()],
+                    )?;
+                }
+                None => {
+                    tx.execute(
+                        "DELETE FROM settings WHERE key = ?1",
+                        params![traits::GRAPH_REBUILD_TARGET_KEY],
+                    )?;
+                }
+            }
+            tx.execute(
+                "INSERT INTO settings(key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![traits::GRAPH_RULES_VERSION_KEY, version.to_string()],
+            )?;
+            tx.commit()?;
+            Ok(Some(GraphRebuildCounts {
+                from_version,
+                links_deleted,
+                heuristic_aliases_deleted,
+                heuristic_entities_deleted,
+                extract_jobs_deleted,
+                target_frame_id,
+            }))
+        })
+        .await
+    }
+
+    /// Ends a rules rebuild (`03 §7h.6`): marks the graph-derived insight kinds stale and
+    /// clears the pause target, in one transaction. `semantic_neighbour` is left alone: it
+    /// derives from session vectors, which the rebuild does not touch (`03 §7j.5`: stale means
+    /// the row's entities or evidence changed).
+    pub async fn graph_finish_rebuild(&self) -> Result<u64> {
+        self.with_conn(move |conn| {
+            let tx = conn.unchecked_transaction()?;
+            let marked = tx.execute(
+                "UPDATE insights SET stale = 1
+                 WHERE stale = 0
+                   AND kind IN ('thread_activity', 'open_loop', 'recurrence', 'resumption')",
+                [],
+            )? as u64;
+            tx.execute(
+                "DELETE FROM settings WHERE key = ?1",
+                params![traits::GRAPH_REBUILD_TARGET_KEY],
+            )?;
+            tx.commit()?;
+            Ok(marked)
         })
         .await
     }
@@ -3385,5 +3486,249 @@ mod tests {
             total_hit_count, 6,
             "three processed frames across two links"
         );
+    }
+
+    /// Seeds one graph built by the old rules, every row kind the rebuild must treat
+    /// differently, plus unrelated jobs and insights; returns `(session_id, thread_a, thread_b)`.
+    async fn seed_rebuild_fixture(store: &SqliteStore) -> (i64, i64, i64) {
+        let frame_a = seed_frame(store, 1_000, "a").await;
+        let frame_b = seed_frame(store, 2_000, "b").await;
+        let session_id = store.insert_session(session(0, Some(5_000))).await.unwrap();
+        let other_session = store
+            .insert_session(session(10_000, Some(15_000)))
+            .await
+            .unwrap();
+        with_raw(store, |conn| {
+            conn.execute_batch(&format!(
+                "INSERT INTO entities (id, kind, canonical_name, normalized_key, source, confidence,
+                                       first_seen_at, last_seen_at) VALUES
+                   (1, 'ref',  'UTF-8',     'utf-8',     'heuristic', 0.85, 1, 1),
+                   (2, 'repo', 'acme/app',  'acme/app',  'heuristic', 0.95, 1, 1),
+                   (3, 'repo', 'acme/lib',  'acme/lib',  'heuristic', 0.95, 1, 1),
+                   (4, 'repo', 'acme/docs', 'acme/docs', 'heuristic', 0.95, 1, 1),
+                   (5, 'app',  'Planning',  'planning',  'llm',       0.70, 1, 1);
+                 INSERT INTO entity_aliases (entity_id, alias, source, confidence) VALUES
+                   (2, 'app repo', 'llm',       0.70),
+                   (2, 'acme-app', 'heuristic', 0.95),
+                   (3, 'the lib',  'user',      1.00),
+                   (4, 'docs',     'heuristic', 0.95),
+                   (5, 'planning', 'llm',       0.70);
+                 INSERT INTO session_entities (session_id, entity_id, hit_count, confidence,
+                                               first_seen_at, last_seen_at) VALUES
+                   ({session_id}, 1, 1, 0.85, 1, 1),
+                   ({session_id}, 2, 2, 0.95, 1, 1),
+                   ({other_session}, 2, 1, 0.95, 1, 1),
+                   ({other_session}, 4, 1, 0.95, 1, 1);
+                 INSERT INTO threads (id, title, cluster_key, first_seen_at, last_seen_at,
+                                      session_count) VALUES
+                   (10, 'acme/app', 'seed:2', 0, 5000, 1),
+                   (11, 'acme/docs', 'seed:4', 10000, 15000, 1);
+                 INSERT INTO thread_sessions (thread_id, session_id, confidence) VALUES
+                   (10, {session_id}, 0.95),
+                   (11, {other_session}, 0.95);
+                 INSERT INTO thread_overrides (kind, thread_id, target_thread_id, payload) VALUES
+                   ('rename', 10, NULL, '{{\"title\":\"App work\"}}'),
+                   ('merge', 11, 10, '{{\"session_ids\":[{other_session}]}}');
+                 INSERT INTO jobs (kind, frame_id, state) VALUES
+                   ('graph_extract', {frame_a}, 'done'),
+                   ('graph_extract', {frame_b}, 'dead'),
+                   ('graph_cluster', NULL, 'done'),
+                   ('embed_text', {frame_a}, 'pending');
+                 INSERT INTO insights (kind, window_start, window_end, payload, generator) VALUES
+                   ('thread_activity', 0, 10, '{{}}', 'heuristic'),
+                   ('recurrence', 0, 10, '{{}}', 'heuristic'),
+                   ('semantic_neighbour', 0, 10, '{{}}', 'heuristic');"
+            ))
+            .unwrap();
+        });
+        (session_id, 10, 11)
+    }
+
+    fn setting(store: &SqliteStore, key: &str) -> Option<String> {
+        with_raw(store, |conn| {
+            conn.query_row("SELECT value FROM settings WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
+            .map_or_else(
+                |error| match error {
+                    rusqlite::Error::QueryReturnedNoRows => None,
+                    other => panic!("read setting: {other}"),
+                },
+                Some,
+            )
+        })
+    }
+
+    fn ids(store: &SqliteStore, sql: &str) -> Vec<i64> {
+        with_raw(store, |conn| {
+            let mut stmt = conn.prepare(sql).unwrap();
+            stmt.query_map([], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<i64>>>()
+                .unwrap()
+        })
+    }
+
+    #[tokio::test]
+    async fn rules_rebuild_deletes_only_extractor_rows_and_keeps_model_user_and_thread_rows() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let (session_id, thread_a, thread_b) = seed_rebuild_fixture(&store).await;
+        let old_cursor = store.graph_backfill_status().await.unwrap().cursor;
+        let threads_before = row_count(&store, "threads");
+        let members_before = row_count(&store, "thread_sessions");
+        let overrides_before = row_count(&store, "thread_overrides");
+
+        let counts = store
+            .graph_rules_rebuild(2)
+            .await
+            .unwrap()
+            .expect("a missing version row is version 1, so the rebuild runs");
+
+        assert_eq!(counts.from_version, 1);
+        assert_eq!(counts.links_deleted, 4);
+        assert_eq!(counts.heuristic_aliases_deleted, 2, "acme-app and docs");
+        assert_eq!(
+            counts.heuristic_entities_deleted, 2,
+            "UTF-8 (no alias) and acme/docs (only a heuristic alias)"
+        );
+        assert_eq!(counts.extract_jobs_deleted, 2, "done and dead rows alike");
+        assert_eq!(counts.target_frame_id, old_cursor);
+
+        // Kept: the llm entity, the heuristic entities an llm or user alias names, those
+        // aliases, and every thread, member and override row.
+        assert_eq!(
+            ids(&store, "SELECT id FROM entities ORDER BY id"),
+            vec![2, 3, 5]
+        );
+        assert_eq!(
+            with_raw(&store, |conn| {
+                let mut stmt = conn
+                    .prepare("SELECT alias, source FROM entity_aliases ORDER BY alias")
+                    .unwrap();
+                stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<(String, String)>>>()
+                    .unwrap()
+            }),
+            vec![
+                ("app repo".to_string(), "llm".to_string()),
+                ("planning".to_string(), "llm".to_string()),
+                ("the lib".to_string(), "user".to_string()),
+            ]
+        );
+        assert_eq!(row_count(&store, "session_entities"), 0);
+        assert_eq!(row_count(&store, "threads"), threads_before);
+        assert_eq!(row_count(&store, "thread_sessions"), members_before);
+        assert_eq!(row_count(&store, "thread_overrides"), overrides_before);
+        assert_eq!(
+            ids(&store, "SELECT thread_id FROM thread_overrides ORDER BY id"),
+            vec![thread_a, thread_b]
+        );
+        assert_eq!(
+            ids(
+                &store,
+                &format!("SELECT thread_id FROM thread_sessions WHERE session_id = {session_id}")
+            ),
+            vec![thread_a]
+        );
+
+        // The queue cursor is empty, other job kinds are untouched.
+        assert_eq!(store.graph_backfill_status().await.unwrap().cursor, None);
+        assert_eq!(job_count(&store, "graph_cluster", "done"), 1);
+        assert_eq!(job_count(&store, "embed_text", "pending"), 1);
+
+        // Version and pause target are written in the same transaction.
+        assert_eq!(
+            setting(&store, traits::GRAPH_RULES_VERSION_KEY).as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            setting(&store, traits::GRAPH_REBUILD_TARGET_KEY),
+            old_cursor.map(|cursor| cursor.to_string())
+        );
+        // The rebuild itself marks nothing stale; that happens after the first pass.
+        assert_eq!(
+            ids(&store, "SELECT id FROM insights WHERE stale = 1"),
+            Vec::<i64>::new()
+        );
+    }
+
+    #[tokio::test]
+    async fn rules_rebuild_runs_once_per_version() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        seed_rebuild_fixture(&store).await;
+        assert!(store.graph_rules_rebuild(2).await.unwrap().is_some());
+        // Rows written after the rebuild (re-extraction) survive a second call.
+        let frame = seed_frame(&store, 3_000, "c").await;
+        with_raw(&store, |conn| {
+            conn.execute(
+                "INSERT INTO jobs (kind, frame_id, state) VALUES ('graph_extract', ?1, 'done')",
+                [frame],
+            )
+            .unwrap();
+        });
+        let entities = row_count(&store, "entities");
+        assert_eq!(store.graph_rules_rebuild(2).await.unwrap(), None);
+        assert_eq!(store.graph_rules_rebuild(1).await.unwrap(), None);
+        assert_eq!(job_count(&store, "graph_extract", "done"), 1);
+        assert_eq!(row_count(&store, "entities"), entities);
+        // A later bump runs again, from the version the previous one wrote.
+        let next = store
+            .graph_rules_rebuild(3)
+            .await
+            .unwrap()
+            .expect("bump to 3");
+        assert_eq!(next.from_version, 2);
+        assert_eq!(next.target_frame_id, Some(frame));
+    }
+
+    #[tokio::test]
+    async fn rules_rebuild_on_an_empty_graph_writes_the_version_and_no_pause_target() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let counts = store.graph_rules_rebuild(2).await.unwrap().expect("runs");
+        assert_eq!(counts.target_frame_id, None);
+        assert_eq!(counts.links_deleted + counts.extract_jobs_deleted, 0);
+        assert_eq!(setting(&store, traits::GRAPH_REBUILD_TARGET_KEY), None);
+        assert_eq!(
+            setting(&store, traits::GRAPH_RULES_VERSION_KEY).as_deref(),
+            Some("2")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unparseable_version_row_fails_the_rebuild_and_deletes_nothing() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        seed_rebuild_fixture(&store).await;
+        store
+            .set_setting(traits::GRAPH_RULES_VERSION_KEY, "two")
+            .await
+            .unwrap();
+        let links = row_count(&store, "session_entities");
+        assert!(store.graph_rules_rebuild(2).await.is_err());
+        assert_eq!(row_count(&store, "session_entities"), links);
+    }
+
+    #[tokio::test]
+    async fn finish_rebuild_marks_graph_insights_stale_and_clears_the_target() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        seed_rebuild_fixture(&store).await;
+        store.graph_rules_rebuild(2).await.unwrap().expect("runs");
+        assert!(setting(&store, traits::GRAPH_REBUILD_TARGET_KEY).is_some());
+        assert_eq!(store.graph_finish_rebuild().await.unwrap(), 2);
+        assert_eq!(setting(&store, traits::GRAPH_REBUILD_TARGET_KEY), None);
+        assert_eq!(
+            with_raw(&store, |conn| {
+                let mut stmt = conn
+                    .prepare("SELECT kind FROM insights WHERE stale = 1 ORDER BY kind")
+                    .unwrap();
+                stmt.query_map([], |row| row.get(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<Vec<String>>>()
+                    .unwrap()
+            }),
+            vec!["recurrence".to_string(), "thread_activity".to_string()],
+            "semantic_neighbour derives from session vectors and is left alone"
+        );
+        assert_eq!(store.graph_finish_rebuild().await.unwrap(), 0, "idempotent");
     }
 }

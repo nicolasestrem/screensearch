@@ -37,6 +37,7 @@ pub mod graph_backfill;
 mod graph_cluster;
 mod graph_extract;
 mod graph_normalize;
+mod graph_rebuild;
 mod graph_reconcile;
 mod graph_scheduler;
 pub mod insights;
