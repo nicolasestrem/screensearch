@@ -1556,3 +1556,247 @@ replies.
 **Verification (raw).** `cargo fmt --all -- --check` 0; `cargo clippy -p evalfixture --all-targets
 -- -D warnings` 0; `cargo test -p evalfixture` 28 passed, 0 failed (committed default digest still
 matches). Pushed as a fourth commit; PR stays open, no merge, no bot replies.
+
+
+### 2026-12-06 — Reliability arc, step 1: production database and Event Viewer checks (read-only)
+
+**Scope.** Kickoff `docs/kickoffs/RELIABILITY-2026-12.md` §4, run on the maintainer's Windows machine.
+The live database (`%APPDATA%/app.screensearchv2c.desktop/screensearch.db`, 2.39 GB plus a 7 MB WAL,
+installed app running) was copied with Python's `sqlite3` backup API from a `mode=ro` URI
+connection, so the source was never written; every query below ran against that copy, also opened
+`mode=ro`. No `vec0` table was read, so no extension was loaded. Redactions (maintainer decision,
+2026-12-06): the memory output folder, local file-system entity names and the user-profile prefix
+of paths; host and user names in Event Viewer lines. Everything else is the raw output.
+
+**Raw SQL output** (`python -I copy_and_query.py`, SQLite 3.53.4):
+
+```text
+sqlite 3.53.4 schema_version: (0,)
+
+### Report failures
+SELECT run_id, json_extract(payload,'$.outcome'), json_extract(payload,'$.error.message'), json_extract(payload,'$.result.passes'), json_extract(payload,'$.result.frames_sampled'), json_extract(payload,'$.result.frames_summarized'), created_at, updated_at FROM report_runs ORDER BY created_at;
+run_id | json_extract(payload,'$.outcome') | json_extract(payload,'$.error.message') | json_extract(payload,'$.result.passes') | json_extract(payload,'$.result.frames_sampled') | json_extract(payload,'$.result.frames_summarized') | created_at | updated_at
+'c8368b8f-6aa9-4186-ba16-57036fb49db6' | 'NO_DATA' | None | 0 | 0 | 0 | 1796055011541 | 1796055011556
+'f97df40e-fcfe-4490-bf8e-27ed0cfb8bba' | 'PARTIAL' | None | 57 | 189 | 180 | 1796238561542 | 1796264804252
+'284717be-4bbe-4b14-b310-647486430481' | 'FAILED' | 'Report generation failed or was cancelled; retry after checking the local model.' | None | None | None | 1796375402730 | 1796378931821
+'993c996c-46c8-475c-af63-9a68b98ec3ca' | 'FAILED' | 'Report generation produced no usable text despite captured evidence; check the local model or retry.' | None | None | None | 1796420488693 | 1796421194037
+'6134c1be-2e78-4c25-ab96-8d942ca0520d' | 'PARTIAL' | None | 30 | 199 | 162 | 1796497767179 | 1796498222448
+
+### Telegram deliveries
+SELECT run_id, state, json_extract(payload,'$.error.message') FROM report_deliveries WHERE json_extract(payload,'$.destination')='telegram';
+run_id | state | json_extract(payload,'$.error.message')
+'c8368b8f-6aa9-4186-ba16-57036fb49db6' | 'skipped' | 'Telegram was disabled for this report.'
+'f97df40e-fcfe-4490-bf8e-27ed0cfb8bba' | 'skipped' | 'Telegram was disabled for this report.'
+'284717be-4bbe-4b14-b310-647486430481' | 'skipped' | 'Telegram was disabled for this report.'
+'993c996c-46c8-475c-af63-9a68b98ec3ca' | 'skipped' | 'Telegram was disabled for this report.'
+'6134c1be-2e78-4c25-ab96-8d942ca0520d' | 'skipped' | 'Telegram was disabled for this report.'
+
+### Memory settings
+SELECT key,value FROM settings WHERE key LIKE 'memory.%' OR key='reports.daily_top_k';
+key | value
+'memory.source_id' | '31d7ed29-c0c0-4abd-a8db-f6f89330f972'
+'reports.daily_top_k' | '398'
+'memory.schedule.enabled' | 'true'
+'memory.schedule.local_time' | '"20:09"'
+'memory.schedule.timezone' | '"Europe/Paris"'
+'memory.schedule.output_folder' | '"[REDACTED output folder]"'
+'memory.telegram.enabled' | 'false'
+'memory.telegram.chat_id' | 'null'
+'memory.weekly.enabled' | 'false'
+'memory.weekly.local_time' | 'null'
+'memory.weekly.timezone' | 'null'
+'memory.telegram.weekly_enabled' | 'false'
+'memory.schedule.state' | '{"schedule_id":"d6b86f84-c26f-4126-bf68-890f5d3b92d0","activated_at":1796055003610,"last_window_end":1796425200000,"gap_start":null,"gap_end":null}'
+
+### Jobs
+SELECT kind, state, COUNT(*), MAX(last_error) FROM jobs GROUP BY kind, state;
+kind | state | COUNT(*) | MAX(last_error)
+'embed_text' | 'done' | 38298 | None
+'graph_backfill' | 'done' | 4621 | None
+'graph_cluster' | 'done' | 404 | None
+'graph_extract' | 'done' | 38294 | None
+'graph_normalize' | 'done' | 108 | None
+'insight_generate' | 'done' | 9935 | None
+'vision_tag' | 'dead' | 7 | 'load image %APPDATA%\\app.screensearchv2c.desktop\\frames/day-20779/1795386989330-0.webp: Format error decoding WebP: Invalid lossless signature: 0'
+'vision_tag' | 'done' | 35322 | 'vision analyze frame 9217: vision completion: sidecar completion timed out: deadline has elapsed'
+
+### Summaries
+SELECT COUNT(*), SUM(summary IS NOT NULL AND summary<>'') FROM sessions;
+COUNT(*) | SUM(summary IS NOT NULL AND summary<>'')
+44 | 0
+
+### Hub entity (Q5)
+SELECT e.kind, e.canonical_name, COUNT(*) n FROM session_entities se JOIN entities e ON e.id=se.entity_id WHERE se.confidence>=0.7 GROUP BY e.id HAVING n>=2 ORDER BY n DESC LIMIT 30;
+kind | canonical_name | n
+'file' | '[REDACTED local path]' | 31
+'ref' | 'UTF-8' | 22
+'repo' | 'github.com/nicolasestrem/conveyor' | 16
+'ref' | 'SHA-256' | 12
+'repo' | 'github.com/nicolasestrem/leophir.com' | 9
+'ref' | '#1' | 9
+'repo' | 'github.com/nicolasestrem/moki-words' | 8
+'ref' | 'GPT-6' | 8
+'repo' | 'github.com/DefinitelyTyped/DefinitelyTyped' | 7
+'ref' | 'GPT-62' | 7
+'repo' | 'github.com/TormaWformatjs/commit' | 6
+'ref' | 'GMT-5' | 6
+'repo' | 'github.com/nicolasestrem/wreck-blast' | 6
+'repo' | '[REDACTED local path]' | 6
+'file' | '[REDACTED local path]' | 6
+'repo' | 'github.com/nicolasestrem/conveyor-mockup' | 6
+'ref' | '#2' | 6
+'ref' | '#25' | 5
+'ref' | '#57' | 5
+'document' | 'README.md' | 5
+'document' | '5.txt' | 5
+'repo' | '[REDACTED local path]' | 5
+'repo' | 'github.com/nic01asestrem/conveyor' | 5
+'repo' | 'github.com/nicolasestrem/wreck—blast' | 4
+'ref' | '#10' | 4
+'repo' | 'github.com/nicolasestrem/JellyWrist' | 4
+'document' | 'app-ads.txt' | 4
+'file' | '[REDACTED local path]' | 4
+'file' | '[REDACTED local path]' | 4
+'ref' | '#5' | 4
+```
+
+**Event Viewer** (`Get-WinEvent`, Application 1000/1001/1002 and System 41/42/107/1074/6005/6006/6008,
+window −15 min to +90 min around the seven F2 timestamps, UTC; unrelated third-party faults and
+empty-message Application 1001/1002 shutdown entries omitted):
+
+```text
+=== 2026-11-23T07:16:00Z
+  2026-11-23T07:16:56Z System 1074 StartMenuExperienceHost.exe initiated the power off of computer [HOST] on behalf of user [USER]: Other (Unplanned) / Shutdown Type: power off
+  2026-11-23T07:17:04Z System 6006 The Event log service was stopped.
+  2026-11-23T07:32:04Z System 6005 The Event log service was started.
+=== 2026-11-23T12:11:00Z
+  2026-11-23T12:11:24Z System 1074 StartMenuExperienceHost.exe initiated the power off of computer [HOST] on behalf of user [USER]: Other (Unplanned) / Shutdown Type: power off
+  2026-11-23T12:11:29Z System 6006 The Event log service was stopped.
+  2026-11-23T12:12:28Z System 6005 The Event log service was started.
+  2026-11-23T12:12:53Z Application 1000 Faulting application name: screensearch.exe, version: 0.4.5.0 / Faulting module name: screensearch.exe, version: 0.4.5.0 / Exception code: 0xc0000409
+  2026-11-23T12:12:56Z Application 1001 Fault bucket 1454333160940338375, type 5 / Event Name: BEX64
+=== 2026-11-29T12:18:00Z
+  2026-11-29T12:50:50Z System 1074 StartMenuExperienceHost.exe initiated the power off of computer [HOST] on behalf of user [USER]: Other (Unplanned) / Shutdown Type: power off
+  2026-11-29T12:51:07Z System 6006 The Event log service was stopped.
+=== 2026-11-30T06:50:00Z
+  2026-11-30T06:43:24Z System 6005 The Event log service was started.
+  2026-11-30T06:56:55Z System 1074 StartMenuExperienceHost.exe initiated the power off of computer [HOST] on behalf of user [USER]: Other (Unplanned) / Shutdown Type: power off
+  2026-11-30T06:57:02Z System 6006 The Event log service was stopped.
+=== 2026-12-03T10:09:00Z
+  2026-12-03T10:09:39Z System 1074 StartMenuExperienceHost.exe initiated the restart of computer [HOST] on behalf of user [USER]: Other (Unplanned) / Shutdown Type: restart
+  2026-12-03T10:09:50Z System 6006 The Event log service was stopped.
+  2026-12-03T10:10:19Z System 6005 The Event log service was started.
+=== 2026-12-04T10:03:00Z
+  2026-12-04T10:03:53Z System 1074 StartMenuExperienceHost.exe initiated the restart of computer [HOST] on behalf of user [USER]: Other (Unplanned) / Shutdown Type: restart
+  2026-12-04T10:03:58Z System 6006 The Event log service was stopped.
+  2026-12-04T10:04:37Z System 6005 The Event log service was started.
+=== 2026-12-05T04:35:00Z
+  2026-12-05T04:36:22Z System 1074 StartMenuExperienceHost.exe initiated the power off of computer [HOST] on behalf of user [USER]: Other (Unplanned) / Shutdown Type: power off
+  2026-12-05T04:36:28Z System 6006 The Event log service was stopped.
+```
+
+**What this settles.**
+
+- **F2 (unclean ends) is mostly Windows shutdown, not crashes.** All seven log ends coincide with a
+  user-initiated power off or restart (System 1074) and no System 41/6008 (unexpected shutdown)
+  appears. The app does not run `graceful_shutdown` when Windows ends the session, so the log
+  just stops. The single real app crash is `screensearch.exe` 0.4.5 failing with `0xc0000409`
+  about 25 s after the system came back up on 11-23 at 12:12 UTC: the known launch panic (`06` #150, fixed in the 0.4.6 tree).
+  U1's run marker therefore has to distinguish "the system restarted since" from "same boot".
+- **F5 (Telegram) is configuration, not a defect.** `memory.telegram.enabled = false`; all five
+  deliveries carry the spec'd skip reason. Weekly synthesis is disabled too.
+- **F3/F4 confirmed.** Two PARTIAL runs (189/180 and 199/162 frames sampled/summarized), two FAILED
+  runs whose stored message is the generic one (the underlying cause was discarded, which U0 logs
+  from now on), and one NO_DATA. `reports.daily_top_k` is 398.
+- **F10 confirmed.** 44 sessions, 0 with a summary.
+- **F11's hub is not a domain.** The most-shared entities are a background-process `file` path
+  (31 of 44 sessions) and generic `ref` tokens (`UTF-8` 22, `SHA-256` 12, `#1` 9, `GMT-5` 6),
+  plus extraction noise (`C:/Program` as a repo, `GPT-62`). This feeds the U9 proposal in `06`.
+- **Jobs.** Nothing pending or failed: 7 dead `vision_tag` jobs (latest error: a WebP that does not
+  decode, "Invalid lossless signature"), and about 127,000 `done` rows that nothing prunes (F15).
+- **Not run.** The llama-server leak sampling (§4) needs a 1000-frame vision batch on the
+  installed build and was not run. The capture-recovery manual checks (monitor unplug, RDP and so
+  on) belong to U4 and were not run.
+
+### 2026-12-06 — Reliability arc, U0: silent-failure observability patch, Windows verification
+
+**Scope.** Branch `fix/silent-failure-observability` from `main` `1335a5a`;
+`git am docs/kickoffs/0001-silent-failure-observability.patch` applied cleanly as `921180b`. The patch was
+prepared on Linux (kernel and store only) and had never been built or run on Windows. It is applied
+unchanged, by maintainer decision (2026-12-06); its one behaviour change (one insight pass per idle
+episode) is `06` #154.
+
+**Toolchain note.** This machine had no Rust toolchain. With maintainer approval, rustup 1.29.3 was
+installed (`winget install Rustlang.Rustup`); `rust-toolchain.toml` then installed `1.95.0` with
+`cargo 1.95.0 (f2d3ce0bd 2026-03-21)`, `clippy 0.1.95 (59807616e1 2026-04-14)`,
+`rustfmt 1.9.0-stable (59807616e1 2026-04-14)`. The root `npm ci` (Tauri CLI) was also needed for
+`npm run dev`; the `CLAUDE.md` sequence only installs `ui/`.
+
+**Full verify sequence (raw step markers from the run log, HEAD `921180b`):**
+
+```text
+$ npm ci                      [exit 0]
+$ npm run lint                [exit 0]
+$ npm run build               [exit 0]
+$ node scripts/check-quinn-security.mjs   [exit 0]
+$ node scripts/stage-mcp.mjs  [exit 0]
+$ cargo fmt --all -- --check  [exit 0]
+$ cargo clippy --locked --workspace --all-targets -- -D warnings   [exit 0]
+$ cargo build --locked --workspace   [exit 0]
+$ cargo test --locked --workspace    [exit 0]
+$ git diff --exit-code -- ui/src/bindings   [exit 0]
+$ cargo run --locked -p doctor       [exit 0]
+ALL STEPS PASSED
+```
+
+Workspace test aggregate, summed over the 89 `test result:` lines: 1669 passed, 0 failed, 17 ignored.
+The patch's new tests, verbatim:
+
+```text
+test graph_cluster::tests::cluster_pass_message_carries_its_own_marker_and_every_count_as_name_value ... ok
+test graph_cluster::tests::progress_reports_counts_once_and_again_only_when_they_differ ... ok
+test graph_cluster::tests::a_pass_over_unchanged_counts_is_demoted_to_debug_until_the_counts_move ... ok
+test insights::tests::insights_failed_enqueue_precondition_does_not_spend_the_idle_episode ... ok
+test insights::tests::insights_idle_episode_ends_even_while_the_throttle_pauses_the_producer ... ok
+test insights::tests::insights_scheduler_enqueues_one_pass_per_idle_episode ... ok
+test worker_pool::tests::retry_exhaustion_prediction_matches_the_queue_dead_letter_rule ... ok
+test level_change_line_carries_the_sample_and_omits_unmonitored_arms ... ok
+```
+
+Doctor (informational): `[ OK ] WebView2 Evergreen Runtime v158.0.4370.61`,
+`[ OK ] Vulkan vulkan-1.dll loadable`, `[WARN] llama-server not on PATH` (expected; the sidecar is
+downloaded per profile).
+
+**Flakiness check.** The new capture tests use a thread-local subscriber, a pattern that flaked before
+(`05` 2026-11-21). `cargo test --locked -p kernel` was run five more times: every run printed the same
+eight `test result: ok.` lines (9, 6, 4, 32, 3, 235, 18, 17 passed; 0 failed in each), so there were
+no flakes in 5 of 5.
+
+**Live smoke, isolated profile** (`docs/DEV_STATE_OVERRIDE.md` overlay `app.screensearchv2c.devlaunch`,
+`advanced.toml` with `embed_text = false`, `vision_idle_enabled = false`; the installed profile was not
+opened). `npm run dev -- --config …` reached `capture started` 50 s after launch and ran another 150 s;
+only the launched process tree was stopped. Raw log:
+
+```text
+2026-12-06T11:31:27.316593Z  INFO screensearch_lib: store opened db=…\app.screensearchv2c.devlaunch\screensearch.db schema_version=15
+2026-12-06T11:31:27.331255Z  INFO kernel: sessions scheduler started
+2026-12-06T11:31:27.331429Z  INFO kernel: graph scheduler started
+2026-12-06T11:31:27.335021Z  INFO kernel: insight scheduler started
+2026-12-06T11:31:27.759744Z  INFO kernel: capture started
+2026-12-06T11:31:30.942392Z  INFO kernel: vision scheduler started
+2026-12-06T11:31:59.246657Z  INFO kernel::graph_cluster: graph cluster pass complete entities=0 entity_aliases=0 session_entities=0 threads=0 thread_sessions=0
+2026-12-06T11:32:27.395315Z  INFO kernel::insights: insight generation pass complete inserted=0
+```
+
+The cluster line appeared once at INFO and, with unchanged counts, did not repeat at INFO over the
+following passes, as designed. The empty profile had no throttle level change, report run or job
+failure, so the WARN/ERROR paths are covered by the unit tests above, not by this run.
+
+**Privacy review of the new fields.** `report_service.rs` now logs `error = %e` at WARN and
+`worker_pool.rs` logs retries at WARN. The sidecar error strings come from
+`crates/inference/src/client.rs:171-201`: a fixed context string plus llama-server's own HTTP error
+body capped at 2048 bytes; the prompt and frame text are never part of an error. The same strings
+already persist to `jobs.last_error`. One limitation noted for review: `%e` on an `anyhow::Error`
+prints only the outermost context, so a nested root cause (for example the timeout under "vision
+completion") can still be hidden; `{e:#}` would print the chain. Not changed here, so the patch stays
+as reviewed.

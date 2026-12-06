@@ -671,3 +671,16 @@ the command now rejects a destination that canonicalises to the source database 
 writing (usage text updated). Verified: direct and `./` spellings exit 1, the database is unchanged,
 and a normal export still succeeds. fmt/clippy clean, `cargo test -p evalfixture` 28 passed with the
 default digest still matching. Fourth commit on the PR; no merge, no bot replies.
+
+### 2026-12-06: Reliability arc step 1 and U0 (production evidence, silent-failure observability)
+
+Step 1 ran the kickoff's read-only checks on the production database copy and Event Viewer
+(`05`, same date). They changed three of the kickoff's readings: the seven "unclean ends" were
+user-initiated Windows power-offs and restarts, not crashes (the app does not shut down gracefully
+when Windows ends the session); Telegram never sends because it is disabled in settings; and the
+thread-clustering hub is a background executable path and generic `ref` tokens, not a domain.
+
+U0 applied the Linux-prepared patch unchanged on `fix/silent-failure-observability` and verified it
+on Windows: the full `CLAUDE.md` sequence passed, the new capture tests passed five reruns, and an
+isolated dev launch logged the new INFO pass lines. Its one behaviour change, one insight pass per
+idle episode, is `06` #154 for maintainer review.
