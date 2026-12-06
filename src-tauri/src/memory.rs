@@ -1546,6 +1546,7 @@ async fn write_files(
                 item.state = ReportDeliveryState::Skipped;
                 item.error = run.error.clone();
                 store.create_report_delivery(item).await.map_err(storage)?;
+                tracing::info!(run_id=%run.run_id, destination=?dest, state="skipped", outcome=?run.outcome, reason="the report has no saved result", "memory delivery skipped");
             }
         }
         return Ok(());
@@ -1658,6 +1659,7 @@ async fn skip_delivery(
     item.state = ReportDeliveryState::Skipped;
     item.error = Some(fail("WRITE_FAILED", message));
     store.create_report_delivery(item).await.map_err(storage)?;
+    tracing::info!(run_id=%run.run_id, destination=?destination, state="skipped", outcome=?run.outcome, reason=message, "memory delivery skipped");
     Ok(())
 }
 
@@ -1915,21 +1917,66 @@ fn settle_generation_failure(run: &mut ReportRun, error: ReportError) {
     run.error = Some(error);
 }
 
+/// What a failed generation does to its run.
+#[derive(Debug, PartialEq, Eq)]
+enum FailedGeneration {
+    /// Settled BLOCKED or FAILED; file and Telegram receipts follow.
+    Settled,
+    /// Interrupted by shutdown and returned to queued; no receipts are recorded.
+    Requeued,
+}
+
+/// Settles a failed generation (`03 §8c`). Shutdown cancellation is not an execution error:
+/// shutdown "preserves recoverable durable state" and "restart changes interrupted running
+/// generation to queued, preserving identity/config/window" (`03 §8c`), so an interrupted run
+/// goes back to queued/null with no error, exactly as startup recovery would leave a run that
+/// was still `running`. It is never persisted FAILED, so a weekly run is never recorded as a
+/// missed week because the app quit (`memory_weekly::record_failed_weeks`). Every other
+/// failure settles through [`settle_generation_failure`].
+fn settle_failed_generation(
+    run: &mut ReportRun,
+    error: ReportError,
+    interrupted: bool,
+) -> FailedGeneration {
+    if interrupted {
+        // A queued base run carries no result (`03 §8c` retry "when no result exists").
+        run.phase = ReportRunPhase::Queued;
+        run.outcome = None;
+        run.error = None;
+        run.result = None;
+        FailedGeneration::Requeued
+    } else {
+        settle_generation_failure(run, error);
+        FailedGeneration::Settled
+    }
+}
+
 async fn process_run(state: &AppState, mut run: ReportRun) -> Result<(), ReportError> {
     let store = db(state)?;
     let config: RunSnapshot = serde_json::from_str(&run.config_snapshot).map_err(storage)?;
-    if let Err(error) = generate(state, &mut run).await {
-        settle_generation_failure(&mut run, error);
-    } else {
-        run.phase = ReportRunPhase::Finished;
-        run.error = None;
-    }
+    let settled = match generate(state, &mut run).await {
+        Err(error) => {
+            // The worker resets `cancel` before each claim; only `stop()` sets it.
+            let interrupted = state.memory_runtime.cancel.load(Ordering::Acquire);
+            settle_failed_generation(&mut run, error, interrupted)
+        }
+        Ok(()) => {
+            run.phase = ReportRunPhase::Finished;
+            run.error = None;
+            FailedGeneration::Settled
+        }
+    };
     run.updated_at = now_ms();
     store
         .update_report_run(run.clone())
         .await
         .map_err(storage)?;
-    tracing::info!(run_id=%run.run_id, outcome=?run.outcome, frames_summarized=run.result.as_ref().map(|r|r.frames_summarized), error_code=run.error.as_ref().map(|e|e.code.as_str()), "memory report generation finished");
+    if settled == FailedGeneration::Requeued {
+        tracing::info!(run_id=%run.run_id, kind=?run.kind, "memory report run interrupted by shutdown; requeued for the next start");
+        return Ok(());
+    }
+    // Error codes and messages are product-authored (no report text, OCR or chat_id), `03 §8c`.
+    tracing::info!(run_id=%run.run_id, kind=?run.kind, outcome=?run.outcome, frames_summarized=run.result.as_ref().map(|r|r.frames_summarized), error_code=run.error.as_ref().map(|e|e.code.as_str()), error_message=run.error.as_ref().map(|e|e.message.as_str()), "memory report generation finished");
     let file_result = write_files(store.as_ref(), &run, &config).await;
     let telegram_result = deliver_telegram(state, &run, &config).await;
     file_result?;
@@ -1961,7 +2008,14 @@ pub fn start(app: &AppHandle) {
             store.recover_report_work(now_ms()).await.map_err(storage)?;
             Ok::<(),ReportError>(())
         }.await;
-        if let Err(error)=recovery{*runtime.last_error.lock().expect("memory error")=Some(error);notify(&handle);return;}
+        if let Err(error)=recovery{
+            tracing::error!(error_code=%error.code, error_message=%error.message, "memory report worker could not start: startup recovery failed; scheduled reports will not run");
+            *runtime.last_error.lock().expect("memory error")=Some(error);notify(&handle);return;
+        }
+        tracing::info!("memory report worker started");
+        // A failing pass repeats every 30 s; log it when the failure first appears or changes,
+        // and once when it clears, not on every pass.
+        let mut logged_pass_error:Option<(String,String)>=None;
         loop{
             if runtime.stopping.load(Ordering::Acquire){break;}
             let result=async{
@@ -2011,9 +2065,18 @@ pub fn start(app: &AppHandle) {
                 store.prune_report_runs(now_ms()-RETENTION_MS).await.map_err(storage)?;
                 match batch_error { Some(error) => Err(error), None => Ok(()) }
             }.await;
+            let pass_error=result.as_ref().err().map(|e|(e.code.clone(),e.message.clone()));
+            if pass_error!=logged_pass_error{
+                match &pass_error{
+                    Some((code,message))=>tracing::warn!(error_code=%code, error_message=%message, "memory report pass failed; retrying every 30 s"),
+                    None=>tracing::info!("memory report pass recovered"),
+                }
+                logged_pass_error=pass_error;
+            }
             *runtime.last_error.lock().expect("memory error")=result.err();notify(&handle);
             tokio::select!{_=runtime.wake.notified()=>{},_=tokio::time::sleep(Duration::from_secs(30))=>{}}
         }
+        tracing::info!("memory report worker stopped");
         runtime.active.store(false,Ordering::Release);notify(&handle);
     });
     *state.memory_runtime.join.lock().expect("memory worker") = Some(task);
@@ -2222,7 +2285,7 @@ async fn deliver_telegram(
             item.state = ReportDeliveryState::Skipped;
             item.error = Some(fail("DELIVERY_FAILED", reason));
             store.create_report_delivery(item).await.map_err(storage)?;
-            tracing::info!(run_id=%run.run_id, destination="telegram", state="skipped", outcome=?run.outcome, "memory delivery skipped");
+            tracing::info!(run_id=%run.run_id, destination="telegram", state="skipped", outcome=?run.outcome, reason, "memory delivery skipped");
             return Ok(());
         }
         let chat_id = config
@@ -3511,6 +3574,96 @@ mod tests {
         settle_generation_failure(&mut failed, fail("GENERATION_FAILED", "no usable text"));
         assert_eq!(failed.phase, ReportRunPhase::Finished);
         assert_eq!(failed.outcome, Some(ReportOutcome::Failed));
+    }
+
+    #[test]
+    fn shutdown_interrupted_generation_is_requeued_not_failed() {
+        // `03 §8c`: shutdown preserves recoverable state and an interrupted run returns to
+        // queued, preserving identity/config/window. The kernel maps a cancellation to
+        // GENERATION_FAILED, so the shutdown flag, not the code, decides.
+        let running = || {
+            let mut run = run_fixture();
+            run.phase = ReportRunPhase::Running;
+            run.outcome = None;
+            run.result = None;
+            run
+        };
+        let cancelled = || {
+            fail(
+                "GENERATION_FAILED",
+                "Report generation failed or was cancelled; retry after checking the local model.",
+            )
+        };
+
+        let mut interrupted = running();
+        let before = interrupted.clone();
+        // Even a result set before a late failure is dropped: a queued run has none.
+        interrupted.result = run_fixture().result;
+        assert_eq!(
+            settle_failed_generation(&mut interrupted, cancelled(), true),
+            FailedGeneration::Requeued
+        );
+        assert_eq!(interrupted.phase, ReportRunPhase::Queued);
+        assert_eq!(interrupted.outcome, None);
+        assert_eq!(interrupted.error, None);
+        assert!(interrupted.result.is_none());
+        assert_eq!(interrupted.run_id, before.run_id);
+        assert_eq!(interrupted.window_start, before.window_start);
+        assert_eq!(interrupted.window_end, before.window_end);
+        assert_eq!(interrupted.config_snapshot, before.config_snapshot);
+
+        // Without a shutdown the same error is an execution failure, as before.
+        let mut failed = running();
+        assert_eq!(
+            settle_failed_generation(&mut failed, cancelled(), false),
+            FailedGeneration::Settled
+        );
+        assert_eq!(failed.phase, ReportRunPhase::Finished);
+        assert_eq!(failed.outcome, Some(ReportOutcome::Failed));
+
+        // A missing prerequisite still settles BLOCKED when no shutdown is in progress.
+        let mut blocked = running();
+        settle_failed_generation(
+            &mut blocked,
+            fail("MODEL_UNAVAILABLE", "No answer model."),
+            false,
+        );
+        assert_eq!(blocked.outcome, Some(ReportOutcome::Blocked));
+    }
+
+    #[tokio::test]
+    async fn requeued_run_is_claimable_again_and_has_no_receipts() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut run = run_fixture();
+        run.phase = ReportRunPhase::Queued;
+        run.outcome = None;
+        run.result = None;
+        store.create_report_run(run.clone()).await.unwrap();
+        assert!(store.claim_report_run(&run.run_id, 10).await.unwrap());
+
+        let mut claimed = store
+            .get_report_run(&run.run_id)
+            .await
+            .unwrap()
+            .expect("claimed run");
+        assert_eq!(claimed.phase, ReportRunPhase::Running);
+        settle_failed_generation(&mut claimed, fail("GENERATION_FAILED", "cancelled"), true);
+        claimed.updated_at = 20;
+        store.update_report_run(claimed).await.unwrap();
+
+        let pending = store.list_pending_report_runs().await.unwrap();
+        let requeued = pending
+            .iter()
+            .find(|r| r.run_id == run.run_id)
+            .expect("requeued run is pending work");
+        assert_eq!(requeued.phase, ReportRunPhase::Queued);
+        assert!(store
+            .list_report_deliveries(&run.run_id)
+            .await
+            .unwrap()
+            .is_empty());
+        // The next start claims and generates it again.
+        assert!(store.claim_report_run(&run.run_id, 30).await.unwrap());
     }
 
     #[test]

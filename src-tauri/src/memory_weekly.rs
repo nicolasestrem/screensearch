@@ -791,6 +791,27 @@ mod tests {
         assert_eq!(gaps(&store).await.unwrap(), expected);
     }
 
+    #[tokio::test]
+    async fn weekly_run_interrupted_by_shutdown_is_not_a_missed_week() {
+        // Quitting the app mid-synthesis requeues the run (`03 §8c`); it must not land in the
+        // permanent missed-weeks history the way a FAILED scheduled run does.
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut run = run_fixture("interrupted-week", ReportRunKind::WeeklySynthesis, 100);
+        run.schedule_id = Some("weekly-schedule".into());
+        run.phase = ReportRunPhase::Running;
+        run.outcome = None;
+        let outcome = super::super::settle_failed_generation(
+            &mut run,
+            super::super::fail("GENERATION_FAILED", "cancelled"),
+            true,
+        );
+        assert_eq!(outcome, super::super::FailedGeneration::Requeued);
+        store.create_report_run(run).await.unwrap();
+
+        record_failed_weeks(&store).await.unwrap();
+        assert!(gaps(&store).await.unwrap().is_empty());
+    }
+
     fn notes_folder() -> String {
         std::env::temp_dir().to_string_lossy().into_owned()
     }
