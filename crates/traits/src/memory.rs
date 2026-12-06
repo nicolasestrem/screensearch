@@ -251,7 +251,8 @@ pub struct MemoryStatus {
     #[serde(default)]
     pub weekly_latest_run: Option<ReportRun>,
     // Weekly windows the schedule missed — skipped by bounded catch-up or a schedule
-    // change, or whose scheduled synthesis failed; never claimed as covered.
+    // change, or whose scheduled synthesis is terminally FAILED (automatic retries
+    // exhausted, not applicable or cancelled, `03 §8c`); never claimed as covered.
     #[serde(default)]
     pub weekly_missed_windows: Vec<crate::TimeRange>,
 }

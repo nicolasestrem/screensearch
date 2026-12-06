@@ -293,7 +293,7 @@ pub(super) async fn schedule_due(state: &AppState) -> Result<(), ReportError> {
     let store = db(state)?;
     let _guard = state.memory_runtime.control.lock().await;
     check_open(&state.memory_runtime)?;
-    // Failed scheduled weeks are recorded whether or not the schedule is still on, so
+    // Terminally failed scheduled weeks are recorded whether or not the schedule is still on, so
     // disabling right after a failure cannot hide it.
     record_failed_weeks(store.as_ref()).await?;
     let config = settings(store.as_ref()).await?;

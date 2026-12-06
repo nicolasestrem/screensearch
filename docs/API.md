@@ -330,6 +330,9 @@ above that frozen maximum and seek strictly **below** the last tuple. This bound
 frozen membership snapshot: equal-millisecond lower UUIDs, backdated inserts and clock rollback can
 admit newly created rows below the frozen tuple, and `phase`/`outcome` are **current observations**
 — a filtered re-list is not a status-update feed. Re-list the window to discover transitions.
+A scheduled base run's `FAILED` outcome is not terminal while a `03 §8c` automatic retry is
+pending: it can return to `queued`/`null` and finish with another outcome. Retry state is not
+projected.
 
 Response (`ReportPage`; illustrative, not live output):
 
