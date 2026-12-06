@@ -9,6 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added: crash tracing
+
+- A panic is logged at ERROR with its location and a backtrace, and also written straight to
+  `logs/panic.log`, so it survives a crash that ends the app before the log is flushed.
+- At startup the app reports whether the previous run ended without a clean exit, and whether the
+  system restarted since (Windows shut down while the app was running) or not (crash or forced
+  kill).
+- Logs keep the newest 14 daily files.
+- The inference sidecar's log from the previous start is kept as `llama-server.prev.log`, and every
+  sidecar exit the app observes is logged with its exit code.
+
+### Fixed: background failures are visible in the log
+
+- A failed memory report now logs the underlying error at WARN (cancellation at INFO, blank model
+  output as its own WARN) instead of only the `GENERATION_FAILED` code. Error codes and messages
+  returned to callers are unchanged.
+- A job retry logs at WARN and a dead-lettered job at ERROR, with kind, attempt and error.
+- The insight and session-embed schedulers log a one-line pass summary at INFO.
+- The cluster job's per-pass line is renamed `graph cluster pass complete` and is INFO only when
+  the counts changed. `graph backfill complete` remains the evidence driver's line.
+- A throttle level change logs the pressure sample that caused it.
+- The insight scheduler enqueues one pass per idle episode instead of one every tick while idle.
+
 ## [0.4.6] - 2026-11-10
 
 ### Fixed: updater startup race

@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -37,6 +37,7 @@ use kernel::{CaptureFactory, IdleSource, Kernel, KernelEvent};
 use store::SqliteStore;
 use tokio::task::JoinHandle;
 
+mod crash_trace;
 mod graph;
 mod local_api;
 mod memory;
@@ -1459,6 +1460,18 @@ pub fn run() {
             let log_dir = data_dir.join("logs");
             std::fs::create_dir_all(&log_dir)?;
             init_tracing(&log_dir);
+            // Crash tracing (`03 §9`): panics are logged with a backtrace from here on, and a
+            // run marker left by a run that never reached the clean-exit path is reported.
+            crash_trace::install_panic_hook(&log_dir);
+            let started_ms = now_ms();
+            let previous_run = crash_trace::mark_run_started(
+                &data_dir,
+                started_ms,
+                crash_trace::boot_time_ms(started_ms),
+            );
+            crash_trace::log_previous_run(&previous_run);
+            #[cfg(debug_assertions)]
+            crash_trace::spawn_debug_panic_if_requested();
 
             let db_path = data_dir.join("screensearch.db");
             let frames_dir = data_dir.join("frames");
@@ -1896,8 +1909,19 @@ pub fn run() {
             // cleanly, and shut the sidecar down. Best-effort: a job left `running` is
             // requeued by the startup stale-job sweep, and the Job Object would terminate
             // the sidecar anyway (`03 §6`).
-            if let tauri::RunEvent::ExitRequested { .. } = event {
-                tauri::async_runtime::block_on(graceful_shutdown(app_handle));
+            match event {
+                // Assumes the exit proceeds: nothing calls `api.prevent_exit()`. A future
+                // `prevent_exit` must skip this arm, or the app keeps running with its
+                // subsystems stopped, no run marker and file logging ended.
+                tauri::RunEvent::ExitRequested { .. } => {
+                    tauri::async_runtime::block_on(graceful_shutdown(app_handle));
+                    mark_clean_exit(app_handle);
+                    crash_trace::flush_logs();
+                }
+                // Last chance to drain the non-blocking log writer (idempotent; the
+                // clean-exit path above already did).
+                tauri::RunEvent::Exit => crash_trace::flush_logs(),
+                _ => {}
             }
         });
 }
@@ -1930,6 +1954,30 @@ pub(crate) async fn graceful_shutdown(app: &tauri::AppHandle) {
     let supervisor = state.supervisor.lock().expect("supervisor slot").clone();
     if let Some(supervisor) = supervisor {
         supervisor.shutdown().await;
+    }
+    tracing::info!("graceful shutdown complete");
+}
+
+/// Marks the run as having reached a clean exit by removing the run marker (`03 §9`). Called
+/// by each path that ends the process after [`graceful_shutdown`]: quit
+/// (`RunEvent::ExitRequested`) and the update install (`update::restart_to_apply_update`).
+pub(crate) fn mark_clean_exit(app: &tauri::AppHandle) {
+    match app.path().app_data_dir() {
+        Ok(data_dir) => crash_trace::clear_run_marker(&data_dir),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not resolve the data dir to clear the run marker")
+        }
+    }
+}
+
+/// Re-arms the run marker after a clean exit was abandoned (the update install failed and the
+/// process keeps running), so a later crash is still detected.
+pub(crate) fn rearm_run_marker(app: &tauri::AppHandle) {
+    if let Ok(data_dir) = app.path().app_data_dir() {
+        let now = now_ms();
+        // The marker was removed moments ago by `mark_clean_exit`; there is no previous run
+        // to report.
+        let _ = crash_trace::mark_run_started(&data_dir, now, crash_trace::boot_time_ms(now));
     }
 }
 
@@ -3093,19 +3141,17 @@ fn open_store(db_path: &Path) -> (Option<Arc<SqliteStore>>, ComponentReadiness) 
     }
 }
 
-/// Keeps the non-blocking file appender's worker alive for the process lifetime;
-/// dropping the guard would stop file logging.
-static LOG_GUARD: OnceLock<tracing_appender::non_blocking::WorkerGuard> = OnceLock::new();
-
-/// Console + daily-rotating file logging (`03 §9`). Privacy: callers must not log
+/// Console + daily-rotating file logging (`03 §9`), keeping the newest
+/// [`crash_trace::LOG_FILES_KEPT`] daily files. The writer guard is held by `crash_trace` so the
+/// clean-exit path can drain it ([`crash_trace::flush_logs`]). Privacy: callers must not log
 /// screen content or OCR text at info level.
 fn init_tracing(log_dir: &Path) {
     use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let file_appender = tracing_appender::rolling::daily(log_dir, "screensearch.log");
+    let file_appender = crash_trace::build_file_appender(log_dir);
     let (non_blocking, guard) = tracing_appender::non_blocking(file_appender);
-    let _ = LOG_GUARD.set(guard);
+    crash_trace::hold_log_guard(guard);
 
     let _ = tracing_subscriber::registry()
         .with(filter)
