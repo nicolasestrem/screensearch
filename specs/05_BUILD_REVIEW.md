@@ -1855,3 +1855,145 @@ as reviewed.
   ```
   **Not verified live:** the re-armed pass needs an idle machine (≥ 5 min) while a graph or
   session-vector catch-up drains; covered by the unit test only.
+
+### 2026-12-06 — Reliability arc, U1: crash tracing (panic hook, unclean-exit marker, log retention)
+
+**Scope.** Branch `fix/crash-trace` from `main` `1335a5a`, commit `bcef0b6`. The maintainer approved U1
+on 2026-12-06 although `03` was silent on all five pieces; the normative text is added in the same commit
+(`03 §9` "Crash tracing", `03 §6` item 4 "Diagnostics", `06` #155). New module
+`src-tauri/src/crash_trace.rs`; wiring in `lib.rs` (`init_tracing`, setup, run loop, `mark_clean_exit`)
+and `update.rs`; `crates/inference` `process.rs` (`exit_code`, `format_exit_code`, `previous_log_path`,
+previous-log move) and `supervisor.rs` (exit code on startup death, crash recovery and kill).
+
+**Design notes.**
+- The step 1 Event Viewer evidence showed the unexplained log ends were Windows power-offs. So the
+  marker records the boot time (`now − GetTickCount64`) and the startup warning says
+  `system restarted since` or `same boot`.
+- `graceful_shutdown` does not finalise the exit, because the update path keeps running when the install
+  fails. Each exit path calls `mark_clean_exit` (quit: then drains the log writer; update: re-arms the
+  marker if the install fails).
+- The file writer is non-blocking, so the panic hook also appends to `logs/panic.log` synchronously.
+  It drains the writer only for a main-thread panic, because elsewhere the process keeps running.
+- The first full run failed one guard test, `rebuild::settings::every_kv_key_constant_in_the_code_is_classified`:
+  it treats every dotted `&str` constant as a possible settings key. `panic.log` and `run.marker` are
+  file names, so they joined `NOT_KV_KEYS` beside `advanced.toml` and `screensearch.db`.
+
+**Full verify sequence (raw step markers, tree = `bcef0b6`):**
+
+```text
+$ npm ci	[exit 0]
+$ npm run lint	[exit 0]
+$ npm run build	[exit 0]
+$ node scripts/check-quinn-security.mjs	[exit 0]
+$ node scripts/stage-mcp.mjs	[exit 0]
+$ cargo fmt --all -- --check	[exit 0]
+$ cargo clippy --locked --workspace --all-targets -- -D warnings	[exit 0]
+$ cargo build --locked --workspace	[exit 0]
+$ cargo test --locked --workspace	[exit 0]
+$ git diff --exit-code -- ui/src/bindings	[exit 0]
+$ cargo run --locked -p doctor	[exit 0]
+ALL STEPS PASSED
+```
+
+Aggregate over 89 `test result:` lines: 1673 passed, 0 failed, 17 ignored. New and touched tests:
+
+```text
+test crash_trace::tests::no_marker_is_a_clean_previous_run ... ok
+test crash_trace::tests::marker_round_trips ... ok
+test crash_trace::tests::same_boot_marker_within_tolerance_is_same_boot ... ok
+test crash_trace::tests::marker_from_an_earlier_boot_is_a_system_restart ... ok
+test crash_trace::tests::malformed_marker_is_unreadable_not_clean ... ok
+test crash_trace::tests::mark_then_clear_leaves_no_marker_and_the_next_start_is_clean ... ok
+test crash_trace::tests::a_start_without_a_clear_is_reported_by_the_next_start ... ok
+test crash_trace::tests::panic_record_carries_location_payload_and_backtrace ... ok
+test crash_trace::tests::append_bounded_appends_then_truncates_past_the_cap ... ok
+test crash_trace::tests::appender_prunes_to_the_retention_count ... ok
+test process::tests::respawn_keeps_the_previous_log_and_reports_exit_codes ... ok
+test process::tests::exit_codes_format_as_hex_and_decimal ... ok
+test settings::tests::every_kv_key_constant_in_the_code_is_classified ... ok
+```
+
+`cargo test -p inference --test no_orphan`: `test killing_parent_terminates_job_bound_child ... ok`.
+
+**Live proof, isolated profile** (`app.screensearchv2c.devlaunch`, `npm run dev -- --config …`; only the
+launched processes were stopped; the installed profile was not touched).
+
+1. Launch, then `taskkill /F` of the app process only. The marker survived the kill:
+   `pid=20172 version=0.4.6 started_ms=1796557626179 boot_ms=1796461499070`.
+2. Relaunch. Raw line:
+   `2026-12-06T11:47:32.177283Z  WARN screensearch_lib::crash_trace: previous run ended uncleanly: the process ended without a clean exit (crash, panic or forced kill) previous_pid=20172 previous_version=0.4.6 previous_started_at=2026-12-06T11:47:06Z cause="same boot"`.
+   Then a clean quit by WM_CLOSE (`taskkill /PID` without `/F`, with `app.close_to_tray = false` set in
+   the isolated DB) ran the graceful path: `11:47:36.938487Z INFO kernel: capture stopped` …
+   `11:47:36.939512Z INFO screensearch_lib: graceful shutdown complete`. `run.marker` was gone afterwards.
+3. Relaunch with `SCREENSEARCH_DEBUG_PANIC_AFTER_SECS=20` (debug builds only). No `uncleanly` line on
+   this start. Raw lines:
+   `2026-12-06T11:48:08.821912Z ERROR screensearch_lib::crash_trace: panic thread=debug-panic location=src-tauri\src\crash_trace.rs:332:13 payload=debug panic requested by SCREENSEARCH_DEBUG_PANIC_AFTER_SECS backtrace=   0: std::backtrace_rs::backtrace::win64::trace …`
+   and `logs/panic.log`:
+   ```text
+   2026-12-06T11:48:08.821Z PANIC thread=debug-panic location=src-tauri\src\crash_trace.rs:332:13 version=0.4.6
+   payload: debug panic requested by SCREENSEARCH_DEBUG_PANIC_AFTER_SECS
+   backtrace:
+      0: std::backtrace_rs::backtrace::win64::trace
+   …
+      4: screensearch_lib::crash_trace::install_panic_hook::closure$0
+                at .\src\crash_trace.rs:95
+   ```
+   The app was still running after the off-main-thread panic (`screensearch.exe 29488 … 430,624 K`),
+   then quit cleanly; `run.marker` was gone. `logs/` held `panic.log` and `screensearch.log.2026-12-06`.
+
+**Not verified live.** The isolated profile has no model, so `llama-server` never spawned. The
+previous-log move and the exit codes are verified by the process test above, which spawns real Windows
+children through the same `spawn_suspended` path (exit 7 and 0, `llama-server.prev.log` holding the first
+child's output). A real sidecar crash with its exit code has not been observed. The 14-file retention is
+verified by the unit test, not by a 15-day run. A release build was not launched, so the stripped-symbol
+backtrace (`06` #156) has not been seen.
+
+**Review follow-up (2026-12-06, PR #185 bot reviews), commit `fa31b58`.**
+- **Updater install skipped the log flush (applied).** Confirmed in the pinned plugin source
+  (`tauri-plugin-updater-2.10.1/src/updater.rs`, Windows `install_inner`): it runs
+  `on_before_exit`, launches the installer with `ShellExecuteW`, then calls
+  `std::process::exit(0)`, so neither `RunEvent` arm runs. The plugin's default hook is
+  `app_handle.cleanup_before_exit()` (`src/lib.rs`, `updater_builder`). `update.rs` now builds the
+  updater with a hook that calls `cleanup_before_exit()` and then `crash_trace::flush_logs()`. A
+  failed install (extraction error) returns before the hook, so file logging stays alive and the
+  marker is re-armed as before. `03 §9` "Flush" says so.
+- **`ExitRequested` and `prevent_exit` (documented).** Nothing calls `prevent_exit`; a comment on
+  the arm says a future `prevent_exit` must skip it.
+- **Cause label is a hint (documented).** `03 §9` now says boot time is wall clock minus
+  `GetTickCount64`, so hibernation, Fast Startup and large clock corrections can mislabel
+  `system restarted since` / `same boot`; pid, version and start time are logged either way.
+- **`rearm_run_marker`** now discards the returned `PreviousRun` with an explicit `let _ =` and a
+  comment.
+- **`stop_child` exit code read (no change).** `kill_and_confirm` polls `pid_alive` until the
+  process is gone (bounded by `PROCESS_EXIT_WAIT`) and reads `exit_code()` only in the
+  not-alive branch, so the read follows the exit. The crash-recovery `warn` reads before the kill
+  by design, as its comment says.
+- Full gate (tests 1673 passed, 0 failed, 17 ignored in total):
+  ```text
+  HEAD fa31b58 on fix/crash-trace
+  $ npm ci
+  [exit 0]
+  $ npm run lint
+  [exit 0]
+  $ npm run build
+  [exit 0]
+  $ node scripts/check-quinn-security.mjs
+  [exit 0]
+  $ node scripts/stage-mcp.mjs
+  [exit 0]
+  $ cargo fmt --all -- --check
+  [exit 0]
+  $ cargo clippy --locked --workspace --all-targets -- -D warnings
+  [exit 0]
+  $ cargo build --locked --workspace
+  [exit 0]
+  $ cargo test --locked --workspace
+  [exit 0]
+  $ git diff --exit-code -- ui/src/bindings
+  [exit 0]
+  $ cargo run --locked -p doctor
+  [exit 0]
+  ALL STEPS PASSED
+  ```
+  **Not verified live:** the install-path flush needs a signed newer release to install; it rests
+  on the plugin source cited above.

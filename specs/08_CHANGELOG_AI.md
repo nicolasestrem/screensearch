@@ -688,3 +688,18 @@ idle episode, is `06` #154 for maintainer review.
 Review follow-up: the idle insights timer refreshes once more when graph or session-vector
 catch-up drains during the idle episode (Codex P2), report failures log the full error chain, and
 the attempt field saturates. Failing-first unit test; full gate 1670/0/17.
+
+### 2026-12-06: Reliability U1, crash tracing
+
+The maintainer approved U1 with its spec text written in the same change (`03 §9`, `§6`; `06` #155). A
+panic now leaves an ERROR line with a backtrace and a synchronous `logs/panic.log` record. A run that
+never reached the clean-exit path is reported at the next start, split into "system restarted since"
+and "same boot", because step 1 showed that Windows shutdowns, not crashes, explained the production
+log gaps. Logs keep 14 daily files. The sidecar keeps its previous log and every observed exit carries its
+exit code. Verified: full gate, isolated-profile kill / clean quit / debug panic proofs. A live sidecar
+crash and release-build backtraces are not yet verified (`06` #156).
+
+Review follow-up: a successful update install now drains the log writer through the updater's
+`on_before_exit` hook (the plugin exits with `std::process::exit(0)`, bypassing `RunEvent`),
+keeping the plugin's `cleanup_before_exit`; `03 §9` notes the flush and that the unclean-exit
+cause is a best-effort hint. Full gate 1673/0/17.

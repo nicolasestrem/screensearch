@@ -77,4 +77,4 @@ sysmon.workspace = true
 api.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows = { workspace = true, features = ["Win32_Security_Credentials", "Win32_Storage_FileSystem"] }
+windows = { workspace = true, features = ["Win32_Security_Credentials", "Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }
