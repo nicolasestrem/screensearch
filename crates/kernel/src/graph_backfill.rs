@@ -150,6 +150,9 @@ pub async fn run_to_completion(store: &Arc<dyn Store>) -> anyhow::Result<GraphTa
     // With no worker pool live, any `running` row is stale (`03 §6`): requeue it so an
     // interrupted earlier run resumes from the queue instead of stalling.
     store.reset_stale_running_jobs(0).await?;
+    // The same once-per-version rules rebuild the scheduler runs at start (`03 §7h.6`), so an
+    // offline run over a database built by older rules re-extracts it under the current ones.
+    crate::graph_rebuild::ensure_rules_version(store).await?;
     loop {
         let status = store.graph_backfill_status().await?;
         if is_drained(&status) {
@@ -169,7 +172,12 @@ pub async fn run_to_completion(store: &Arc<dyn Store>) -> anyhow::Result<GraphTa
             );
         }
     }
+    // Drained, so a rebuild's re-extraction is complete: this is its first cluster pass.
+    let rebuilding = crate::graph_rebuild::rebuild_target(store).await?.is_some();
     crate::graph_cluster::run_pass(store, crate::worker_pool::now_ms()).await?;
+    if rebuilding {
+        crate::graph_rebuild::finish_rebuild(store).await?;
+    }
     crate::graph_cluster::log_completion(store).await
 }
 

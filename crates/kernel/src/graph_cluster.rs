@@ -174,7 +174,25 @@ async fn run_job(
     // re-cluster. Extraction can only add links after this point, so the plan sees at least
     // this state; the worst case is one redundant idempotent pass, never a stale graph.
     let status = store.graph_backfill_status().await?;
+    // A rules rebuild is re-extracting history (`03 §7h.6`): planning over a partial graph
+    // would change thread ids on every pass. Skip without recording progress, so the
+    // scheduler enqueues the pass again once extraction is drained.
+    let rebuild_target = crate::graph_rebuild::rebuild_target(store).await?;
+    if let Some(target) = rebuild_target {
+        if crate::graph_rebuild::clustering_paused(&status, target) {
+            tracing::debug!(
+                target,
+                cursor = status.cursor,
+                pending_extract = status.pending_extract,
+                "graph cluster paused: the rules rebuild is still re-extracting history"
+            );
+            return Ok(());
+        }
+    }
     run_pass(store, now_ms).await?;
+    if rebuild_target.is_some() {
+        crate::graph_rebuild::finish_rebuild(store).await?;
+    }
     // The pass line is only truthful for a completed graph: drained status means every
     // frame above the queue cursor has been extracted, so the counts are final. It is logged
     // before success is recorded, so a failure to log leaves the marker stale and the

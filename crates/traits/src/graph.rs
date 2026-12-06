@@ -467,6 +467,35 @@ pub struct GraphTableCounts {
     pub thread_sessions: u64,
 }
 
+/// Internal KV row holding the extraction rules version the stored graph was built with
+/// (`03 §7h.6` rules-versioned rebuild, `03 §8` internal markers). A missing row means
+/// version 1, the rules before the 2026-12 amendment (`06` #164).
+pub const GRAPH_RULES_VERSION_KEY: &str = "graph.rules_version";
+
+/// Internal KV row present only while a rules rebuild is re-extracting history: the
+/// queue cursor (`MAX(jobs.frame_id)` over `graph_extract`) at the moment the rebuild
+/// deleted the derived rows. Clustering is paused until extraction reaches it again
+/// (`03 §7h.6`).
+pub const GRAPH_REBUILD_TARGET_KEY: &str = "graph.rebuild_target_frame_id";
+
+/// What one rules rebuild deleted (`03 §7h.6`). Returned only when the rebuild ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GraphRebuildCounts {
+    /// The rules version the stored graph was built with before this rebuild.
+    pub from_version: u32,
+    /// `session_entities` rows deleted (every link is extractor-derived).
+    pub links_deleted: u64,
+    /// `entity_aliases` rows with `source='heuristic'` deleted.
+    pub heuristic_aliases_deleted: u64,
+    /// `entities` rows with `source='heuristic'` and no remaining `llm`/`user` alias deleted.
+    pub heuristic_entities_deleted: u64,
+    /// `graph_extract` job rows deleted (every state: the cursor is their `MAX(frame_id)`).
+    pub extract_jobs_deleted: u64,
+    /// The pause target written to [`GRAPH_REBUILD_TARGET_KEY`]; `None` when nothing had been
+    /// extracted yet, so there is nothing to re-extract and no pause.
+    pub target_frame_id: Option<i64>,
+}
+
 /// The resumable-backfill checkpoint read from the job queue itself (`03 §7h.6`): no new
 /// state is stored, the queue is the checkpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

@@ -896,6 +896,28 @@ pub trait Store: Send + Sync {
         anyhow::bail!("work-graph storage is unsupported")
     }
 
+    /// The one-time rules-versioned rebuild (`03 §7h.6`, `06` #164), in **one** transaction.
+    /// When the stored [`crate::GRAPH_RULES_VERSION_KEY`] (missing = 1) is below `version`, it
+    /// records the queue cursor as [`crate::GRAPH_REBUILD_TARGET_KEY`], deletes every
+    /// `session_entities` link, every `source='heuristic'` alias, every heuristic entity left
+    /// without an alias and every `graph_extract` job row, and writes `version`. It keeps
+    /// `llm` entities, `llm`/`user` aliases (and the heuristic entities they name), and every
+    /// `threads`, `thread_sessions` and `thread_overrides` row. Returns `None` when the stored
+    /// version is already current. Default fails: a store without a work graph cannot rebuild.
+    async fn graph_rules_rebuild(
+        &self,
+        _version: u32,
+    ) -> Result<Option<crate::GraphRebuildCounts>> {
+        anyhow::bail!("work-graph storage is unsupported")
+    }
+
+    /// Ends a rules rebuild after its first cluster pass (`03 §7h.6`), in one transaction:
+    /// marks the graph-derived insights stale (`03 §7j.5`) and deletes
+    /// [`crate::GRAPH_REBUILD_TARGET_KEY`]. Returns the number of insights newly marked.
+    async fn graph_finish_rebuild(&self) -> Result<u64> {
+        anyhow::bail!("work-graph storage is unsupported")
+    }
+
     // ---- Ask v2 (`03 §7i`) ---------------------------------------------------------------
     //
     // Every method below is additive and default-bodied: an existing implementation or test

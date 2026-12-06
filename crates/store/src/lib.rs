@@ -818,6 +818,15 @@ impl Store for SqliteStore {
     ) -> Result<traits::NormalizationOutcome> {
         SqliteStore::graph_apply_normalization(self, proposals).await
     }
+    async fn graph_rules_rebuild(
+        &self,
+        version: u32,
+    ) -> Result<Option<traits::GraphRebuildCounts>> {
+        SqliteStore::graph_rules_rebuild(self, version).await
+    }
+    async fn graph_finish_rebuild(&self) -> Result<u64> {
+        SqliteStore::graph_finish_rebuild(self).await
+    }
 
     async fn ask_resolve_entities(&self, question: &str) -> Result<Vec<AskEntityMatch>> {
         SqliteStore::ask_resolve_entities(self, question).await

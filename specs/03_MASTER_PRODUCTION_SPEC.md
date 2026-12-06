@@ -1708,6 +1708,34 @@ Backfill is **one resumable job over the full history**, with progress on the ex
 status surfaces (`§7g`). It is safe to interrupt at any point: each committed chunk leaves a
 consistent graph, and a re-run continues from the checkpoint without duplicating rows.
 
+**Rules-versioned rebuild (amended 2026-12-07, `06` #164 U9.c, maintainer ruling).** The extraction
+rule table (`§7h.2`) carries a version, `GRAPH_RULES_VERSION` (a named constant of `crates/graph`;
+2 since the 2026-12 amendment). The stored graph's version is the internal KV row
+`graph.rules_version` (`§8` internal markers; a missing row means 1). When the constant is above the
+stored value, the kernel rebuilds once, before any graph job is claimed, in **one** transaction:
+
+- **It deletes** what the extractor derives: every `session_entities` link (links are written only by
+  extraction and the ownership reconcile, never by the LLM pass), every `entity_aliases` row with
+  `source='heuristic'`, every `entities` row with `source='heuristic'` that no remaining alias names,
+  and every `graph_extract` job row in any state (the backfill cursor is their `MAX(frame_id)`, so
+  this resets it).
+- **It keeps** model-written rows (`entities.source='llm'`, aliases with `source='llm'` or `'user'`,
+  and the heuristic entities those aliases name, with their identity and row confidence unchanged),
+  and **every** `threads`, `thread_sessions` and `thread_overrides` row.
+- It records the old cursor as `graph.rebuild_target_frame_id` and writes the new version.
+
+The resumable backfill above then re-extracts history from the start under the current rules. A
+restart part-way resumes from the queue; the version is already current, so nothing is deleted twice.
+**Clustering is paused** while `graph.rebuild_target_frame_id` exists and extraction has not reached
+it (work still pending, or the cursor below the target while frames remain above it): a
+`graph_cluster` job that runs meanwhile plans nothing and records no progress. Thread ids therefore
+change once, at the first pass over the re-extracted graph, by the normal rebuild rule (`§7h.4`
+paragraph 2): override-managed threads (merge/split, `§7h.5`) keep their membership and ids;
+clusterer-managed threads whose `cluster_key` changes are replaced, and a rename row naming such a
+thread is lost with it, exactly as on any membership change. After that first pass the graph-derived
+insight kinds (`thread_activity`, `open_loop`, `recurrence`, `resumption`) are marked stale
+(`§7j.5`) and the target row is deleted, in one transaction. No schema change: both rows are KV.
+
 ### 7h.7 Job kinds (0.4.5 D11)
 
 Four job kinds — `graph_extract` (heuristic extraction + linking), `graph_normalize` (the LLM alias
@@ -2002,7 +2030,10 @@ There is also an **internal marker** `app.tray_toast_done` (not part of the type
 same pattern as `api.token`, `§7c`): set to `true` the first time the one-time close-to-tray toast is
 shown so it never repeats. It is written directly to the `settings` table and read at tray init; it
 never rides through `get_settings`/`set_settings` or the ts-rs bindings. The internal marker
-`uia.breaker_state` (UIA walk guard, below) follows the same pattern.
+`uia.breaker_state` (UIA walk guard, below) follows the same pattern, as do the work-graph markers
+`graph.rules_version` (the extraction rules version the stored graph was built with; a missing row
+means 1) and `graph.rebuild_target_frame_id` (present only while a rules rebuild re-extracts
+history), both owned by `§7h.6`.
 
 **UIA walk guard (2026-12, `06` #165).** Every walk whose worker-measured wall time ≥ 1000 ms logs one unsampled `warn` with `app` (the frame's `app_hint`), `elapsed_ms`, `nodes`, `end` (`completed|error|cancelled`). Sampling stays only for sub-second over-budget walks and busy skips. Breaker escalation: the k-th opening for an app within a rolling 7 days lasts 30 min × 4^(k−1), capped at 7 days; 7 days without an opening drops one level. One walk ≥ 20 × `capture.uia_latency_budget_ms` (3 s at default) opens immediately. State persists in internal KV row `uia.breaker_state` (JSON `{app:{level,open_until_ms,last_opened_at}}`; not typed `Settings`, not ts-rs, pattern of `app.tray_toast_done`), loaded at start, written per transition; a corrupt row is dropped with `warn`. Thresholds remain named constants (`07` #92 amended).
 
