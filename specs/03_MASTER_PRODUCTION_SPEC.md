@@ -1892,6 +1892,7 @@ Obsidian folder settings (`memory.*`, owned by those sections and not counted in
 | `capture.event_typing_pause_ms` | `—` | deleted | — | Removed 0.3.0 PR2 with the typing-pause trigger. |
 | `capture.interval_ms` | `3000` | UI | Capture | Timer capture cadence. |
 | `capture.monitors` | `[]` = all | UI | Capture | Monitor selection; empty means every monitor. |
+| `capture.ocr_timeout_ms` | `15000` | file-only | advanced.toml | Clamp 1000..=120000. On timeout: drop the frame (skip `ocr_timeout`), `warn`, and respawn the WinRT OCR STA worker if it is still unanswered. The timeout bounds the OCR leg, also inside the UIA-first composite; the capture loop's own backstop is this plus the UIA hard timeout (2 × `capture.uia_latency_budget_ms`) plus `OCR_BACKSTOP_MARGIN_MS` (1000), so it fires only for a provider that ignores its timeout. |
 | `capture.stall_rebuild_secs` | `300` | file-only | advanced.toml | Clamp 60..=3600; `0` disables stall rebuild (triggers 1–3 stay). |
 | `capture.uia_latency_budget_ms` | `150` | file-only | advanced.toml | Clamp 20..=2000; soft per-walk budget; the 2× hard timeout bounds the capture loop's wait; the target app's UI thread is bounded only by per-call COM timeouts and in-walk checkpoints. |
 | `capture.uia_max_nodes` | `4000` | file-only | advanced.toml | Clamp 100..=20000; hard cap on nodes visited per walk, replacing the former hardcoded constant. |

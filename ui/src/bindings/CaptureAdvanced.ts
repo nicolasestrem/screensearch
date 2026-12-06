@@ -37,6 +37,12 @@ event_on_foreground: boolean,
  */
 event_on_idle: boolean, 
 /**
+ * `capture.ocr_timeout_ms` - a frame whose OCR has not answered this long after dispatch
+ * is dropped (skip `ocr_timeout`) and a still-unanswered WinRT worker is respawned
+ * (`03 §8`, A166), clamp 1000..=120000.
+ */
+ocr_timeout_ms: number, 
+/**
  * `capture.uia_latency_budget_ms` - soft per-walk budget.
  */
 uia_latency_budget_ms: number, 

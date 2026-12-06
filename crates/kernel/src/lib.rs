@@ -631,7 +631,9 @@ mod sessions_scheduler_contract_tests {
 }
 
 pub use capture_health::{CaptureHealthTracker, HEARTBEAT_INTERVAL, RUNNING_CYCLE_WINDOW_MS};
-pub use capture_loop::{run_capture_loop, CaptureLoopExit, LoopCtx, PendingDemand};
+pub use capture_loop::{
+    ocr_backstop, run_capture_loop, CaptureLoopExit, LoopCtx, PendingDemand, OCR_BACKSTOP_MARGIN_MS,
+};
 pub use capture_observations::{
     CaptureInterruption, CaptureInterruptionReason, CaptureObservations,
 };

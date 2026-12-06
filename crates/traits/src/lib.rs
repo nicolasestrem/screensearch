@@ -36,8 +36,8 @@ pub mod sessions;
 pub use advanced::*;
 pub use ask_ipc::*;
 pub use contracts::{
-    AnswerProvider, BackfillControl, CaptureSource, EmbeddingProvider, OcrProvider, OwnProcessIds,
-    PressureProbe, PressureRelief, SessionSegmenter, Store, VisionProvider,
+    AnswerProvider, BackfillControl, CaptureSource, EmbeddingProvider, OcrProvider, OcrTimedOut,
+    OwnProcessIds, PressureProbe, PressureRelief, SessionSegmenter, Store, VisionProvider,
 };
 pub use domain::*;
 pub use graph::*;

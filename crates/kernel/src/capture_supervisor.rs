@@ -400,6 +400,7 @@ impl CaptureRuntime {
             chrome_protect_min_chars: advanced.text.chrome_protect_min_chars,
             chrome_region_buckets: advanced.text.chrome_region_buckets,
             pending_demand: self.pending_demand.clone(),
+            ocr_timeout: capture_loop::ocr_backstop(&advanced.capture),
         };
         // Observe start before the task can emit an error; a rebuild's start closes the
         // `worker_error` interval opened at detection (`03 §7f.2`).

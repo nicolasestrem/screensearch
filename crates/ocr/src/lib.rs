@@ -15,11 +15,13 @@
 //! Windows-only by design — no cross-platform fallback (`04` guardrails).
 
 use std::sync::mpsc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use traits::{
-    normalize_text, CapturedFrame, OcrProvider, OcrResult, Result, TextRole, TextSource, TextSpan,
+    normalize_text, CapturedFrame, OcrProvider, OcrResult, OcrTimedOut, Result, TextRole,
+    TextSource, TextSpan,
 };
 
 use windows::Globalization::Language;
@@ -42,32 +44,96 @@ struct Request {
     resp: mpsc::Sender<Result<OcrResult>>,
 }
 
+/// The body of one STA worker thread: signal readiness on `ready`, then service requests
+/// until the channel closes. Injected so the timeout/respawn path is testable without WinRT.
+type WorkerBody = fn(mpsc::Receiver<Request>, mpsc::Sender<Result<()>>);
+
+/// The live worker: its request channel and a generation, so two calls that time out on the
+/// same wedged worker respawn it once, not twice.
+struct Worker {
+    generation: u64,
+    tx: mpsc::Sender<Request>,
+}
+
+struct Inner {
+    worker: Mutex<Worker>,
+    body: WorkerBody,
+    timeout: Duration,
+}
+
+impl Inner {
+    /// Replaces the worker of `generation` with a fresh one (`03 §8` `capture.ocr_timeout_ms`,
+    /// A166). The old STA thread is blocked inside a WinRT call and cannot be killed: it is
+    /// abandoned and exits on its own once that call returns and its channel is closed. A
+    /// failed spawn keeps the old sender, so the next timeout tries again.
+    fn respawn_if_current(&self, generation: u64) {
+        let mut worker = self.worker.lock().expect("ocr worker lock poisoned");
+        if worker.generation != generation {
+            return; // another timed-out call already replaced it
+        }
+        match spawn_worker(self.body) {
+            Ok(tx) => {
+                worker.generation += 1;
+                worker.tx = tx;
+                tracing::warn!(
+                    generation = worker.generation,
+                    "OCR worker respawned after an unanswered request; the old STA thread is abandoned"
+                );
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "OCR worker respawn failed; keeping the unanswered worker");
+            }
+        }
+    }
+}
+
+/// Spawns one STA worker thread running `body` and waits for its readiness signal.
+fn spawn_worker(body: WorkerBody) -> Result<mpsc::Sender<Request>> {
+    let (tx, rx) = mpsc::channel::<Request>();
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
+    std::thread::Builder::new()
+        .name("winrt-ocr-sta".to_string())
+        .spawn(move || body(rx, ready_tx))
+        .map_err(|e| anyhow::anyhow!("failed to spawn OCR STA thread: {e}"))?;
+    match ready_rx.recv() {
+        Ok(Ok(())) => Ok(tx),
+        Ok(Err(e)) => Err(e),
+        Err(e) => Err(anyhow::anyhow!("OCR worker exited during init: {e}")),
+    }
+}
+
 /// WinRT OCR provider backed by a dedicated COM STA worker thread.
 ///
-/// `Mutex<Sender>` makes the provider `Sync` (the trait requires it); the lock is
-/// only ever held to clone the sender, never across the OCR call.
+/// Every request waits at most `timeout` (`capture.ocr_timeout_ms`, `03 §8`); an unanswered
+/// request returns [`OcrTimedOut`] and the worker is replaced. The worker lock is only ever
+/// held to clone the sender or to swap in a respawned worker, never across the OCR call.
 pub struct WinRtOcr {
-    tx: Mutex<mpsc::Sender<Request>>,
+    inner: Arc<Inner>,
 }
 
 impl WinRtOcr {
+    /// Spawns the STA worker with the default `capture.ocr_timeout_ms`.
+    pub fn spawn() -> Result<Self> {
+        let default_ms = traits::CaptureAdvanced::default().ocr_timeout_ms;
+        Self::spawn_with_timeout(Duration::from_millis(u64::from(default_ms)))
+    }
+
     /// Spawns the STA worker, initializes COM, and creates the `OcrEngine` once.
     /// Returns an error if no OCR recognizer language is installed (so the caller
     /// can reflect it in readiness) — never a silent no-op.
-    pub fn spawn() -> Result<Self> {
-        let (tx, rx) = mpsc::channel::<Request>();
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
+    pub fn spawn_with_timeout(timeout: Duration) -> Result<Self> {
+        Self::with_body(worker_main, timeout)
+    }
 
-        std::thread::Builder::new()
-            .name("winrt-ocr-sta".to_string())
-            .spawn(move || worker_main(rx, ready_tx))
-            .map_err(|e| anyhow::anyhow!("failed to spawn OCR STA thread: {e}"))?;
-
-        match ready_rx.recv() {
-            Ok(Ok(())) => Ok(Self { tx: Mutex::new(tx) }),
-            Ok(Err(e)) => Err(e),
-            Err(e) => Err(anyhow::anyhow!("OCR worker exited during init: {e}")),
-        }
+    fn with_body(body: WorkerBody, timeout: Duration) -> Result<Self> {
+        let tx = spawn_worker(body)?;
+        Ok(Self {
+            inner: Arc::new(Inner {
+                worker: Mutex::new(Worker { generation: 0, tx }),
+                body,
+                timeout,
+            }),
+        })
     }
 }
 
@@ -78,7 +144,11 @@ impl OcrProvider for WinRtOcr {
         // on the blocking pool — never on the async executor or the STA worker.
         let pixels = frame.pixels.clone();
         let (width, height) = (frame.width, frame.height);
-        let tx = self.tx.lock().expect("ocr sender poisoned").clone();
+        let (tx, generation) = {
+            let worker = self.inner.worker.lock().expect("ocr worker lock poisoned");
+            (worker.tx.clone(), worker.generation)
+        };
+        let inner = self.inner.clone();
 
         tokio::task::spawn_blocking(move || -> Result<OcrResult> {
             // WinRT OCR wants BGRA8; the capture pipeline produces RGBA8.
@@ -94,9 +164,18 @@ impl OcrProvider for WinRtOcr {
                 resp: resp_tx,
             })
             .map_err(|_| anyhow::anyhow!("OCR worker thread is gone"))?;
-            resp_rx
-                .recv()
-                .map_err(|_| anyhow::anyhow!("OCR worker dropped the response"))?
+            match resp_rx.recv_timeout(inner.timeout) {
+                Ok(result) => result,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let timeout_ms = u64::try_from(inner.timeout.as_millis()).unwrap_or(u64::MAX);
+                    tracing::warn!(timeout_ms, "OCR request unanswered; dropping the frame");
+                    inner.respawn_if_current(generation);
+                    Err(anyhow::Error::new(OcrTimedOut { timeout_ms }))
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    Err(anyhow::anyhow!("OCR worker dropped the response"))
+                }
+            }
         })
         .await?
     }
@@ -273,6 +352,61 @@ mod tests {
             normalize_rect(10.0, 10.0, 5.0, 5.0, 0, 0),
             (0.0, 0.0, 0.0, 0.0)
         );
+    }
+
+    /// How many workers [`hang_first_then_answer`] has started (the test's only user).
+    static SPAWNED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// A fake STA worker body: the first worker spawned never answers its request (a wedged
+    /// WinRT call); every later one answers each request with its own spawn number.
+    fn hang_first_then_answer(rx: mpsc::Receiver<Request>, ready: mpsc::Sender<Result<()>>) {
+        let me = SPAWNED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _ = ready.send(Ok(()));
+        while let Ok(req) = rx.recv() {
+            if me == 0 {
+                // Hold the request (its response sender stays alive) and never answer.
+                let _held = req;
+                loop {
+                    std::thread::park();
+                }
+            }
+            let _ = req.resp.send(Ok(OcrResult {
+                text: format!("worker {me}"),
+                mean_confidence: CONFIDENCE_UNKNOWN,
+                engine: "fake".to_string(),
+                spans: Vec::new(),
+            }));
+        }
+    }
+
+    /// An unanswered request returns the typed [`OcrTimedOut`] marker after the timeout and
+    /// replaces the worker, so the next request is served by a new one (A166). No WinRT.
+    #[tokio::test]
+    async fn worker_is_respawned_after_an_unanswered_timeout() {
+        let ocr = WinRtOcr::with_body(hang_first_then_answer, Duration::from_millis(200))
+            .expect("spawn fake worker");
+        let started = std::time::Instant::now();
+        let err = ocr
+            .recognize(&solid_frame(8, 8))
+            .await
+            .expect_err("the first worker never answers");
+        let elapsed = started.elapsed();
+        let marker = err
+            .downcast_ref::<OcrTimedOut>()
+            .expect("timeout is the typed marker, not a string");
+        assert_eq!(marker.timeout_ms, 200);
+        assert!(elapsed >= Duration::from_millis(200), "waited {elapsed:?}");
+        assert_eq!(SPAWNED.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(ocr.inner.worker.lock().unwrap().generation, 1);
+
+        let ok = ocr
+            .recognize(&solid_frame(8, 8))
+            .await
+            .expect("the respawned worker answers");
+        assert_eq!(ok.text, "worker 1");
+        // A timeout reported for an already-replaced generation does not respawn again.
+        ocr.inner.respawn_if_current(0);
+        assert_eq!(SPAWNED.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     /// Real WinRT OCR on a blank white image: must return a result (empty text is

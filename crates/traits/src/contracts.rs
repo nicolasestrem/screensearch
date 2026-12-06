@@ -60,6 +60,24 @@ pub trait OcrProvider: Send + Sync {
     fn on_capture_stopped(&self) {}
 }
 
+/// Typed marker an [`OcrProvider`] returns (inside the `anyhow::Error`) when recognition
+/// exceeded `capture.ocr_timeout_ms` (`03 §8`, A166). The kernel finds it with
+/// `downcast_ref::<OcrTimedOut>()` to count the frame as `ocr_timeout` instead of a generic
+/// processing error; no string matching. Carries no frame content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OcrTimedOut {
+    /// The timeout that elapsed, in milliseconds.
+    pub timeout_ms: u64,
+}
+
+impl std::fmt::Display for OcrTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "OCR did not answer within {} ms", self.timeout_ms)
+    }
+}
+
+impl std::error::Error for OcrTimedOut {}
+
 /// Dense embeddings (fastembed impl in `embeddings`, `03 §3`).
 #[async_trait]
 pub trait EmbeddingProvider: Send + Sync {

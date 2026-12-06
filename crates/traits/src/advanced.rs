@@ -48,6 +48,7 @@ impl AdvancedConfig {
             clamp_u32(self.capture.event_idle_threshold_ms, 1_000, 60_000);
         self.capture.event_min_interval_ms =
             clamp_u32(self.capture.event_min_interval_ms, 250, 60_000);
+        self.capture.ocr_timeout_ms = clamp_u32(self.capture.ocr_timeout_ms, 1_000, 120_000);
         self.capture.uia_latency_budget_ms =
             clamp_u32(self.capture.uia_latency_budget_ms, 20, 2_000);
         self.capture.uia_max_nodes = clamp_u32(self.capture.uia_max_nodes, 100, 20_000);
@@ -157,6 +158,10 @@ pub struct CaptureAdvanced {
     pub event_on_foreground: bool,
     /// `capture.event_on_idle` - capture when the user goes idle past the threshold.
     pub event_on_idle: bool,
+    /// `capture.ocr_timeout_ms` - a frame whose OCR has not answered this long after dispatch
+    /// is dropped (skip `ocr_timeout`) and a still-unanswered WinRT worker is respawned
+    /// (`03 §8`, A166), clamp 1000..=120000.
+    pub ocr_timeout_ms: u32,
     /// `capture.uia_latency_budget_ms` - soft per-walk budget.
     pub uia_latency_budget_ms: u32,
     /// `capture.uia_max_nodes` - hard node cap per walk.
@@ -184,6 +189,7 @@ impl Default for CaptureAdvanced {
             event_min_interval_ms: 1_000,
             event_on_foreground: true,
             event_on_idle: false,
+            ocr_timeout_ms: 15_000,
             uia_latency_budget_ms: 150,
             uia_max_nodes: 4_000,
             uia_max_textpattern_calls: 64,

@@ -219,6 +219,7 @@ async fn capture_loop_stores_frames_ocr_jpegs_and_enqueues_embed_jobs() {
         chrome_protect_min_chars: 48,
         chrome_region_buckets: 8,
         pending_demand: Arc::new(std::sync::Mutex::new(None)),
+        ocr_timeout: kernel::ocr_backstop(&traits::CaptureAdvanced::default()),
     };
 
     run_capture_loop(
@@ -304,6 +305,7 @@ async fn capture_loop_skips_embed_jobs_when_disabled() {
         chrome_protect_min_chars: 48,
         chrome_region_buckets: 8,
         pending_demand: Arc::new(std::sync::Mutex::new(None)),
+        ocr_timeout: kernel::ocr_backstop(&traits::CaptureAdvanced::default()),
     };
 
     run_capture_loop(

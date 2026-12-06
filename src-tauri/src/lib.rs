@@ -2788,7 +2788,11 @@ fn spawn_ocr(
     Option<String>,
 ) {
     let (ocr, ocr_unavailable): (Arc<dyn OcrProvider>, Option<String>) =
-        match ocr::WinRtOcr::spawn() {
+        // `capture.ocr_timeout_ms` bounds the OCR leg itself, also inside the UIA composite
+        // below; an unanswered request respawns the STA worker (`03 §8`, A166).
+        match ocr::WinRtOcr::spawn_with_timeout(Duration::from_millis(u64::from(
+            advanced.capture.ocr_timeout_ms,
+        ))) {
             Ok(engine) => {
                 tracing::info!("WinRT OCR ready");
                 (Arc::new(engine), None)
