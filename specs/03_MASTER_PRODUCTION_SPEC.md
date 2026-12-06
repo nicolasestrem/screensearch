@@ -2414,9 +2414,13 @@ transitions, and model load/evict are logged at info. No screen content or OCR t
   update install (re-armed if the install fails). A marker found at startup is logged at `warn`
   as "previous run ended uncleanly" with `cause` = `system restarted since` (its boot time is
   earlier than the current one by more than 2 min: Windows ended the session or power was lost)
-  or `same boot` (crash, panic or forced kill), or `unreadable marker`.
+  or `same boot` (crash, panic or forced kill), or `unreadable marker`. The cause is a hint, not
+  proof: boot time is derived as wall clock minus `GetTickCount64`, so hibernation, Fast Startup
+  and large clock corrections can mislabel it. The marker's pid, version and start time are logged
+  either way.
 - **Flush.** The clean-exit path drains the non-blocking writer after `graceful_shutdown`; file
-  logging ends there.
+  logging ends there. A successful update install ends the process with `std::process::exit`
+  (no exit event), so it drains the writer from the updater's before-exit hook.
 
 ## 10. Testing requirements
 - **Unit:** each module against `traits` with fakes; `Store` against in-memory SQLite (`:memory:`).

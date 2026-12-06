@@ -139,11 +139,27 @@ pub(crate) async fn run_check(app: &AppHandle) {
     }
 }
 
+/// The updater, with an `on_before_exit` hook that also drains the log writer. On Windows a
+/// successful `install` runs this hook and then calls `std::process::exit(0)`
+/// (`tauri-plugin-updater` 2.10.1, `install_inner`), so no `RunEvent` handler flushes the
+/// writer on that path (`03 §9`). The hook runs only once the installer is about to launch,
+/// so a failed install keeps file logging. It replaces the plugin's default hook, whose
+/// `cleanup_before_exit` is kept.
+fn updater(app: &AppHandle) -> tauri_plugin_updater::Result<tauri_plugin_updater::Updater> {
+    let handle = app.clone();
+    app.updater_builder()
+        .on_before_exit(move || {
+            handle.cleanup_before_exit();
+            crate::crash_trace::flush_logs();
+        })
+        .build()
+}
+
 /// Query the endpoint. Sets `Checking`, and on "no newer release" sets `Idle` and clears any
 /// stale pending download. Returns the `Update` handle when a newer signed release exists.
 async fn check(app: &AppHandle) -> Result<Option<Update>, String> {
     set_status(app, UpdateStatus::Checking);
-    let updater = app.updater().map_err(|e| e.to_string())?;
+    let updater = updater(app).map_err(|e| e.to_string())?;
     let found = updater.check().await.map_err(|e| e.to_string())?;
     if found.is_none() {
         // Zero UI presence, and drop any stale pending download from a prior check.
@@ -229,7 +245,8 @@ pub async fn restart_to_apply_update(app: AppHandle) -> Result<(), String> {
     tracing::info!(version = %update.version, "installing update on user-initiated restart");
     crate::graceful_shutdown(&app).await;
     // The installer ends this process without a `RunEvent::ExitRequested`, so the clean exit is
-    // marked here (`03 §9`); a failed install re-arms the marker below.
+    // marked here (`03 §9`); a failed install re-arms the marker below. The log writer is
+    // drained by the updater's `on_before_exit` hook (see `updater`).
     crate::mark_clean_exit(&app);
 
     if let Err(e) = update.install(bytes) {

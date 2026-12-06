@@ -1910,6 +1910,9 @@ pub fn run() {
             // requeued by the startup stale-job sweep, and the Job Object would terminate
             // the sidecar anyway (`03 §6`).
             match event {
+                // Assumes the exit proceeds: nothing calls `api.prevent_exit()`. A future
+                // `prevent_exit` must skip this arm, or the app keeps running with its
+                // subsystems stopped, no run marker and file logging ended.
                 tauri::RunEvent::ExitRequested { .. } => {
                     tauri::async_runtime::block_on(graceful_shutdown(app_handle));
                     mark_clean_exit(app_handle);
@@ -1972,7 +1975,9 @@ pub(crate) fn mark_clean_exit(app: &tauri::AppHandle) {
 pub(crate) fn rearm_run_marker(app: &tauri::AppHandle) {
     if let Ok(data_dir) = app.path().app_data_dir() {
         let now = now_ms();
-        crash_trace::mark_run_started(&data_dir, now, crash_trace::boot_time_ms(now));
+        // The marker was removed moments ago by `mark_clean_exit`; there is no previous run
+        // to report.
+        let _ = crash_trace::mark_run_started(&data_dir, now, crash_trace::boot_time_ms(now));
     }
 }
 
