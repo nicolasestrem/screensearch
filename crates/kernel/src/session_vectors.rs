@@ -83,7 +83,7 @@ pub(crate) async fn run_session_embed(
             }
         }
     }
-    tracing::debug!(
+    tracing::info!(
         candidates = candidates.len(),
         written,
         "session embed batch complete"

@@ -672,6 +672,63 @@ writing (usage text updated). Verified: direct and `./` spellings exit 1, the da
 and a normal export still succeeds. fmt/clippy clean, `cargo test -p evalfixture` 28 passed with the
 default digest still matching. Fourth commit on the PR; no merge, no bot replies.
 
+### 2026-12-06: Reliability arc step 1 and U0 (production evidence, silent-failure observability)
+
+Step 1 ran the kickoff's read-only checks on the production database copy and Event Viewer
+(`05`, same date). They changed three of the kickoff's readings: the seven "unclean ends" were
+user-initiated Windows power-offs and restarts, not crashes (the app does not shut down gracefully
+when Windows ends the session); Telegram never sends because it is disabled in settings; and the
+thread-clustering hub is a background executable path and generic `ref` tokens, not a domain.
+
+U0 applied the Linux-prepared patch unchanged on `fix/silent-failure-observability` and verified it
+on Windows: the full `CLAUDE.md` sequence passed, the new capture tests passed five reruns, and an
+isolated dev launch logged the new INFO pass lines. Its one behaviour change, one insight pass per
+idle episode, is `06` #154 for maintainer review.
+
+Review follow-up: the idle insights timer refreshes once more when graph or session-vector
+catch-up drains during the idle episode (Codex P2), report failures log the full error chain, and
+the attempt field saturates. Failing-first unit test; full gate 1670/0/17.
+
+### 2026-12-06: Reliability U1, crash tracing
+
+The maintainer approved U1 with its spec text written in the same change (`03 §9`, `§6`; `06` #155). A
+panic now leaves an ERROR line with a backtrace and a synchronous `logs/panic.log` record. A run that
+never reached the clean-exit path is reported at the next start, split into "system restarted since"
+and "same boot", because step 1 showed that Windows shutdowns, not crashes, explained the production
+log gaps. Logs keep 14 daily files. The sidecar keeps its previous log and every observed exit carries its
+exit code. Verified: full gate, isolated-profile kill / clean quit / debug panic proofs. A live sidecar
+crash and release-build backtraces are not yet verified (`06` #156).
+
+Review follow-up: a successful update install now drains the log writer through the updater's
+`on_before_exit` hook (the plugin exits with `std::process::exit(0)`, bypassing `RunEvent`),
+keeping the plugin's `cleanup_before_exit`; `03 §9` notes the flush and that the unclean-exit
+cause is a best-effort hint. Full gate 1673/0/17.
+
+### 2026-12-06: Reliability arc, SPEC proposals (step 4)
+
+Wrote the SPEC units of `docs/kickoffs/RELIABILITY-2026-12.md` into `06` as rows #157–#168 with
+amendment texts A157–A166, and four spec-silent questions into `07`. Covered:
+- U2 automatic retry, U3 health, U4 capture supervisor, U5 PARTIAL semantics;
+- U6 vision budget, U8 background summaries, U9 hubs and extraction, U10 UIA, U11 storage;
+- the F16 wildcard API bind (configuration check, no spec change);
+- Windows session-end shutdown (#168).
+
+Each unit was drafted from a read-only reading of the cited `03` sections and code at `1335a5a`.
+Q5 entity names from the personal database are quoted as published in `05`, with local paths
+redacted. Nothing is implemented; every unit waits for a maintainer decision.
+
+Review follow-up (PR #186 bot reviews), proposal text only: A161 adds a once-per-episode memory
+escalation trigger while level 2 already holds (CPU-only L2 then memory hot) and extends the
+relief cooldown to `session_summarize`; A162 waits for that cooldown; A166 no longer claims a
+reader connection makes capture "never wait" (graph writes still hold the single writer) and
+proposes bounded background writer transactions plus a writer-versus-writer test; A160 gains a
+cutover-marker decision (M); U9 records the closed `NON_TICKET_PREFIXES` trade-off (U9.e); #167
+adds rotating the API token if the wildcard bind was reachable. Still nothing implemented.
+Second review round: A159's topology trigger uses a hidden top-level window (a message-only
+window never receives the `WM_DISPLAYCHANGE` broadcast) plus a live display-attach check, and A162
+enforces the vision-before-summary ordering at claim time in the worker pool, not only at enqueue,
+with claim-gate tests.
+
 ### 2026-12-06: Reliability U2, shutdown-interrupted report runs requeue (no auto-retry)
 
 A report run cancelled by quitting was saved as FAILED with skipped receipts, against `03 §8c`. It

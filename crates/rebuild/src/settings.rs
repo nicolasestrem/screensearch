@@ -259,6 +259,10 @@ mod tests {
             "tray.vision",
             "advanced.toml",
             "screensearch.db",
+            // `src-tauri/src/crash_trace.rs`: the panic record and run-marker file names
+            // (`03 §9`), not settings rows.
+            "panic.log",
+            "run.marker",
             // `crates/store/src/ask.rs`: the temporary FTS5 index built per session-retrieval
             // query and dropped before returning. It is not persisted schema, so the rebuild
             // has nothing to carry.

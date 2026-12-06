@@ -685,6 +685,12 @@ stops and restarts with the new GGUF (vision needs `--mmproj`; answer does not).
    must not hold the machine's memory hostage. An explicit user preload (`pinned`) is the one thing
    that outranks relief; it is reported as a skipped release, never a silent unload.
 4. **Health + restart.** Poll `/health`; on hang/crash, restart and requeue the in-flight job.
+   **Diagnostics (amended 2026-12-06, `06` #155).** Every exit the supervisor observes is logged
+   with the child's exit code (hex and decimal; `1` is the supervisor's own kill): a death during
+   startup is in the spawn error, a crash or hang before restart is a `warn`, a kill is `debug`.
+   Before a spawn truncates `sidecar/llama-server.log`, a non-empty log is moved to
+   `sidecar/llama-server.prev.log` (replacing any older copy), so the output of the process that
+   crashed survives the restart. Best-effort: a failed move logs a `warn` and truncates as before.
 5. **mmproj same-family invariant.** Never pair a vision model with a mismatched projector.
 
 **Crate option:** `win32job`, or `windows`-rs `CreateJobObject`/`AssignProcessToJobObject`/
@@ -2393,6 +2399,28 @@ never delete or rewrite user notes.
 `tracing` + daily-rotating file (`tracing-appender`) and console. Job-queue depth, sidecar state
 transitions, and model load/evict are logged at info. No screen content or OCR text at info level
 (privacy). Diagnostics surface dead-letter jobs.
+
+**Crash tracing (amended 2026-12-06, `06` #155).**
+- **Retention.** The daily file keeps the newest **14** files (`screensearch.log.YYYY-MM-DD`, UTC),
+  pruned at startup and at each rotation. Nothing else in `logs/` is pruned.
+- **Panic hook.** Installed right after tracing starts. A panic on any thread logs one `error` line
+  with thread, location, payload and a forced backtrace, and appends the same record synchronously
+  to `logs/panic.log` (truncated before a write once over 1 MiB), because the file writer is
+  non-blocking and a panic can end the process before it drains. A panic on the main thread also
+  drains the writer. The previous hook then runs unchanged. Release builds strip symbols, so a
+  release backtrace shows addresses only (`06` #156).
+- **Run marker.** Startup writes `run.marker` beside the database (pid, version, start time, boot
+  time; no user content). The clean-exit path removes it: quit after `graceful_shutdown`, and the
+  update install (re-armed if the install fails). A marker found at startup is logged at `warn`
+  as "previous run ended uncleanly" with `cause` = `system restarted since` (its boot time is
+  earlier than the current one by more than 2 min: Windows ended the session or power was lost)
+  or `same boot` (crash, panic or forced kill), or `unreadable marker`. The cause is a hint, not
+  proof: boot time is derived as wall clock minus `GetTickCount64`, so hibernation, Fast Startup
+  and large clock corrections can mislabel it. The marker's pid, version and start time are logged
+  either way.
+- **Flush.** The clean-exit path drains the non-blocking writer after `graceful_shutdown`; file
+  logging ends there. A successful update install ends the process with `std::process::exit`
+  (no exit event), so it drains the writer from the updater's before-exit hook.
 
 ## 10. Testing requirements
 - **Unit:** each module against `traits` with fakes; `Store` against in-memory SQLite (`:memory:`).

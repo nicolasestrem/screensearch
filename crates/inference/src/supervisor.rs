@@ -251,7 +251,7 @@ impl ModelSupervisor {
                         ceiling_bytes = self.config.recycle_ceiling_bytes,
                         "sidecar recycled at committed-RAM ceiling"
                     );
-                    self.stop_child(old).await;
+                    self.kill_and_confirm("recycle", old.child).await;
                     let proc = self.spawn_with_retries(&spec).await?;
                     *guard = Some(proc);
                     let lease = self.lease_from_state(
@@ -330,7 +330,13 @@ impl ModelSupervisor {
                         continue;
                     }
                     if let Some(old) = guard.take() {
-                        self.stop_child(old).await;
+                        // `running` means the process is alive but failed `/health` (a hang).
+                        tracing::warn!(
+                            pid = old.child.pid(),
+                            exit_code = %process::format_exit_code(old.child.exit_code()),
+                            "sidecar crashed or stopped answering; restarting"
+                        );
+                        self.kill_and_confirm("crash recovery", old.child).await;
                     }
                     let proc = self.spawn_with_retries(&spec).await?;
                     *guard = Some(proc);
@@ -433,7 +439,15 @@ impl ModelSupervisor {
             );
         } else {
             let _ = std::fs::remove_file(&self.config.pidfile);
-            tracing::debug!(reason, pid, killed, "sidecar process terminated");
+            // Exit code 1 is our own TerminateProcess; anything else means the process had
+            // already ended on its own before the kill (`03 §6`).
+            tracing::debug!(
+                reason,
+                pid,
+                killed,
+                exit_code = %process::format_exit_code(child.exit_code()),
+                "sidecar process terminated"
+            );
         }
     }
 
@@ -566,7 +580,10 @@ impl ModelSupervisor {
         loop {
             if !process::pid_alive(child.pid()) {
                 self.emit(SidecarState::Crashed, Some(spec));
-                bail!("llama-server exited during startup");
+                bail!(
+                    "llama-server exited during startup with exit code {}",
+                    process::format_exit_code(child.exit_code())
+                );
             }
             if client.health().await {
                 break;

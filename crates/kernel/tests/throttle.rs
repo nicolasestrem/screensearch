@@ -488,3 +488,191 @@ async fn level_two_relief_fires_once_per_escalation() {
 
     kernel.stop_throttle().await;
 }
+
+/// A probe whose whole sample the test replaces live, for the tests that care about more
+/// than the CPU arm. `sampled_at` is stamped per read so the dwell timers advance.
+struct SwappableProbe {
+    sample: Arc<std::sync::Mutex<PressureSample>>,
+}
+
+impl PressureProbe for SwappableProbe {
+    fn sample(&self) -> PressureSample {
+        PressureSample {
+            sampled_at: now_ms(),
+            ..*self.sample.lock().expect("probe sample lock")
+        }
+    }
+    fn gpu_monitored(&self) -> bool {
+        self.sample.lock().expect("probe sample lock").gpu_monitored
+    }
+    fn mem_monitored(&self) -> bool {
+        self.sample.lock().expect("probe sample lock").mem_monitored
+    }
+}
+
+/// The fields of one `enrichment throttle level changed` log event, by field name.
+type LevelChange = std::collections::BTreeMap<String, String>;
+
+/// Records the structured fields of every level-change line the governor logs.
+#[derive(Clone, Default)]
+struct LevelChangeCapture {
+    events: Arc<std::sync::Mutex<Vec<LevelChange>>>,
+}
+
+struct FieldVisitor(LevelChange);
+
+impl tracing::field::Visit for FieldVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0
+            .insert(field.name().to_string(), format!("{value:?}"));
+    }
+}
+
+impl tracing::Subscriber for LevelChangeCapture {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut visitor = FieldVisitor(LevelChange::new());
+        event.record(&mut visitor);
+        if visitor.0.get("message").map(String::as_str) == Some("enrichment throttle level changed")
+        {
+            assert_eq!(
+                *event.metadata().level(),
+                tracing::Level::INFO,
+                "a level change is visible at the default log level"
+            );
+            self.events
+                .lock()
+                .expect("level change capture lock")
+                .push(visitor.0);
+        }
+    }
+    fn enter(&self, _span: &tracing::span::Id) {}
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+/// A level change must say what drove it: the line carries the pressure sample the decision
+/// was made on. An arm that is not monitored is absent from the line, never a `0` that would
+/// read as "no pressure"; a monitored arm is present with the sampled value.
+#[tokio::test]
+async fn level_change_line_carries_the_sample_and_omits_unmonitored_arms() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().unwrap());
+    kernel::settings::save_settings(store.as_ref(), &throttle_settings(true))
+        .await
+        .unwrap();
+    let factory: CaptureFactory =
+        Arc::new(|_c, _rx| Ok(Box::new(NoCapture) as Box<dyn CaptureSource>));
+    let kernel = Kernel::new(
+        store.clone(),
+        Arc::new(NoOcr) as Arc<dyn OcrProvider>,
+        factory,
+        tmp.path().join("frames"),
+        Readiness::default(),
+    );
+    kernel.set_advanced_config(throttle_advanced());
+
+    // Escalation sample: CPU pinned, GPU and memory unmonitored (their numeric fields hold
+    // the documented `0.0` sentinel, which is exactly what must not reach the log).
+    let high = PressureSample {
+        cpu_pct: 99.0,
+        gpu_pct: None,
+        gpu_monitored: false,
+        mem_used_pct: 0.0,
+        commit_pct: 0.0,
+        avail_phys_mb: 0,
+        commit_charge_mb: 0,
+        commit_limit_mb: 0,
+        mem_monitored: false,
+        sampled_at: 0,
+    };
+    // Recovery sample: every arm monitored and calm, with values exact in `f32`.
+    let calm = PressureSample {
+        cpu_pct: 5.0,
+        gpu_pct: Some(10.5),
+        gpu_monitored: true,
+        mem_used_pct: 30.5,
+        commit_pct: 25.25,
+        avail_phys_mb: 8_192,
+        commit_charge_mb: 4_096,
+        commit_limit_mb: 16_384,
+        mem_monitored: true,
+        sampled_at: 0,
+    };
+    let sample = Arc::new(std::sync::Mutex::new(high));
+    kernel.set_pressure_probe(Arc::new(SwappableProbe {
+        sample: sample.clone(),
+    }));
+
+    // The test runtime is current-thread, so the governor task logs on this thread and the
+    // thread-local subscriber sees it.
+    let capture = LevelChangeCapture::default();
+    // tracing caches each callsite's interest. While a single dispatcher is registered, a
+    // callsite first reached on another test's thread is evaluated against that thread's
+    // default (none) and cached as disabled for every thread. A second live dispatcher makes
+    // tracing evaluate interest across all registered dispatchers instead.
+    let keep_interest = tracing::Dispatch::new(capture.clone());
+    let guard = tracing::subscriber::set_default(capture.clone());
+    kernel.reconfigure_throttle().await;
+    assert!(
+        wait_level(&kernel, |l| l >= 1).await,
+        "throttle did not engage under sustained high pressure"
+    );
+    *sample.lock().unwrap() = calm;
+    assert!(
+        wait_level(&kernel, |l| l == 0).await,
+        "throttle did not release after pressure recovered"
+    );
+    kernel.stop_throttle().await;
+    drop(guard);
+    drop(keep_interest);
+
+    let events = capture.events.lock().unwrap().clone();
+    let field = |event: &LevelChange, name: &str| event.get(name).cloned();
+
+    let escalation = events
+        .iter()
+        .find(|event| field(event, "from").as_deref() == Some("0"))
+        .unwrap_or_else(|| panic!("no escalation line from level 0 in {events:?}"));
+    assert_eq!(
+        field(escalation, "cpu_pct"),
+        Some(format!("{:?}", f64::from(high.cpu_pct)))
+    );
+    assert_eq!(field(escalation, "gpu_monitored").as_deref(), Some("false"));
+    assert_eq!(field(escalation, "mem_monitored").as_deref(), Some("false"));
+    for absent in ["gpu_pct", "mem_used_pct", "commit_pct"] {
+        assert_eq!(
+            field(escalation, absent),
+            None,
+            "an unmonitored arm must be absent from the line: {escalation:?}"
+        );
+    }
+
+    let release = events
+        .iter()
+        .find(|event| field(event, "to").as_deref() == Some("0"))
+        .unwrap_or_else(|| panic!("no release line to level 0 in {events:?}"));
+    for (name, value) in [
+        ("cpu_pct", calm.cpu_pct),
+        (
+            "gpu_pct",
+            calm.gpu_pct.expect("calm sample monitors the GPU"),
+        ),
+        ("mem_used_pct", calm.mem_used_pct),
+        ("commit_pct", calm.commit_pct),
+    ] {
+        assert_eq!(
+            field(release, name),
+            Some(format!("{:?}", f64::from(value))),
+            "{name} of the deciding sample: {release:?}"
+        );
+    }
+    assert_eq!(field(release, "gpu_monitored").as_deref(), Some("true"));
+    assert_eq!(field(release, "mem_monitored").as_deref(), Some("true"));
+}
