@@ -281,9 +281,17 @@ async fn governor_loop(
         // additionally observable via the level field consumers compare.
         let _ = events.send(KernelEvent::ThrottleChanged(snapshot));
         if prev != lvl as u8 {
+            // The sample that drove the decision is the cause. An unmonitored arm is logged
+            // as absent (an empty `Option` records no field), never as its `0.0` sentinel.
             tracing::info!(
                 from = prev,
                 to = lvl as u8,
+                cpu_pct = f64::from(sample.cpu_pct),
+                gpu_pct = sample.gpu_pct.map(f64::from),
+                mem_used_pct = sample.mem_monitored.then(|| f64::from(sample.mem_used_pct)),
+                commit_pct = sample.mem_monitored.then(|| f64::from(sample.commit_pct)),
+                gpu_monitored = sample.gpu_monitored,
+                mem_monitored = sample.mem_monitored,
                 "enrichment throttle level changed"
             );
         }

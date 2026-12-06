@@ -13,11 +13,18 @@
 //! durability is retention of the emptied source row plus replay order (`06` #37 revised), so
 //! `ThreadPlan.override_updates` stays empty even though the store contract can apply one.
 //!
-//! This job also owns the `03 §7h.6` completion evidence line: after a successful plan apply,
-//! and only when the graph is drained (`cursor >= max_frame_id` and no pending extraction),
-//! it logs the one greppable line carrying the five table counts. Owning the line here makes
-//! the counts necessarily post-cluster, so a restart's second pass reports identical numbers.
-//! The backfill job never logs it, and neither does a refill batch.
+//! This job also reports each drained pass: after a successful plan apply, and only when the
+//! graph is drained (`cursor >= max_frame_id` and no pending extraction), it logs one
+//! greppable `graph cluster pass complete` line carrying the five table counts. Owning the
+//! line here makes the counts necessarily post-cluster, so a restart's first pass reports the
+//! same numbers the previous process ended on. A pass runs many times a day, mostly over an
+//! unchanged graph, so the line is `info` only when the counts differ from the last line this
+//! process emitted at `info`, and `debug` otherwise. The backfill job never logs it, and
+//! neither does a refill batch.
+//!
+//! The `graph backfill complete` line ([`COMPLETION_MARKER`]) is a different event: the
+//! `03 §7h.6` acceptance evidence of the one-shot evidence driver
+//! ([`crate::graph_backfill::run_to_completion`]), which really is a completed backfill.
 
 use std::sync::{Arc, Mutex};
 
@@ -25,8 +32,12 @@ use traits::{GraphTableCounts, Store};
 
 use crate::worker_pool::Outcome;
 
-/// The literal marker of the completion evidence line (`03 §7h.6` acceptance evidence).
+/// The literal marker of the completion evidence line (`03 §7h.6` acceptance evidence),
+/// emitted only by the one-shot evidence driver through [`log_completion`].
 pub(crate) const COMPLETION_MARKER: &str = "graph backfill complete";
+
+/// The literal marker of the line a drained `graph_cluster` job emits after every pass.
+pub(crate) const CLUSTER_PASS_MARKER: &str = "graph cluster pass complete";
 
 /// Kernel-local memory of the last extraction state a successful cluster pass covered.
 ///
@@ -49,6 +60,10 @@ pub(crate) struct ClusterProgress {
 struct ClusterState {
     done_extract: u64,
     generation: u64,
+    /// The counts of the last pass line emitted at `info`, `None` until the first one.
+    /// Log bookkeeping only: [`ClusterProgress::invalidate`] leaves it alone, so a repair
+    /// that changes no count does not make the next line loud again.
+    reported_counts: Option<GraphTableCounts>,
 }
 
 impl ClusterProgress {
@@ -60,6 +75,7 @@ impl ClusterProgress {
             state: Mutex::new(ClusterState {
                 done_extract: Self::NEVER,
                 generation: 0,
+                reported_counts: None,
             }),
         }
     }
@@ -113,6 +129,17 @@ impl ClusterProgress {
     pub(crate) fn last_clustered_done_extract(&self) -> u64 {
         self.lock().done_extract
     }
+
+    /// Whether `counts` differ from the last counts reported at `info`, remembering them when
+    /// they do. The first call of a process always reports.
+    fn report_if_changed(&self, counts: GraphTableCounts) -> bool {
+        let mut state = self.lock();
+        if state.reported_counts == Some(counts) {
+            return false;
+        }
+        state.reported_counts = Some(counts);
+        true
+    }
 }
 
 /// Runs one claimed `graph_cluster` job. The pass is model-free and safe to retry: an I/O or
@@ -131,8 +158,8 @@ pub(crate) async fn run(
     }
 }
 
-/// One clustering run: snapshot, plan, persist, log the completion line when the graph is
-/// drained, then record success (`03 §7h.4/.5/.6`).
+/// One clustering run: snapshot, plan, persist, log the pass line when the graph is drained,
+/// then record success (`03 §7h.4/.5/.6`).
 async fn run_job(
     store: &dyn Store,
     now_ms: i64,
@@ -148,12 +175,12 @@ async fn run_job(
     // this state; the worst case is one redundant idempotent pass, never a stale graph.
     let status = store.graph_backfill_status().await?;
     run_pass(store, now_ms).await?;
-    // The evidence line is only truthful for a completed graph: drained status means every
+    // The pass line is only truthful for a completed graph: drained status means every
     // frame above the queue cursor has been extracted, so the counts are final. It is logged
     // before success is recorded, so a failure to log leaves the marker stale and the
     // scheduler retries this pass instead of permanently losing the line.
     if crate::graph_backfill::is_drained(&status) {
-        log_completion(store).await?;
+        log_cluster_pass(store, progress).await?;
     }
     if let (Some(progress), Some(generation)) = (progress, generation) {
         if !progress.record_generation(status.done_extract, generation) {
@@ -197,8 +224,40 @@ pub(crate) fn completion_message(counts: &GraphTableCounts) -> String {
     )
 }
 
+/// The line a drained cluster job emits: [`CLUSTER_PASS_MARKER`] plus all five counts as
+/// `name=value`, the same shape as [`completion_message`].
+pub(crate) fn cluster_pass_message(counts: &GraphTableCounts) -> String {
+    format!(
+        "{CLUSTER_PASS_MARKER} entities={} entity_aliases={} session_entities={} threads={} \
+         thread_sessions={}",
+        counts.entities,
+        counts.entity_aliases,
+        counts.session_entities,
+        counts.threads,
+        counts.thread_sessions
+    )
+}
+
+/// Reads the five table counts and logs the cluster-pass line: `info` when the counts differ
+/// from the last ones this process reported at `info` (always for the first pass, and always
+/// without a `progress` to remember them in), `debug` for a pass over an unchanged graph.
+async fn log_cluster_pass(
+    store: &dyn Store,
+    progress: Option<&ClusterProgress>,
+) -> anyhow::Result<()> {
+    let counts = store.graph_table_counts().await?;
+    let changed = progress.is_none_or(|progress| progress.report_if_changed(counts));
+    if changed {
+        tracing::info!("{}", cluster_pass_message(&counts));
+    } else {
+        tracing::debug!("{}", cluster_pass_message(&counts));
+    }
+    Ok(())
+}
+
 /// Reads the five table counts and logs the one completion line (`03 §7h.6`). Callers must
-/// have applied the cluster pass first so `threads`/`thread_sessions` are final.
+/// have applied the cluster pass first so `threads`/`thread_sessions` are final. Used by the
+/// evidence driver only; the job body logs [`cluster_pass_message`] instead.
 pub(crate) async fn log_completion(store: &dyn Store) -> anyhow::Result<GraphTableCounts> {
     let counts = store.graph_table_counts().await?;
     tracing::info!("{}", completion_message(&counts));
@@ -215,10 +274,66 @@ mod tests {
     use traits::{JobKind, NewFrame, NewSession, OcrResult, SessionKind, Store};
 
     use super::*;
-    use crate::graph_backfill::test_support::new_capture;
     use crate::graph_backfill::{enqueue_next_batch, Batch};
     use crate::graph_scheduler::{tick, TickState};
     use crate::worker_pool::AnswerSlot;
+
+    /// Records every cluster-pass and backfill-completion line with the level it was
+    /// emitted at. The shared `graph_backfill` capture keeps only the backfill marker and no
+    /// level, and the level is exactly what these tests are about.
+    #[derive(Clone, Default)]
+    struct PassLineCapture {
+        lines: Arc<Mutex<Vec<(tracing::Level, String)>>>,
+    }
+
+    impl PassLineCapture {
+        fn lines(&self) -> Vec<(tracing::Level, String)> {
+            self.lines.lock().expect("pass line capture lock").clone()
+        }
+    }
+
+    struct MessageVisitor(Option<String>);
+
+    impl tracing::field::Visit for MessageVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = Some(format!("{value:?}").trim_matches('"').to_string());
+            }
+        }
+    }
+
+    impl tracing::Subscriber for PassLineCapture {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = MessageVisitor(None);
+            event.record(&mut visitor);
+            if let Some(message) = visitor.0 {
+                if message.starts_with(CLUSTER_PASS_MARKER)
+                    || message.starts_with(COMPLETION_MARKER)
+                {
+                    self.lines
+                        .lock()
+                        .expect("pass line capture lock")
+                        .push((*event.metadata().level(), message));
+                }
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
 
     async fn test_store() -> Arc<dyn Store> {
         Arc::new(SqliteStore::open_in_memory().expect("in-memory store"))
@@ -313,11 +428,18 @@ mod tests {
                 .expect("assign second frame"),
             1
         );
+        extract_new_frames(store, 2).await;
+        (first_session, second_session)
+    }
+
+    /// Enqueues the backfill batch for the `expected` frames not yet covered by the queue
+    /// cursor and drains it through the production extraction body, leaving the graph drained.
+    async fn extract_new_frames(store: &Arc<dyn Store>, expected: u32) {
         assert_eq!(
             enqueue_next_batch(store.as_ref(), 10, u64::MAX)
                 .await
                 .expect("backfill batch"),
-            Batch::Enqueued(2)
+            Batch::Enqueued(expected)
         );
         loop {
             let jobs = store
@@ -347,16 +469,15 @@ mod tests {
                 .pending_extract
                 == 0
         );
-        (first_session, second_session)
     }
 
-    /// Runs one drained producer tick and the cluster job it enqueued, capturing the
-    /// completion line the job emits.
+    /// Runs one drained producer tick and the cluster job it enqueued, capturing the pass
+    /// line the job emits together with its level.
     async fn run_drained_cluster_pass(
         store: &Arc<dyn Store>,
         progress: &Arc<ClusterProgress>,
         label: &str,
-    ) -> Vec<String> {
+    ) -> Vec<(tracing::Level, String)> {
         let idle: crate::graph_scheduler::IdleSlot = Arc::new(RwLock::new(None));
         let answer: AnswerSlot = Arc::new(RwLock::new(None));
         let dirty = crate::graph_reconcile::new_dirty_sessions();
@@ -376,9 +497,17 @@ mod tests {
             .await
             .expect("claim cluster job");
         assert_eq!(jobs.len(), 1, "{label}: one cluster job is pending");
-        let capture = new_capture();
+        // Kernel tests run on the current-thread runtime, so the thread-local guard spans
+        // the awaits of the job body.
+        let capture = PassLineCapture::default();
         {
-            let _guard = crate::graph_backfill::test_support::capture_scope(&capture);
+            // tracing caches each callsite's interest. While a single dispatcher is
+            // registered, a callsite first reached on another test's thread is evaluated
+            // against that thread's default (none) and cached as disabled for every thread.
+            // A second live dispatcher makes tracing evaluate interest across all registered
+            // dispatchers instead.
+            let _keep_interest = tracing::Dispatch::new(capture.clone());
+            let _guard = tracing::subscriber::set_default(capture.clone());
             let outcome = run(store, crate::worker_pool::now_ms(), Some(progress)).await;
             assert!(
                 matches!(outcome, Outcome::Complete { .. }),
@@ -567,8 +696,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_completion_line_is_logged_after_the_cluster_pass_and_a_restart_pass_is_identical()
-    {
+    async fn the_pass_line_is_logged_after_the_cluster_pass_and_a_restart_pass_is_identical() {
         let store = test_store().await;
         seed_drained_thread_graph(&store).await;
         let counts_before_cluster = store.graph_table_counts().await.expect("counts");
@@ -588,23 +716,151 @@ mod tests {
         );
         assert_eq!(
             first_lines,
-            vec![completion_message(&counts)],
-            "exactly one line, carrying post-cluster counts"
+            vec![(tracing::Level::INFO, cluster_pass_message(&counts))],
+            "exactly one line, at info, carrying post-cluster counts"
         );
 
         // A second drained pass over the same DB with fresh kernel-local memory (the state a
-        // restart begins with) replays the idempotent cluster pass and prints the same line.
+        // restart begins with) replays the idempotent cluster pass and prints the same line:
+        // a new process has reported nothing yet, so its first line is at info again.
         let restarted = Arc::new(ClusterProgress::new());
         let second_lines = run_drained_cluster_pass(&store, &restarted, "restart pass").await;
         assert_eq!(
             second_lines, first_lines,
-            "a restart's second pass prints identical counts"
+            "a restart's first pass prints identical counts"
         );
         assert_eq!(
             store.graph_table_counts().await.expect("counts"),
             counts,
             "the second pass changes no table count"
         );
+    }
+
+    #[tokio::test]
+    async fn a_pass_over_unchanged_counts_is_demoted_to_debug_until_the_counts_move() {
+        let store = test_store().await;
+        seed_drained_thread_graph(&store).await;
+        let progress = Arc::new(ClusterProgress::new());
+        let first_lines = run_drained_cluster_pass(&store, &progress, "first pass").await;
+        let counts = store.graph_table_counts().await.expect("counts");
+        assert_eq!(
+            first_lines,
+            vec![(tracing::Level::INFO, cluster_pass_message(&counts))]
+        );
+
+        // The same process clusters again over an unchanged graph (a reconcile repair
+        // invalidates the marker without moving any count): the line is still emitted, with
+        // the same text, but below the default `info` level.
+        for label in ["second pass", "third pass"] {
+            progress.invalidate();
+            assert_eq!(
+                run_drained_cluster_pass(&store, &progress, label).await,
+                vec![(tracing::Level::DEBUG, cluster_pass_message(&counts))],
+                "{label}: unchanged counts are not repeated at info"
+            );
+        }
+        assert_eq!(
+            store.graph_table_counts().await.expect("counts"),
+            counts,
+            "the repeated passes changed no table count"
+        );
+
+        // A third session joins the thread: the counts move, so the line is loud again.
+        let third_session = insert_session(store.as_ref(), 4_000_000, Some(5_000_000)).await;
+        let third_frame = insert_frame(
+            store.as_ref(),
+            4_100_000,
+            "https://github.com/acme/widgets/pull/42",
+        )
+        .await;
+        assert_eq!(
+            store
+                .assign_frames_session(&[third_frame], Some(third_session))
+                .await
+                .expect("assign third frame"),
+            1
+        );
+        extract_new_frames(&store, 1).await;
+        let moved_lines = run_drained_cluster_pass(&store, &progress, "grown pass").await;
+        let moved = store.graph_table_counts().await.expect("counts");
+        assert_ne!(moved, counts, "the new session changed the table counts");
+        assert_eq!(
+            moved_lines,
+            vec![(tracing::Level::INFO, cluster_pass_message(&moved))],
+            "changed counts are reported at info"
+        );
+
+        // And the new counts are in turn reported only once.
+        progress.invalidate();
+        assert_eq!(
+            run_drained_cluster_pass(&store, &progress, "settled pass").await,
+            vec![(tracing::Level::DEBUG, cluster_pass_message(&moved))]
+        );
+    }
+
+    #[test]
+    fn progress_reports_counts_once_and_again_only_when_they_differ() {
+        let progress = ClusterProgress::new();
+        let first = GraphTableCounts {
+            entities: 1,
+            entity_aliases: 2,
+            session_entities: 3,
+            threads: 4,
+            thread_sessions: 5,
+        };
+        assert!(
+            progress.report_if_changed(first),
+            "the first pass of a process always reports"
+        );
+        assert!(!progress.report_if_changed(first));
+        // Invalidation is about planning, not about what the log already said.
+        progress.invalidate();
+        assert!(!progress.report_if_changed(first));
+
+        // Each of the five counts is part of the comparison.
+        let mut last = first;
+        for bump in [
+            |counts: &mut GraphTableCounts| counts.entities += 1,
+            |counts: &mut GraphTableCounts| counts.entity_aliases += 1,
+            |counts: &mut GraphTableCounts| counts.session_entities += 1,
+            |counts: &mut GraphTableCounts| counts.threads += 1,
+            |counts: &mut GraphTableCounts| counts.thread_sessions += 1,
+        ] {
+            bump(&mut last);
+            assert!(progress.report_if_changed(last), "a moved count reports");
+            assert!(!progress.report_if_changed(last));
+        }
+        // Returning to earlier counts is a change from the last reported ones.
+        assert!(progress.report_if_changed(first));
+    }
+
+    #[test]
+    fn cluster_pass_message_carries_its_own_marker_and_every_count_as_name_value() {
+        let counts = GraphTableCounts {
+            entities: 11,
+            entity_aliases: 22,
+            session_entities: 33,
+            threads: 44,
+            thread_sessions: 55,
+        };
+        let line = cluster_pass_message(&counts);
+        assert!(line.starts_with("graph cluster pass complete "));
+        assert!(
+            !line.contains(COMPLETION_MARKER),
+            "a cluster pass is not reported as a backfill"
+        );
+        for (name, value) in [
+            ("entities", counts.entities),
+            ("entity_aliases", counts.entity_aliases),
+            ("session_entities", counts.session_entities),
+            ("threads", counts.threads),
+            ("thread_sessions", counts.thread_sessions),
+        ] {
+            assert!(
+                line.contains(&format!("{name}={value}")),
+                "missing {name}={value} in {line}"
+            );
+        }
     }
 
     #[test]
