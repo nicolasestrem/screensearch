@@ -398,6 +398,9 @@ above that frozen maximum and seek strictly **below** the last tuple. This bound
 frozen membership snapshot: equal-millisecond lower UUIDs, backdated inserts and clock rollback can
 admit newly created rows below the frozen tuple, and `phase`/`outcome` are **current observations**
 — a filtered re-list is not a status-update feed. Re-list the window to discover transitions.
+A scheduled base run's `FAILED` outcome is not terminal while a `03 §8c` automatic retry is
+pending: it can return to `queued`/`null` and finish with another outcome. Retry state is not
+projected.
 
 Response (`ReportPage`; illustrative, not live output):
 
@@ -448,6 +451,18 @@ keys `result` carries. The persisted `SavedReport` (`traits::SavedReport`) is an
 richer shape — it also stores the weekly-consumed `daily_run_ids` provenance (`03 §8e`) — and that
 provenance is projected away, never hidden at the serializer. The report routes and MCP
 `get_report` serve only the frozen public shape, so `daily_run_ids` never appears on this surface.
+
+**Meaning of `PARTIAL` and `truncated` (`03 §8c` Coverage outcome).** Sampling is not loss:
+`frames_sampled` is the evenly spread sample the report engine planned to read, never the number
+of frames captured in the window. A run is `OK` only when every sampled frame was summarized
+(`frames_summarized == frames_sampled`), every active period with usable text is represented and
+the pass ceiling was not reached. `PARTIAL` means real loss: sampled evidence left unsummarized,
+the pass ceiling reached, a summary pass still blank after its one retry, recorded evidence no
+longer retained, or an in-progress range. `truncated` is `true` only for the engine's own losses
+(the first three) and, on the prompt-based Recall path, a hit on the search cap; sampling never
+sets it. The rule applies to runs generated after the 2026-12 reliability amendment; stored
+outcomes and `truncated` values are immutable and never recomputed, so an older run may read
+`PARTIAL`/`truncated: true` for sampling alone.
 
 **Visibility and nullability (resolved).** `result` mirrors **actual persisted saved output**,
 independent of `phase`: an immutable saved result is exposed **immediately whenever it exists**,

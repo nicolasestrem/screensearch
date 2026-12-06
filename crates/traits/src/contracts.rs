@@ -146,6 +146,35 @@ pub trait AnswerProvider: Send + Sync {
         Ok((text, cited))
     }
 
+    /// One recall-report pass (map, reduce or final; `03 §8b`). Report passes differ from
+    /// every other [`Self::summarize`] caller (graph normalization, session summaries) in
+    /// three ways the provider applies only here: the reply reservation is
+    /// `reports.reply_budget`, the pass fails with [`crate::FirstDataTimeout`] when no
+    /// response data arrives within `pass.first_token_timeout`, and reasoning is requested
+    /// off where the loaded answer template honours it. The prompt budget reserves
+    /// [`crate::report_pass_reserve`], which the kernel planner uses too.
+    ///
+    /// The default delegates to [`Self::summarize`] with `thinking: false`, so a provider
+    /// without a real sidecar (test fakes) keeps working; it applies no first-data bound.
+    async fn summarize_report_pass(
+        &self,
+        system_prompt: &str,
+        instruction: &str,
+        context: &[RetrievedChunk],
+        pass: crate::ReportPassOpts,
+    ) -> Result<(String, Vec<i64>)> {
+        self.summarize(
+            system_prompt,
+            instruction,
+            context,
+            AnswerOpts {
+                thinking: false,
+                max_tokens: pass.max_tokens,
+            },
+        )
+        .await
+    }
+
     /// A cheap, human-facing label for the active answer model (the report footer's
     /// provenance — e.g. the resolved GGUF filename). Resolves without downloading;
     /// `None` if no model is available. Default `None` for providers that don't track
@@ -350,6 +379,14 @@ pub trait Store: Send + Sync {
     }
     /// Durable reports (`03 §8c`); unsupported stores fail explicitly.
     async fn report_evidence(&self, _frame_ids: Vec<i64>) -> Result<crate::ReportEvidence> {
+        anyhow::bail!("durable report storage is unsupported")
+    }
+    /// FAILED scheduled base runs whose `03 §8c` automatic retry is due at `now` (UTC ms),
+    /// oldest window first. Unsupported stores fail explicitly.
+    async fn list_report_runs_due_for_auto_retry(
+        &self,
+        _now: i64,
+    ) -> Result<Vec<crate::ReportRun>> {
         anyhow::bail!("durable report storage is unsupported")
     }
     /// Durable reports (`03 §8c`); unsupported stores fail explicitly.

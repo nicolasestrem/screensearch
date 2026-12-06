@@ -5,10 +5,25 @@
  */
 export type ReportsAdvanced = { 
 /**
+ * `reports.first_token_timeout_secs` - a report pass with no response data this long
+ * after dispatch fails and is retried once (`03 §8b`), clamp 10..=600. Ask is unaffected.
+ */
+first_token_timeout_secs: number, 
+/**
  * `reports.map_reduce_min_frames` - frame count above which a range uses map-reduce.
  */
 map_reduce_min_frames: number, 
 /**
- * `reports.weekly_top_k` - weekly report frame cap.
+ * `reports.reply_budget` - per-pass reply reservation of every report pass, clamp
+ * 256..=8192; capped at half the answer context by `effective_reply_budget`.
+ */
+reply_budget: number, 
+/**
+ * `reports.run_deadline_secs` - a daily or weekly run not finished this long after its
+ * claim settles FAILED/`GENERATION_FAILED` (`03 §8b`), clamp 600..=21600.
+ */
+run_deadline_secs: number, 
+/**
+ * `reports.weekly_top_k` - summed sampled-frame cap for windows of two or more periods.
  */
 weekly_top_k: number, };

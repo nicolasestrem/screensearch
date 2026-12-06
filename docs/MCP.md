@@ -154,6 +154,11 @@ The report tools (`list_reports`, `get_report`) expose saved output by **stored 
 explicit `null`. They are HTTP-only `Value` passthrough tools (no producer-crate import) and add
 no phase/`result` logic of their own — the producer's projection is passed through verbatim.
 Remote report generation, retry, scheduling and delivery remain out of scope.
+A report's `outcome` and `result.truncated` keep the producer's meaning (`03 §8c` Coverage
+outcome, summarized in `docs/API.md`): `PARTIAL` is real loss (sampled evidence left unsummarized,
+the pass ceiling, a pass still blank after its retry, evidence no longer retained, an in-progress
+range), never sampling alone, for runs generated after the 2026-12 reliability amendment; stored
+values of older runs are never recomputed.
 
 The graph/insight reads are HTTP-only passthroughs too: each returns the API's bare JSON array
 (or, for `get_thread`, the thread object) unmodified. Insight rows keep their typed payload,

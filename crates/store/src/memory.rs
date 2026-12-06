@@ -493,8 +493,26 @@ impl SqliteStore {
         })
         .await
     }
+    /// FAILED scheduled base runs whose `03 §8c` automatic retry is due at `now`, oldest
+    /// window first. Filtered in SQL on the run JSON (`$.auto_retry.next_attempt_at`).
+    pub async fn list_report_runs_due_for_auto_retry(&self, now: i64) -> Result<Vec<ReportRun>> {
+        self.with_conn(move |conn| {
+            let mut statement = conn.prepare(
+                "SELECT payload FROM report_runs
+                 WHERE phase='finished' AND schedule_id IS NOT NULL AND revision_of IS NULL
+                   AND json_extract(payload,'$.outcome')='FAILED'
+                   AND json_extract(payload,'$.auto_retry.next_attempt_at') IS NOT NULL
+                   AND json_extract(payload,'$.auto_retry.next_attempt_at')<=?1
+                 ORDER BY window_start,run_id",
+            )?;
+            let rows = statement.query_map([now], |row| row.get::<_, String>(0))?;
+            rows.map(|json| Ok(serde_json::from_str(&json?)?)).collect()
+        })
+        .await
+    }
+    /// `03 §8c` retention. Never prunes a FAILED run with a pending automatic retry.
     pub async fn prune_report_runs(&self, before: i64) -> Result<u64> {
-        self.with_conn(move|conn|Ok(conn.execute("DELETE FROM report_runs WHERE phase='finished' AND updated_at < ?1 AND NOT EXISTS(SELECT 1 FROM report_runs child WHERE child.revision_of=report_runs.run_id) AND (json_extract(payload,'$.result') IS NULL OR (EXISTS(SELECT 1 FROM report_deliveries receipts WHERE receipts.run_id=report_runs.run_id AND json_extract(receipts.payload,'$.destination')='vault') AND EXISTS(SELECT 1 FROM report_deliveries receipts WHERE receipts.run_id=report_runs.run_id AND json_extract(receipts.payload,'$.destination')='index') AND EXISTS(SELECT 1 FROM report_deliveries receipts WHERE receipts.run_id=report_runs.run_id AND json_extract(receipts.payload,'$.destination')='telegram'))) AND NOT EXISTS (SELECT 1 FROM report_deliveries d WHERE d.run_id=report_runs.run_id AND (d.state IN ('pending','sending','unknown_delivery','conflict') OR (d.state='failed' AND d.next_attempt_at IS NOT NULL)))",[before])? as u64)).await
+        self.with_conn(move|conn|Ok(conn.execute("DELETE FROM report_runs WHERE phase='finished' AND updated_at < ?1 AND json_extract(payload,'$.auto_retry.next_attempt_at') IS NULL AND NOT EXISTS(SELECT 1 FROM report_runs child WHERE child.revision_of=report_runs.run_id) AND (json_extract(payload,'$.result') IS NULL OR (EXISTS(SELECT 1 FROM report_deliveries receipts WHERE receipts.run_id=report_runs.run_id AND json_extract(receipts.payload,'$.destination')='vault') AND EXISTS(SELECT 1 FROM report_deliveries receipts WHERE receipts.run_id=report_runs.run_id AND json_extract(receipts.payload,'$.destination')='index') AND EXISTS(SELECT 1 FROM report_deliveries receipts WHERE receipts.run_id=report_runs.run_id AND json_extract(receipts.payload,'$.destination')='telegram'))) AND NOT EXISTS (SELECT 1 FROM report_deliveries d WHERE d.run_id=report_runs.run_id AND (d.state IN ('pending','sending','unknown_delivery','conflict') OR (d.state='failed' AND d.next_attempt_at IS NOT NULL)))",[before])? as u64)).await
     }
 }
 
@@ -567,6 +585,7 @@ mod tests {
             config_snapshot: "{}".into(),
             created_at: 1,
             updated_at: 1,
+            auto_retry: None,
         }
     }
     fn delivery(id: &str) -> ReportDelivery {
@@ -589,6 +608,98 @@ mod tests {
             created_at: 1,
             updated_at: 1,
         }
+    }
+
+    fn failed_scheduled(id: &str, next_attempt_at: Option<i64>) -> ReportRun {
+        let mut failed = run(id);
+        failed.phase = ReportRunPhase::Finished;
+        failed.outcome = Some(ReportOutcome::Failed);
+        failed.error = Some(ReportError {
+            code: "GENERATION_FAILED".into(),
+            message: "fixture".into(),
+        });
+        failed.auto_retry = Some(ReportAutoRetry {
+            attempts: 0,
+            next_attempt_at,
+        });
+        failed
+    }
+
+    #[tokio::test]
+    async fn prune_keeps_failed_run_with_pending_retry() {
+        // `03 §8c` retention: a FAILED run with a pending automatic retry is not terminal.
+        let store = SqliteStore::open_in_memory().unwrap();
+        store
+            .create_report_run(failed_scheduled("pending", Some(5_000)))
+            .await
+            .unwrap();
+        let mut terminal = failed_scheduled("terminal", None);
+        terminal.window_start = 86_400_000;
+        terminal.window_end = 2 * 86_400_000;
+        store.create_report_run(terminal).await.unwrap();
+        assert_eq!(store.prune_report_runs(100).await.unwrap(), 1);
+        assert!(store.get_report_run("pending").await.unwrap().is_some());
+        assert!(store.get_report_run("terminal").await.unwrap().is_none());
+        // Once the retry is no longer pending the run ages out like any terminal run.
+        let mut settled = store.get_report_run("pending").await.unwrap().unwrap();
+        settled.auto_retry = Some(ReportAutoRetry {
+            attempts: 2,
+            next_attempt_at: None,
+        });
+        store.update_report_run(settled).await.unwrap();
+        assert_eq!(store.prune_report_runs(100).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn due_auto_retries_are_selected_in_sql_oldest_window_first() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut later = failed_scheduled("later-window", Some(1_000));
+        later.window_start = 86_400_000;
+        later.window_end = 2 * 86_400_000;
+        store.create_report_run(later).await.unwrap();
+        store
+            .create_report_run(failed_scheduled("earlier-window", Some(1_000)))
+            .await
+            .unwrap();
+        let mut not_due = failed_scheduled("not-due", Some(9_000));
+        not_due.window_start = 2 * 86_400_000;
+        not_due.window_end = 3 * 86_400_000;
+        store.create_report_run(not_due).await.unwrap();
+        let mut none_pending = failed_scheduled("none-pending", None);
+        none_pending.window_start = 3 * 86_400_000;
+        none_pending.window_end = 4 * 86_400_000;
+        store.create_report_run(none_pending).await.unwrap();
+        // A revision or a non-FAILED run is never selected, even with a stray timestamp.
+        let mut revision = failed_scheduled("revision", Some(1_000));
+        revision.revision_of = Some("earlier-window".into());
+        store.create_report_run(revision).await.unwrap();
+        let mut ok = failed_scheduled("ok", Some(1_000));
+        ok.window_start = 4 * 86_400_000;
+        ok.window_end = 5 * 86_400_000;
+        ok.outcome = Some(ReportOutcome::Ok);
+        store.create_report_run(ok).await.unwrap();
+        let ids = |runs: Vec<ReportRun>| runs.into_iter().map(|r| r.run_id).collect::<Vec<_>>();
+        assert_eq!(
+            ids(store
+                .list_report_runs_due_for_auto_retry(999)
+                .await
+                .unwrap()),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            ids(store
+                .list_report_runs_due_for_auto_retry(1_000)
+                .await
+                .unwrap()),
+            vec!["earlier-window", "later-window"]
+        );
+        assert_eq!(
+            ids(store
+                .list_report_runs_due_for_auto_retry(9_000)
+                .await
+                .unwrap()),
+            vec!["earlier-window", "later-window", "not-due"]
+        );
     }
 
     #[tokio::test]

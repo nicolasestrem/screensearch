@@ -1981,6 +1981,7 @@ mod tests {
             config_snapshot: "{}".into(),
             created_at: 1,
             updated_at,
+            auto_retry: None,
         }
     }
 
@@ -2207,6 +2208,7 @@ mod tests {
             config_snapshot: "{\"PRIVATE\":true}".into(),
             created_at,
             updated_at: created_at + 1,
+            auto_retry: None,
         }
     }
 

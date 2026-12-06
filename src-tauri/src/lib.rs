@@ -52,10 +52,6 @@ mod update;
 /// How long to wait for `llama-server` `/health` after a spawn (model load can be slow
 /// on first run / large quants).
 const SIDECAR_HEALTH_TIMEOUT: Duration = Duration::from_secs(180);
-/// Reply budget (`n_predict`) for each report summarization pass. Mirrors the Ask UI's
-/// 2048: reasoning answer models need room to finish a `<think>` trace and the reply,
-/// and `build_summary_messages` reserves this from the pinned 8192 answer context.
-const REPORT_REPLY_BUDGET: u32 = 2048;
 const MAX_FRAME_LIST_LIMIT: u32 = 500;
 const MAX_FRAME_CONTEXT_LIMIT_EACH: u32 = 50;
 const MAX_SESSION_QUERY_LIMIT: u32 = 1000;
@@ -743,12 +739,7 @@ async fn generate_report(
         .ok_or_else(|| "kernel unavailable".to_string())?;
 
     let settings = kernel::settings::load_settings(store.as_ref()).await;
-    let cfg = ReportConfig {
-        daily_top_k: settings.reports_daily_top_k,
-        weekly_top_k: state.advanced.reports.weekly_top_k,
-        map_reduce_min_frames: state.advanced.reports.map_reduce_min_frames,
-        reply_budget: REPORT_REPLY_BUDGET,
-    };
+    let cfg = ReportConfig::from_settings(settings.reports_daily_top_k, &state.advanced.reports);
     let range = match request.kind {
         ReportKind::Daily => ReportRange::Daily,
         ReportKind::Weekly => ReportRange::Weekly,
@@ -862,12 +853,7 @@ async fn session_recap(
         .clone()
         .ok_or_else(|| "kernel unavailable (database not open)".to_string())?;
     let settings = kernel::settings::load_settings(store.as_ref()).await;
-    let cfg = ReportConfig {
-        daily_top_k: settings.reports_daily_top_k,
-        weekly_top_k: state.advanced.reports.weekly_top_k,
-        map_reduce_min_frames: state.advanced.reports.map_reduce_min_frames,
-        reply_budget: REPORT_REPLY_BUDGET,
-    };
+    let cfg = ReportConfig::from_settings(settings.reports_daily_top_k, &state.advanced.reports);
     let answer = kernel
         .answer_provider()
         .await

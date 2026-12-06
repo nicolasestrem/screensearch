@@ -1224,7 +1224,7 @@ Supported first client artifacts: Windows x86_64, Linux x86_64, macOS arm64. Pub
 
 ### 7f.5 Saved reports, not remote generation
 
-`GET /v1/reports?from=&to=&phase=&outcome=&limit=&cursor=` lists runs overlapping `[from,to)` (`window_start < to AND window_end > from`), newest `created_at DESC,run_id DESC`. Initial time bounds required; defaults/limits/errors match frame listing. Cursor freezes window/filter/order/high-water tuple. Phase/outcome are current observations; filtered pagination is not a status-update feed and may change during execution. Clients re-list a window to discover transitions.
+`GET /v1/reports?from=&to=&phase=&outcome=&limit=&cursor=` lists runs overlapping `[from,to)` (`window_start < to AND window_end > from`), newest `created_at DESC,run_id DESC`. Initial time bounds required; defaults/limits/errors match frame listing. Cursor freezes window/filter/order/high-water tuple. Phase/outcome are current observations; filtered pagination is not a status-update feed and may change during execution. Clients re-list a window to discover transitions. A scheduled base run's FAILED outcome is not terminal while a `§8c` automatic retry is pending: it can return to queued/null and finish with another outcome. Retry state is not projected.
 
 `GET /v1/reports/{run_id}` returns a public projection, not serialized `ReportRun` internals:
 - run/source/revision IDs; selected dates when present; UTC window/timezone/local date; created/updated times; phase/outcome; allowlisted error code;
@@ -1327,7 +1327,8 @@ No path, app name, title or text in any health field.
   null. `ReportDetail` contains all ReportSummary fields plus `result: Option<SavedReport>`.
   The §8c SavedReport fields are the complete public saved-result shape: markdown, model,
   frame_ids, session_ids, cited_frame_ids, frames_sampled, frames_summarized, periods_total,
-  periods_covered, passes, truncated. Preserve immutable saved values, full distinct summarized
+  periods_covered, passes, truncated. PARTIAL and `truncated` follow the `§8c` Coverage outcome;
+  stored values are never recomputed. Preserve immutable saved values, full distinct summarized
   IDs and generation-time session provenance. **Resolved visibility rule (§7f.10, Nico GO):**
   `result` is `Some` for any valid persisted `SavedReport` regardless of the run's current
   delivery/run phase — expose immutable saved output immediately whenever it exists, including
@@ -1811,7 +1812,7 @@ Own-window gate: skip only monitors the ScreenSearch window rect intersects; fra
 
 ## 8. Configuration / settings (keys in `settings`)
 
-Every key below lives in the `settings` KV table; 48 of the 49 `file-only` rows are additionally
+Every key below lives in the `settings` KV table; 51 of the 52 `file-only` rows are additionally
 read from `advanced.toml` (app data dir, next to `screensearch.db`) at startup — one `[section]` per
 key prefix (`[capture]`, `[sidecar]`, …) with the suffix as the field name. `app.tray_toast_done` is
 the exception — a settings-KV marker (Where `—`), not an `advanced.toml` key. Thresholds are settings, never hardcoded (`§3b`/`§5`, `04 §4`).
@@ -1880,9 +1881,12 @@ Obsidian folder settings (`memory.*`, owned by those sections and not counted in
 | `overlay.max_results` | `8` | file-only | advanced.toml | Clamp 1..=50; top-N results in the overlay. |
 | `privacy.excluded_apps` | `["1Password","KeePass","Bitwarden"]` | UI | Privacy | Skip the frame when the foreground app matches. |
 | `privacy.pause_on_lock` | `true` | UI | Privacy | Pause capture while the session is locked. |
-| `reports.daily_top_k` | `40` | UI | Intelligence | Daily report frame cap. |
+| `reports.daily_top_k` | `40` | UI | Intelligence | Per-period sampled-frame target (one local day = one period); clamp 1..=1000; never capped by `reports.weekly_top_k` for a single-period window (`§8b`). |
+| `reports.first_token_timeout_secs` | `120` | file-only | advanced.toml | Clamp 10..=600; a report pass with no response data (headers or the first SSE piece, reasoning or content) this long after dispatch fails and is retried once (`§8b`). Ask is unaffected. |
 | `reports.map_reduce_min_frames` | `20` | file-only | advanced.toml | Frame count above which a range uses map-reduce (`§8b`); set at the worst-case single-pass fit so frames are batched, not dropped, before the 8192 answer context overflows: ~400 tok/frame × 20 ≈ 8192. |
-| `reports.weekly_top_k` | `200` | file-only | advanced.toml | Weekly report frame cap. |
+| `reports.reply_budget` | `2048` | file-only | advanced.toml | Clamp 256..=8192; per-pass reply reservation for every report pass (`§8b`), replacing the former hardcoded `REPORT_REPLY_BUDGET`; the effective value is capped at half the answer context (`effective_reply_budget`). |
+| `reports.run_deadline_secs` | `3600` | file-only | advanced.toml | Clamp 600..=21600; a daily or weekly run not finished this long after its claim settles FAILED/`GENERATION_FAILED` with a deadline message (`§8b`). Per attempt, not persisted. |
+| `reports.weekly_top_k` | `200` | file-only | advanced.toml | Summed sampled-frame cap for windows of two or more periods; clamp 1..=2000. |
 | `resume.min_dwell_secs` | `120` | file-only | advanced.toml | Min sustained-context dwell for where-was-i (`§7b`; D9 of 0.3.0). |
 | `retrieval.default_top_k` | `8` | UI | Intelligence | Replaces the hardcoded `ASK_TOP_K`; per-request override allowed. |
 | `sessions.gap_close_secs` | `120` | UI | Intelligence | Pass-1 micro gap close, retuned by the 11-day sweep (usage review 2026-08-01 §6.7); clamp 60..=3600. |
@@ -1982,6 +1986,38 @@ for that increment.
     the hardcoded `ASK_TOP_K`. The existing answer budgeter (`crates/inference`) already packs frames
     best-first, drops overflow, and cites only what the model actually read.
   - `sidecar.ctx_size` stays the existing power-user / hardware knob — **not** bumped by default.
+  - *Sampling depth.* Each active period's quota is `reports.daily_top_k`. `reports.weekly_top_k`
+    caps the summed quota only when the window has two or more periods; it never caps a
+    single-period (one local day) window. After hydration and before any model call, the engine
+    evenly thins each period's sample, keeping `MIN_FRAMES_PER_PERIOD` (3) per active period,
+    until the planned map + reduce + final passes fit `MAX_REPORT_PASSES` (64). The planned or
+    thinned sample is sampling, not truncation (`§8c` Coverage outcome). Planner and inference
+    packer reserve identical prompt costs, so every frame planned into a batch is packed.
+  - *Blank passes.* A map, reduce or final pass that returns blank answer text, or misses its
+    first-data bound, is retried once with the same input; the retry counts in `passes`. A map
+    pass still blank leaves its frames unsummarized. A reduce pass still blank carries its
+    children forward unreduced when they fit the next level; otherwise their frames are
+    unsummarized. A reduce pass never produces an empty node. A final pass still blank is
+    GENERATION_FAILED.
+  - *Reasoning.* Report passes request reasoning off where the loaded answer template honours a
+    per-request switch. Reasoning text never counts as summary text. `reports.reply_budget` is
+    the per-pass reply reservation, capped by `effective_reply_budget`. Mechanism (measured
+    2026-12-06 on llama.cpp build 12629 with the Quality answer model): the per-request switches
+    `chat_template_kwargs.enable_thinking=false`, `reasoning_effort`, `reasoning_budget` and
+    `thinking_budget_tokens` are ignored, and the model spends a 2048- or 4096-token reply
+    entirely on reasoning. What the template honours is an assistant prefill holding a closed,
+    non-empty think block. So a report pass (map, reduce or final; daily, weekly and on-demand
+    Recall) appends one assistant message `<think>` + one fixed sentence + `</think>` when, and
+    only when, the loaded model's chat template (`GET /props` `chat_template`, read once per
+    sidecar spawn) contains `<think>`. A template without `<think>`, or a failed probe, gets no
+    prefill. Ask, graph normalization and session summaries never get it. Server-wide reasoning
+    flags stay unset because Ask shares the sidecar.
+  - *Bounds.* A report pass fails when no response data (headers or the first SSE piece,
+    reasoning or content) arrives within `reports.first_token_timeout_secs` of dispatch; the
+    existing inter-chunk idle bound applies afterwards. A daily or weekly run not finished within
+    `reports.run_deadline_secs` of its claim sets cancellation and settles
+    FAILED/`GENERATION_FAILED` with a deadline message. The deadline is per attempt and is not
+    persisted. No new error code.
 - **Honest framing:** "retrieve up to N, summarize what fits" — not a guarantee that all N frames
   are read. Empty / no-evidence ranges produce honest output (no fabrication), consistent with the
   Ask no-evidence behavior.
@@ -2034,6 +2070,7 @@ error surface; the later saved-read-only surface uses the `§7f` HTTP contract.
   frames_summarized: u32, periods_total: u32, periods_covered: u32, passes: u32,
   truncated: bool }`. Frame IDs are the full distinct actually summarized union; citation IDs
   may keep the existing 200-item display cap. Session IDs snapshot known ownership at generation.
+  `truncated` is defined by "Coverage outcome" below.
 - `ReportRun { run_id: String, source_id: String, schedule_id: Option<String>,
   revision_of: Option<String>, window_start: i64, window_end: i64, timezone: String,
   local_date: String, phase: ReportRunPhase, outcome: Option<ReportOutcome>,
@@ -2092,6 +2129,26 @@ belongs in the store module; these invariants are binding:
   prerequisite yields blocked/BLOCKED. Retry clears the failure and requeues the **same run**
   when no result exists. Saved results remain immutable: retry resumes pending/failed delivery
   without another generation. A failed vault write never discards a successful saved report.
+- **Automatic retry (scheduled base runs).** A run with `schedule_id` set and `revision_of`
+  null, of any `kind`, that settles finished/FAILED with `GENERATION_FAILED` or `STORE_ERROR`
+  is requeued automatically as the **same run**, with the same window and config snapshot (the
+  Retry transition above). This happens at most **two times after the first attempt**, no
+  sooner than **15 min** and then **2 h** after the failed attempt settled.
+  - Pending state is `ReportRun.auto_retry: Option<ReportAutoRetry { attempts: u32,
+    next_attempt_at: Option<i64> }>` in the run JSON. It is absent in legacy payloads, which
+    means no retry is pending. No SQL DDL change; the schema version is unchanged. The stored
+    UTC time survives restart.
+  - Never retried automatically: manual and explicit-range runs, revisions, BLOCKED,
+    `INVALID_CONFIG`, a run whose owning schedule is disabled when the retry falls due, and a
+    window more than the catch-up cap behind the cursor (7 daily windows, 4 weekly).
+  - Shutdown cancellation is not an attempt: the run returns to queued (restart rule below) and
+    is never persisted FAILED.
+  - A FAILED run with `next_attempt_at` set is non-terminal. It becomes terminal when attempts
+    are exhausted or the pending retry is cancelled.
+  - Manual Retry requeues immediately and clears `next_attempt_at`; `attempts` is unchanged.
+    Regenerate cancels the base run's pending automatic retry.
+  - Each automatic requeue logs at info, and exhaustion logs at warn, with run ID, attempt and
+    error code.
 - Restart changes interrupted running generation to queued, preserving identity/config/window.
   Interrupted file writes reconcile durable file/hash intent before retry; the old valid file
   is preserved. Delivery recovery never invents success from generation success.
@@ -2100,7 +2157,7 @@ belongs in the store module; these invariants are binding:
   if unchanged and owned; no automatic repeat of a confirmed Telegram delivery in the revision
   chain (enforced by the later adapter). Already-active same-run actions return BUSY.
 - Run history expires after 90 days from last terminal update. Never prune queued/running/blocked
-  runs or runs with active pending/sending/unknown/conflict delivery or failed delivery with
+  runs, FAILED runs with a pending automatic retry, or runs with active pending/sending/unknown/conflict delivery or failed delivery with
   nonnull next_attempt_at. Failed delivery without a pending retry is terminal and stays visible. Pruning does not delete
   exported notes. Ownership records `(path, source_id, run_id, last_hash)` outlive run pruning;
   they have no cascading run FK. Evidence IDs have no cascading frame/session FK.
@@ -2128,10 +2185,11 @@ It does not transfer ownership of prior notes or rewrite historical provenance.
 
 ### Local output and honest coverage
 
-OK and PARTIAL write saved content; PARTIAL prominently explains incomplete coverage. NO_DATA
-writes a factual no-data note without a model. BLOCKED/FAILED write no daily note and remain
-visible in app status. Empty evidence is only a successful inspection; sampling never implies
-exhaustive capture. Missing later evidence is disclosed, not silently treated as still available.
+**Coverage outcome.** Sampling is not loss: `frames_sampled` is the evenly spread sample the engine planned to read (`§8b`).
+OK requires all of: every sampled frame summarized (`frames_summarized = frames_sampled`), every active period with usable text represented, and no stop at the pass ceiling.
+PARTIAL is real loss: sampled evidence left unsummarized, the pass ceiling reached, a pass still blank after its retry, recorded evidence no longer retained, or an in-progress range. `truncated` records only the engine's own losses (the first three of those) and the relevance path's search-cap hit; sampling never sets it.
+OK and PARTIAL write saved content; PARTIAL names the loss that occurred. NO_DATA writes a factual no-data note without a model. BLOCKED/FAILED write no daily note and remain visible in app status. Every OK/PARTIAL note states its sampled and summarized counts; sampling never implies exhaustive capture. Missing later evidence is disclosed, not silently treated as still available.
+The rule applies to runs generated after this amendment; saved outcomes are immutable and never recomputed. Runs enqueued under this rule carry `coverage_rule: 2` in their configuration snapshot, and their notes carry the optional frontmatter key `coverage_rule: 2` (additive with a default, like `requested_range`, so no frontmatter schema bump); its absence means the earlier rule.
 
 Path: `<selected folder>/ScreenSearch/Daily/YYYY-MM-DD.md`; index:
 `<selected folder>/ScreenSearch/Index.md`. Atomic same-directory temporary write/replace with
@@ -2301,11 +2359,13 @@ independent review and separate merge authorization.
 - Run identity: schedule ID + explicit UTC window `[week_start, week_end)`. The window is the
   ISO week (Monday 00:00 local → next Monday 00:00 local) in the selected IANA timezone;
   DST-shortened/lengthened weeks produce 167/169-hour windows, never 24·7 UTC hours.
-- Uniqueness is `(schedule_id, window)`; retries reuse the run; Regenerate creates a linked
+- Uniqueness is `(schedule_id, window)`; retries — manual and the `§8c` automatic retry — reuse
+  the run; Regenerate creates a linked
   revision, mirroring `§8c`. `kind` is not a deduplication dimension.
 - Truthful statuses reuse C4: `NO_DATA` for a week with no saved dailies and no evidence;
   `PARTIAL` when any day in the window lacks a saved daily report or its coverage is marked
-  partial/truncated; `BLOCKED` when prerequisites (model) are missing; `FAILED` on execution
+  partial/truncated (the `§8c` Coverage outcome; a daily saved before this amendment keeps its
+  stored outcome); `BLOCKED` when prerequisites (model) are missing; `FAILED` on execution
   errors; `OK` only with complete measured coverage of the window. Shared `§8c` execution
   rules apply unchanged (inspect empty windows before acquiring a model, store errors are
   FAILED, blank prose after a positive probe is GENERATION_FAILED, model-load failure is
@@ -2396,6 +2456,9 @@ independent review and separate merge authorization.
 - Restart catch-up processes missed weeks oldest-first, capped at the 4 most recent complete
   ISO weeks; older gaps stay visible and are never claimed as covered. No duplicate finalized
   UTC window for the same schedule; config changes never mutate old deduplication keys.
+- A scheduled week whose base run is terminally FAILED (automatic retries exhausted or not
+  applicable) is a missed week in `memory.weekly.gaps` and is never claimed as covered. A FAILED
+  week with a pending automatic retry is not yet missed.
 
 ### Weekly Telegram digest (G6, after G5)
 

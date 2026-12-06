@@ -74,6 +74,11 @@ where
                 frames_summarized: 0,
                 passes: 0,
                 truncated: false,
+                pass_ceiling_reached: false,
+                blank_passes: 0,
+                pass_retries: 0,
+                frames_unsummarized: 0,
+                evidence_unreadable: false,
             },
             model: None,
         });
@@ -118,11 +123,18 @@ where
                 "report generation failed"
             );
         }
+        if crate::reports::is_blank_final_pass(&e) {
+            return error(
+                "GENERATION_FAILED",
+                "Report generation produced no usable text despite captured evidence; check the local model or retry.",
+            );
+        }
         error(
             "GENERATION_FAILED",
             "Report generation failed or was cancelled; retry after checking the local model.",
         )
     })?;
+    log_pass_summary("report", &output);
     // The probe already found usable evidence. An empty generation result cannot
     // truthfully claim NO_DATA, and blank model prose must not become a successful note.
     if (coverage_requested && output.mode == ReportMode::Empty) || output.markdown.trim().is_empty()
@@ -282,6 +294,11 @@ where
                 frames_summarized: 0,
                 passes: 0,
                 truncated: false,
+                pass_ceiling_reached: false,
+                blank_passes: 0,
+                pass_retries: 0,
+                frames_unsummarized: 0,
+                evidence_unreadable: false,
             },
             model: None,
             // Provenance of what was inspected (`03 §8e`): the consumed dailies are
@@ -322,11 +339,18 @@ where
                 "weekly synthesis failed"
             );
         }
+        if crate::reports::is_blank_final_pass(&e) {
+            return error(
+                "GENERATION_FAILED",
+                "Weekly synthesis produced no usable text despite saved daily reports; check the local model or retry.",
+            );
+        }
         error(
             "GENERATION_FAILED",
             "Weekly synthesis failed or was cancelled; retry after checking the local model.",
         )
     })?;
+    log_pass_summary("weekly", &output);
     // Saved dailies were found: an empty generation cannot truthfully claim NO_DATA and
     // blank prose must not become a successful note.
     if output.mode == ReportMode::Empty || output.markdown.trim().is_empty() {
@@ -360,6 +384,24 @@ where
         daily_run_ids: consumed.into_iter().map(|run| run.run_id).collect(),
         missing_local_dates,
     })
+}
+
+/// One info line per generation with the `03 §8b` pass accounting (counts only, never
+/// report text): the native check reads passes, retries, blank passes and the ceiling here.
+fn log_pass_summary(kind: &str, output: &ReportOutput) {
+    tracing::info!(
+        kind,
+        mode = ?output.mode,
+        passes = output.passes,
+        pass_retries = output.pass_retries,
+        blank_passes = output.blank_passes,
+        pass_ceiling_reached = output.pass_ceiling_reached,
+        frames_sampled = output.frames_sampled,
+        frames_summarized = output.frames_summarized,
+        frames_unsummarized = output.frames_unsummarized,
+        truncated = output.truncated,
+        "report generation pass summary"
+    );
 }
 
 #[cfg(test)]
@@ -445,6 +487,7 @@ mod tests {
                         weekly_top_k: 100,
                         map_reduce_min_frames: 0,
                         reply_budget: 2048,
+                        first_token_timeout_secs: 120,
                     },
                 },
                 || async { Ok(Arc::new(ReasoningOnlyAnswer) as Arc<dyn AnswerProvider>) },
@@ -467,6 +510,7 @@ mod tests {
                     weekly_top_k: 100,
                     map_reduce_min_frames: 0,
                     reply_budget: 2048,
+                    first_token_timeout_secs: 120,
                 },
             },
             || async { Ok(Arc::new(ReasoningOnlyAnswer) as Arc<dyn AnswerProvider>) },
@@ -495,6 +539,7 @@ mod tests {
                     weekly_top_k: 100,
                     map_reduce_min_frames: 30,
                     reply_budget: 2048,
+                    first_token_timeout_secs: 120,
                 },
             },
             || async { panic!("empty evidence must not resolve or download a model") },
@@ -551,6 +596,7 @@ mod tests {
                     weekly_top_k: 100,
                     map_reduce_min_frames: 30,
                     reply_budget: 2048,
+                    first_token_timeout_secs: 120,
                 },
             },
             || async {
@@ -686,6 +732,7 @@ mod tests {
                     weekly_top_k: 100,
                     map_reduce_min_frames: 0,
                     reply_budget: 2048,
+                    first_token_timeout_secs: 120,
                 },
             },
             || async { Ok(Arc::new(ReasoningOnlyAnswer) as Arc<dyn AnswerProvider>) },
