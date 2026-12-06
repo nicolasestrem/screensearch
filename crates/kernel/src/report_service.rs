@@ -99,12 +99,14 @@ where
     )
     .await
     .map_err(|e| {
+        // `{e:#}` keeps the whole context chain (e.g. the transport cause behind "sidecar chat
+        // request failed"); no link in it carries prompt or report text.
         if cancel.load(Ordering::Relaxed) {
             tracing::info!(
                 range = ?request.range,
                 start = request.start,
                 end = request.end,
-                error = %e,
+                error = %format_args!("{e:#}"),
                 "report generation cancelled"
             );
         } else {
@@ -112,7 +114,7 @@ where
                 range = ?request.range,
                 start = request.start,
                 end = request.end,
-                error = %e,
+                error = %format_args!("{e:#}"),
                 "report generation failed"
             );
         }
@@ -308,7 +310,7 @@ where
                 start = request.start,
                 end = request.end,
                 daily_runs = consumed.len(),
-                error = %e,
+                error = %format_args!("{e:#}"),
                 "weekly synthesis cancelled"
             );
         } else {
@@ -316,7 +318,7 @@ where
                 start = request.start,
                 end = request.end,
                 daily_runs = consumed.len(),
-                error = %e,
+                error = %format_args!("{e:#}"),
                 "weekly synthesis failed"
             );
         }

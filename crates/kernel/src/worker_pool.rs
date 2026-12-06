@@ -449,7 +449,7 @@ async fn process_job_with_providers(
             tracing::error!(
                 job = job.id,
                 kind = ?kind,
-                attempt = job.attempts + 1,
+                attempt = job.attempts.saturating_add(1),
                 max_attempts = job.max_attempts,
                 error = %err,
                 "job dead-lettered: unrecoverable failure"
@@ -463,7 +463,7 @@ async fn process_job_with_providers(
                 tracing::error!(
                     job = job.id,
                     kind = ?kind,
-                    attempt = job.attempts + 1,
+                    attempt = job.attempts.saturating_add(1),
                     max_attempts = job.max_attempts,
                     error = %err,
                     "job dead-lettered: attempts exhausted"
@@ -472,7 +472,7 @@ async fn process_job_with_providers(
                 tracing::warn!(
                     job = job.id,
                     kind = ?kind,
-                    attempt = job.attempts + 1,
+                    attempt = job.attempts.saturating_add(1),
                     max_attempts = job.max_attempts,
                     error = %err,
                     retry_at,
