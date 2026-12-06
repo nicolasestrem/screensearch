@@ -50,6 +50,7 @@ mod sessions;
 mod settings;
 mod timeline;
 
+pub use jobs::PRUNE_DONE_BATCH_MAX;
 pub use schema::{
     create_baseline, BASELINE_SQL, EMBEDDING_DIM, FILTER_VERSION, LATEST_SCHEMA_VERSION,
 };

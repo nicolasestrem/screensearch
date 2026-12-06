@@ -47,6 +47,7 @@ mod memory_telegram;
 mod overlay;
 mod promotion;
 mod session_end;
+mod storage_sweep;
 mod tray;
 mod update;
 
@@ -2504,6 +2505,19 @@ async fn retention_sweeper(store: Arc<SqliteStore>, kernel: Arc<Kernel>, data_di
             }
             Ok(_) => {}
             Err(e) => tracing::warn!(error = %e, "retention sweep failed"),
+        }
+        // Done-job pruning (`03 §5`, A166): `jobs.done_retention_days` is file-only, read at
+        // startup and served by the kernel for its lifetime.
+        let retention_days = kernel.advanced_config().jobs.done_retention_days;
+        let started = std::time::Instant::now();
+        match storage_sweep::prune_done_jobs(&store, retention_days, now_ms()).await {
+            Ok(pruned) if pruned > 0 => tracing::info!(
+                pruned,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "storage sweep pruned done jobs"
+            ),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "done-job pruning failed"),
         }
         tokio::time::sleep(RETENTION_INTERVAL).await;
     }

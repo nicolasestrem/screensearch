@@ -599,6 +599,14 @@ by the baseline rule (0.4.5 D2): v14 is created whole, and this step survives on
 - **Retry/backoff:** on failure `attempts++`; if `attempts < max_attempts` set
   `not_before = now + backoff(attempts)`, else `state='dead'` (dead-letter; surfaced in
   diagnostics, never silently dropped).
+- **Done-job pruning.** The hourly sweep deletes `state='done'` jobs with `updated_at` older than
+  `jobs.done_retention_days`, ≤ 5000 rows per transaction, pausing between transactions so a
+  capture write is never queued behind the whole backlog. Never `pending|running|failed|dead`.
+  Exempt **every** `graph_extract` row (the `§7h.6` checkpoint: the backfill cursor is
+  `MAX(frame_id)` over those rows and the cluster marker compares their `done` count) until that
+  cursor and that count move to dedicated internal KV rows; until then those rows stay unbounded,
+  about one per captured frame (reliability arc 2, recorded in `06`/`07`). `JobStats.done` then
+  means "done within retention, plus every done `graph_extract` row".
 - **Resource control:** worker concurrency, enabled job kinds, and the vision trigger mode are all
   settings (§8). Embedding workers may run on a background trigger; vision workers honor the
   on-demand/timer/idle mode strictly.
@@ -1911,6 +1919,7 @@ Obsidian folder settings (`memory.*`, owned by those sections and not counted in
 | `enrich.vision_timer_enabled` | `false` | UI | Intelligence | Timer-driven vision enrichment. |
 | `enrich.vision_timer_interval_ms` | `3600000` | UI | Intelligence | Timer enrichment cadence (one hour). |
 | `enrich.worker_concurrency` | `2` | file-only | advanced.toml | Enrichment worker count. |
+| `jobs.done_retention_days` | `7` | file-only | advanced.toml | Clamp 1..=365; the hourly sweep deletes `done` jobs last updated longer ago than this (Done-job pruning, `§5`). |
 | `marks.hotkey` | `Ctrl+Alt+M` | UI | General | Mark-this-moment; same loud registration-failure handling as `overlay.hotkey` (D6 of 0.3.2). An unchanged chord is never re-registered by a settings save, and a retry after a failed registration is silent while the chord is unchanged (`07` QA2 D3). |
 | `models.answer_tier` | `default` | UI | Models | Each ∈ {`default`,`quality`}; 0.3.0 retired `beta` — a persisted `beta` selection maps to `quality` on load, logged once plus the mapping persisted, and any Beta GGUF already on disk is left alone with no cleanup logic (D3/D4 of 0.3.0). |
 | `models.vision_tier` | `default` | UI | Models | Each ∈ {`default`,`quality`}. |

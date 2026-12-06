@@ -28,6 +28,7 @@ pub const ADVANCED_CONFIG_FILE: &str = "advanced.toml";
 pub struct AdvancedConfig {
     pub capture: CaptureAdvanced,
     pub enrich: EnrichAdvanced,
+    pub jobs: JobsAdvanced,
     pub overlay: OverlayAdvanced,
     pub reports: ReportsAdvanced,
     pub resume: ResumeAdvanced,
@@ -62,6 +63,8 @@ impl AdvancedConfig {
         self.enrich.vision_batch_size = clamp_u32(self.enrich.vision_batch_size, 1, 500);
         self.enrich.vision_idle_secs = clamp_u32(self.enrich.vision_idle_secs, 60, 86_400);
         self.enrich.worker_concurrency = clamp_u32(self.enrich.worker_concurrency, 1, 16);
+
+        self.jobs.done_retention_days = clamp_u32(self.jobs.done_retention_days, 1, 365);
 
         self.overlay.max_results = clamp_u32(self.overlay.max_results, 1, 50);
 
@@ -235,6 +238,24 @@ impl Default for EnrichAdvanced {
             vision_idle_enabled: true,
             vision_idle_secs: 300,
             worker_concurrency: 2,
+        }
+    }
+}
+
+/// `[jobs]` - job-queue housekeeping (`jobs.*`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../ui/src/bindings/")]
+#[serde(default)]
+pub struct JobsAdvanced {
+    /// `jobs.done_retention_days` - the hourly sweep deletes `done` jobs last updated longer
+    /// ago than this (`graph_extract` rows exempt, `03 §5`), clamp 1..=365.
+    pub done_retention_days: u32,
+}
+
+impl Default for JobsAdvanced {
+    fn default() -> Self {
+        Self {
+            done_retention_days: 7,
         }
     }
 }

@@ -431,6 +431,9 @@ pub fn load_advanced_config_with_provenance(data_dir: &Path) -> AdvancedConfigLo
         vision_idle_secs => "vision_idle_secs",
         worker_concurrency => "worker_concurrency",
     });
+    let jobs = advanced_section!(table, dirty, from_file, "jobs", defaults.jobs.clone(), {
+        done_retention_days => "done_retention_days",
+    });
     let overlay = advanced_section!(table, dirty, from_file, "overlay", defaults.overlay.clone(), {
         max_results => "max_results",
     });
@@ -486,6 +489,7 @@ pub fn load_advanced_config_with_provenance(data_dir: &Path) -> AdvancedConfigLo
     let config = AdvancedConfig {
         capture,
         enrich,
+        jobs,
         overlay,
         reports,
         resume,

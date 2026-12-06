@@ -1133,6 +1133,29 @@ fn advanced_ocr_timeout_parses_clamps_and_bounds_the_capture_loop() {
 }
 
 #[test]
+fn advanced_storage_bound_sections_parse_and_clamp() {
+    // `03 §8` A166 rows. A section missing from the loader's registry would be dropped as
+    // unknown and rewritten away, so `from_file` proves the section is read.
+    assert_eq!(AdvancedConfig::default().jobs.done_retention_days, 7);
+    let dir = tempfile::tempdir().unwrap();
+    write_advanced(dir.path(), "[jobs]\ndone_retention_days = 30\n");
+    let loaded = kernel::settings::load_advanced_config_with_provenance(dir.path());
+    assert_eq!(loaded.config.jobs.done_retention_days, 30);
+    assert_eq!(loaded.from_file, ["jobs.done_retention_days"]);
+    assert!(std::fs::read_to_string(dir.path().join("advanced.toml"))
+        .unwrap()
+        .contains("done_retention_days = 30"));
+    for (raw, clamped) in [(0, 1), (100_000, 365)] {
+        let dir = tempfile::tempdir().unwrap();
+        write_advanced(dir.path(), &format!("[jobs]\ndone_retention_days = {raw}\n"));
+        assert_eq!(
+            load_advanced_config(dir.path()).jobs.done_retention_days,
+            clamped
+        );
+    }
+}
+
+#[test]
 fn advanced_reports_which_keys_came_from_the_file_not_the_defaults() {
     let dir = tempfile::tempdir().unwrap();
     write_advanced(
