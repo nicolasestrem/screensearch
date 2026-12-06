@@ -72,6 +72,30 @@ impl SuspendedChild {
         // SAFETY: `process` is a valid handle with TERMINATE rights (we created it).
         unsafe { TerminateProcess(self.process, 1) }.is_ok()
     }
+
+    /// The child's exit code once it has exited; `None` while it is still running or if the
+    /// code cannot be read. A child ended by [`kill`](Self::kill) reports `1`.
+    pub fn exit_code(&self) -> Option<u32> {
+        let mut code = 0u32;
+        // SAFETY: `process` is a valid handle owned until `Drop`; `code` is a valid out-param.
+        let ok = unsafe { GetExitCodeProcess(self.process, &mut code) }.is_ok();
+        (ok && code != STILL_ACTIVE).then_some(code)
+    }
+}
+
+/// Formats an exit code for a log line: hex (how Windows status codes such as `0xC0000409`
+/// are documented) plus decimal; `running` when there is none yet.
+pub fn format_exit_code(code: Option<u32>) -> String {
+    match code {
+        Some(c) => format!("{c:#010X} ({c})"),
+        None => "running".to_string(),
+    }
+}
+
+/// The path the previous spawn's sidecar log is moved to before a new spawn truncates the log:
+/// `llama-server.log` → `llama-server.prev.log` (`03 §6`).
+pub fn previous_log_path(path: &Path) -> PathBuf {
+    path.with_extension("prev.log")
 }
 
 impl Drop for SuspendedChild {
@@ -159,9 +183,18 @@ pub fn spawn_suspended(
 /// Creates (truncating) the sidecar log file and marks its handle inheritable so a spawned
 /// child can write to it. Rust opens files non-inheritable by default, so we flip only this
 /// one handle's inherit bit — keeping handle inheritance scoped to the log alone.
+///
+/// A non-empty log from the previous spawn is first moved to [`previous_log_path`], replacing
+/// any older copy, so a crash's output survives the respawn that follows it (`03 §6`). The move
+/// is best-effort: if it fails, the old log is truncated as before and a warning is logged.
 fn open_inheritable_log(path: &Path) -> Result<std::fs::File> {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > 0) {
+        if let Err(e) = std::fs::rename(path, previous_log_path(path)) {
+            tracing::warn!(error = %e, "could not keep the previous sidecar log");
+        }
     }
     let file = std::fs::OpenOptions::new()
         .create(true)
@@ -348,7 +381,8 @@ fn quote_arg(arg: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        query_private_bytes, quote_arg, spawn_suspended, total_physical_ram, wait_for_exit,
+        format_exit_code, previous_log_path, query_private_bytes, quote_arg, spawn_suspended,
+        total_physical_ram, wait_for_exit,
     };
     use std::path::Path;
 
@@ -378,6 +412,52 @@ mod tests {
             contents.contains(marker),
             "sidecar log should capture child stdout, got: {contents:?}"
         );
+    }
+
+    #[test]
+    fn respawn_keeps_the_previous_log_and_reports_exit_codes() {
+        // A respawn truncates the sidecar log; the previous spawn's output must survive as
+        // `*.prev.log`, and the exit code of each child must be readable (`03 §6`).
+        let dir = std::env::temp_dir().join(format!(
+            "screensearch-sidecar-prevlog-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("test dir");
+        let log = dir.join("llama-server.log");
+        let cmd =
+            std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());
+        let run = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            let child = spawn_suspended(Path::new(&cmd), &args, Some(&log)).expect("spawn cmd");
+            assert_eq!(child.exit_code(), None, "suspended child is still running");
+            child.resume().expect("resume child");
+            assert!(wait_for_exit(child.process_handle(), 5_000));
+            child.exit_code()
+        };
+
+        assert_eq!(run(&["/c", "echo first_spawn_4148 & exit 7"]), Some(7));
+        assert_eq!(run(&["/c", "echo second_spawn_4148"]), Some(0));
+
+        let current = std::fs::read_to_string(&log).unwrap();
+        let previous = std::fs::read_to_string(previous_log_path(&log)).unwrap();
+        assert!(current.contains("second_spawn_4148") && !current.contains("first_spawn_4148"));
+        assert!(previous.contains("first_spawn_4148"), "got {previous:?}");
+        assert_eq!(
+            previous_log_path(&log).file_name().unwrap(),
+            "llama-server.prev.log"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_codes_format_as_hex_and_decimal() {
+        assert_eq!(
+            format_exit_code(Some(0xC000_0409)),
+            "0xC0000409 (3221226505)"
+        );
+        assert_eq!(format_exit_code(Some(1)), "0x00000001 (1)");
+        assert_eq!(format_exit_code(None), "running");
     }
 
     #[test]

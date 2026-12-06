@@ -228,8 +228,12 @@ pub async fn restart_to_apply_update(app: AppHandle) -> Result<(), String> {
 
     tracing::info!(version = %update.version, "installing update on user-initiated restart");
     crate::graceful_shutdown(&app).await;
+    // The installer ends this process without a `RunEvent::ExitRequested`, so the clean exit is
+    // marked here (`03 §9`); a failed install re-arms the marker below.
+    crate::mark_clean_exit(&app);
 
     if let Err(e) = update.install(bytes) {
+        crate::rearm_run_marker(&app);
         // Rare: the app is left with subsystems stopped (the pre-quit state); the panel
         // shows the error and the user can close/reopen. Abrupt exit stays safe anyway
         // (Job Object KILL_ON_JOB_CLOSE, SQLite WAL).

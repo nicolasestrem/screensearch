@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added: crash tracing
+
+- A panic is logged at ERROR with its location and a backtrace, and also written straight to
+  `logs/panic.log`, so it survives a crash that ends the app before the log is flushed.
+- At startup the app reports whether the previous run ended without a clean exit, and whether the
+  system restarted since (Windows shut down while the app was running) or not (crash or forced
+  kill).
+- Logs keep the newest 14 daily files.
+- The inference sidecar's log from the previous start is kept as `llama-server.prev.log`, and every
+  sidecar exit the app observes is logged with its exit code.
+
 ## [0.4.6] - 2026-11-10
 
 ### Fixed: updater startup race
