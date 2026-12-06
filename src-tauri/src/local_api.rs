@@ -119,6 +119,17 @@ impl ApiHost for TauriApiHost {
         self.kernel.is_capturing().await
     }
 
+    /// Memory-only health (`03 §7c`, A158): the kernel's live counters plus its last heartbeat
+    /// snapshot. `capturing` comes from the same atomic mirror of the controller handle, so a
+    /// start or rebuild holding the capture mutex across a store read cannot stall health.
+    async fn health_snapshot(&self) -> Option<traits::HealthStatus> {
+        let uptime_ms = (now_ms() - self.started_at_ms).max(0);
+        Some(
+            self.kernel
+                .health_status(self.version(), (uptime_ms / 1000) as u64),
+        )
+    }
+
     fn store(&self) -> Arc<dyn Store> {
         self.store.clone()
     }

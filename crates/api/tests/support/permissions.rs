@@ -253,6 +253,10 @@ impl ApiHost for CountHost {
         self.touch();
         self.inner.is_capturing().await
     }
+    async fn health_snapshot(&self) -> Option<traits::HealthStatus> {
+        self.touch();
+        self.inner.health_snapshot().await
+    }
     fn store(&self) -> Arc<dyn Store> {
         self.touch();
         self.inner.store()

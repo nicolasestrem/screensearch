@@ -126,6 +126,14 @@ pub trait ApiHost: Send + Sync + 'static {
     /// Whether the capture loop is currently running (health `capturing`).
     async fn is_capturing(&self) -> bool;
 
+    /// The observed-health document for `GET /v1/health` (`03 §7c`, `§7f.6`), assembled from
+    /// process memory only (live capture counters plus the last heartbeat snapshot), never a
+    /// live store query. `None` (the default, for hosts without a capture kernel) keeps the
+    /// legacy `{version, uptime_secs, capturing}` document.
+    async fn health_snapshot(&self) -> Option<traits::HealthStatus> {
+        None
+    }
+
     /// The store, for the trait-level reads the API reuses verbatim (`hybrid_search`,
     /// `list_marks`).
     fn store(&self) -> Arc<dyn Store>;

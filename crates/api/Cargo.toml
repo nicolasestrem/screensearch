@@ -36,6 +36,8 @@ store = { workspace = true }
 kernel = { workspace = true }
 reqwest = { workspace = true }
 tempfile = { workspace = true }
+# The observed-health tests build a `CapturedFrame` (its pixels are an `image::RgbaImage`).
+image = { workspace = true }
 # Fixture-only direct SQLite handle for `examples/memory_consumer_fixture.rs`: the
 # labeled unsupported `reuse_timestamp` identity-conflict injection and the
 # `VACUUM INTO` snapshot/restore of the disposable fixture DB. Never used by the API

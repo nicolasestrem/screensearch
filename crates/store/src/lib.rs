@@ -573,6 +573,9 @@ impl Store for SqliteStore {
     async fn job_stats(&self) -> Result<JobStats> {
         SqliteStore::job_stats(self).await
     }
+    async fn health_store_read(&self) -> Result<traits::HealthStoreRead> {
+        SqliteStore::health_store_read(self).await
+    }
     async fn pending_vision_job_count(&self) -> Result<u64> {
         SqliteStore::pending_vision_job_count(self).await
     }

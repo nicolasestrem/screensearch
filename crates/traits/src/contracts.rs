@@ -42,6 +42,10 @@ pub trait CaptureSource: Send + Sync {
     fn monitors(&self) -> Vec<MonitorInfo>;
     /// Yields the next *changed* frame (diff-gated) or `None` on shutdown.
     async fn next_frame(&mut self) -> Result<Option<CapturedFrame>>;
+    /// Installs the observer that receives every cycle's per-monitor outcome or gate skip,
+    /// and topology changes (`03 §3`, `§7k`, `§9`). Default no-op, so a source that reports
+    /// nothing (test fakes) keeps compiling; the kernel then sees only the frames it yields.
+    fn set_cycle_observer(&mut self, _observer: Arc<dyn crate::CaptureCycleObserver>) {}
 }
 
 /// Text recognition over a captured frame (WinRT `Media.Ocr` impl in `ocr`).
@@ -478,6 +482,13 @@ pub trait Store: Send + Sync {
     async fn complete_job(&self, id: i64) -> Result<()>;
     async fn fail_job(&self, id: i64, err: &str, retry_at: Option<i64>) -> Result<()>;
     async fn job_stats(&self) -> Result<JobStats>;
+    /// The heartbeat's one store read (`03 §9`): `pending`/`running`/`dead` counts per kind
+    /// (`WHERE state IN (...) GROUP BY kind, state`), the newest report run by `updated_at`
+    /// and the database's logical size, in one connection use. Default fails, which the
+    /// heartbeat treats as a failed refresh (it keeps the previous snapshot).
+    async fn health_store_read(&self) -> Result<crate::HealthStoreRead> {
+        anyhow::bail!("health store read is unsupported")
+    }
     /// Count of `vision_tag` jobs currently `pending` or `running`. The idle backfill
     /// uses it as a low-watermark — it refills the queue only when in-flight vision work
     /// has drained below a threshold, rather than piling batches on top of each other.

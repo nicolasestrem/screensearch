@@ -6,8 +6,11 @@
 //! handed to two workers.
 
 use anyhow::bail;
-use rusqlite::{named_params, params_from_iter, types::Value};
-use traits::{Job, JobKind, JobState, JobStats, NewJob, Result};
+use rusqlite::{named_params, params_from_iter, types::Value, OptionalExtension};
+use traits::{
+    HealthStoreRead, Job, JobKind, JobState, JobStats, NewJob, QueueDepth, ReportHealth, ReportRun,
+    ReportSummary, Result,
+};
 
 use crate::SqliteStore;
 
@@ -264,6 +267,80 @@ impl SqliteStore {
         .await
     }
 
+    /// The capture heartbeat's one store read (`03 §9`, A158): per-kind `pending`/`running`/
+    /// `dead` counts (`idx_jobs_ready` leads on `state`, so the filter is index-served), the
+    /// newest report run by `updated_at` projected through [`ReportSummary::from_run`] (so the
+    /// error-code allowlist applies), and the database's logical size from
+    /// `page_count × page_size` (the WAL file is not included). One `with_conn` call.
+    pub async fn health_store_read(&self) -> Result<HealthStoreRead> {
+        self.with_conn(move |conn| {
+            let mut queue: Vec<QueueDepth> = JobKind::ALL
+                .iter()
+                .map(|&kind| QueueDepth {
+                    kind,
+                    pending: 0,
+                    running: 0,
+                    dead: 0,
+                })
+                .collect();
+            let mut dead_jobs = 0_u64;
+            let mut stmt = conn.prepare(
+                "SELECT kind, state, COUNT(*) FROM jobs
+                 WHERE state IN ('pending', 'running', 'dead') GROUP BY kind, state",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (kind, state, count) = row?;
+                let count = count.max(0) as u64;
+                if state == "dead" {
+                    dead_jobs += count;
+                }
+                // A retired kind still counts toward `dead_jobs`, but has no queue entry.
+                let Ok(kind) = kind_from_token(&kind) else {
+                    continue;
+                };
+                let entry = &mut queue[kind.registry_index()];
+                match state.as_str() {
+                    "pending" => entry.pending += count,
+                    "running" => entry.running += count,
+                    "dead" => entry.dead += count,
+                    _ => {}
+                }
+            }
+            drop(stmt);
+
+            let payload: Option<String> = conn
+                .query_row(
+                    "SELECT payload FROM report_runs ORDER BY updated_at DESC, run_id DESC LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let last_report = payload
+                .map(|json| serde_json::from_str::<ReportRun>(&json))
+                .transpose()?
+                .map(|run| ReportHealth::from(ReportSummary::from_run(&run)));
+
+            let page_count: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+            let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+            let db_bytes = u64::try_from(page_count.saturating_mul(page_size)).ok();
+
+            Ok(HealthStoreRead {
+                queue,
+                dead_jobs,
+                last_report,
+                db_bytes,
+            })
+        })
+        .await
+    }
+
     /// Count of `vision_tag` jobs currently `pending` or `running` — the in-flight
     /// vision backlog the idle backfill watches as a low-watermark (index-backed by
     /// `idx_jobs_frame_kind_state`).
@@ -310,5 +387,122 @@ impl SqliteStore {
             Ok(changed as u64)
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod health_read_tests {
+    use super::*;
+    use traits::{ReportError, ReportOutcome, ReportRunKind, ReportRunPhase};
+
+    fn run(run_id: &str, created_at: i64) -> ReportRun {
+        ReportRun {
+            requested_range: None,
+            run_id: run_id.to_owned(),
+            source_id: "profile".to_owned(),
+            kind: ReportRunKind::Daily,
+            schedule_id: None,
+            revision_of: None,
+            window_start: created_at,
+            window_end: created_at + 1,
+            timezone: "UTC".to_owned(),
+            local_date: "1970-01-01".to_owned(),
+            phase: ReportRunPhase::Queued,
+            outcome: None,
+            error: None,
+            result: None,
+            config_snapshot: "{}".to_owned(),
+            created_at,
+            updated_at: created_at,
+        }
+    }
+
+    async fn job(store: &SqliteStore, kind: JobKind) -> i64 {
+        store
+            .enqueue_job(NewJob {
+                kind,
+                frame_id: None,
+                priority: 0,
+                max_attempts: 3,
+                not_before: 0,
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn set_state(store: &SqliteStore, id: i64, state: &'static str) {
+        store
+            .with_conn(move |conn| {
+                conn.execute(
+                    "UPDATE jobs SET state = ?2 WHERE id = ?1",
+                    rusqlite::params![id, state],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn health_read_counts_open_states_per_kind_and_projects_the_newest_run() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let empty = store.health_store_read().await.unwrap();
+        assert_eq!(empty.queue.len(), JobKind::ALL.len());
+        assert!(empty
+            .queue
+            .iter()
+            .zip(JobKind::ALL)
+            .all(|(q, k)| q.kind == k && q.pending == 0 && q.running == 0 && q.dead == 0));
+        assert_eq!(empty.dead_jobs, 0);
+        assert_eq!(empty.last_report, None);
+        assert!(empty.db_bytes.is_some_and(|b| b > 0));
+
+        let _pending = job(&store, JobKind::EmbedText).await;
+        let running = job(&store, JobKind::EmbedText).await;
+        set_state(&store, running, "running").await;
+        let dead = job(&store, JobKind::VisionTag).await;
+        set_state(&store, dead, "dead").await;
+        let done = job(&store, JobKind::VisionTag).await;
+        set_state(&store, done, "done").await;
+        // A row of a retired kind counts toward `dead_jobs` only.
+        store
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO jobs(kind, state, priority, attempts, max_attempts, not_before)
+                     VALUES ('embed_image', 'dead', 0, 3, 3, 0)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        // The older run is updated last, so it is the newest by `updated_at`.
+        store.create_report_run(run("older", 1_000)).await.unwrap();
+        store.create_report_run(run("newer", 2_000)).await.unwrap();
+        let mut older = store.get_report_run("older").await.unwrap().unwrap();
+        older.phase = ReportRunPhase::Finished;
+        older.outcome = Some(ReportOutcome::Failed);
+        older.error = Some(ReportError {
+            code: "PRIVATE_DETAIL".to_owned(),
+            message: "C:/Users/someone/secret".to_owned(),
+        });
+        older.updated_at = 3_000;
+        store.update_report_run(older).await.unwrap();
+
+        let read = store.health_store_read().await.unwrap();
+        let embed = read.queue[JobKind::EmbedText.registry_index()];
+        assert_eq!((embed.pending, embed.running, embed.dead), (1, 1, 0));
+        let vision = read.queue[JobKind::VisionTag.registry_index()];
+        assert_eq!((vision.pending, vision.running, vision.dead), (0, 0, 1));
+        assert_eq!(read.dead_jobs, 2, "retired-kind dead rows still count");
+        let report = read.last_report.expect("newest run");
+        assert_eq!(report.run_id, "older");
+        assert_eq!(report.updated_at, 3_000);
+        assert_eq!(report.outcome, Some(ReportOutcome::Failed));
+        assert_eq!(
+            report.error_code, None,
+            "unallowlisted codes project as null"
+        );
     }
 }

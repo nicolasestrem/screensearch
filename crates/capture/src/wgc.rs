@@ -4,7 +4,8 @@
 //! frames. Living on one thread keeps the (non-thread-safe) D3D11 device contexts
 //! correctly serialized (`01 §6`).
 
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 use anyhow::{bail, Result};
@@ -12,7 +13,8 @@ use image::RgbaImage;
 use tokio::sync::oneshot;
 use traits::{CaptureConfig, MonitorInfo};
 
-use windows::core::Interface;
+use windows::core::{IInspectable, Interface};
+use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
@@ -45,7 +47,20 @@ pub struct FrameData {
     pub content_hash: String,
 }
 
-/// One capture request; the worker replies with the changed frames.
+/// What one monitor produced in one cycle. Every silent path of the old `Ok(None)` is now a
+/// distinguishable outcome so the kernel can count it (`03 §9`, A158).
+pub enum MonitorResult {
+    /// A changed frame (or a demanded one past the diff gate).
+    Frame(FrameData),
+    /// WGC delivered a frame and the diff gate rejected it.
+    Unchanged,
+    /// WGC delivered nothing: an empty pool or a surface-less frame.
+    NoFrame,
+    /// The read-back failed (logged by the worker, never with screen content).
+    Error,
+}
+
+/// One capture request; the worker replies with one [`MonitorResult`] per captured monitor.
 ///
 /// `bypass_for` is the 0.3.0 mark-this-moment demand (`03 §7b`, D8): the monitor index
 /// (if any) whose diff gate must be bypassed for this one cycle so a demanded frame is
@@ -53,22 +68,27 @@ pub struct FrameData {
 /// monitor bypasses; every other monitor stays changed-only, so one `capture_now`
 /// yields exactly one guaranteed frame plus any genuinely-changed others.
 pub struct CaptureRequest {
-    pub resp: oneshot::Sender<Result<Vec<FrameData>>>,
+    pub resp: oneshot::Sender<Result<Vec<(u32, MonitorResult)>>>,
     pub bypass_for: Option<u32>,
+    /// Monitors not to read this cycle (a ScreenSearch window covers them, `03 §7k`); they
+    /// get no result.
+    pub skip: Vec<u32>,
 }
 
 /// Worker thread entry point. Initializes COM, sets up per-monitor capture, reports
 /// the monitor list back via `ready`, then services requests until the channel
-/// closes.
+/// closes. `item_closed` is set when any captured monitor's capture item closes (a display
+/// went away or was reconfigured, `03 §7k`).
 pub fn worker_main(
     config: CaptureConfig,
     req_rx: mpsc::Receiver<CaptureRequest>,
     ready: mpsc::Sender<Result<Vec<MonitorInfo>>>,
+    item_closed: Arc<AtomicBool>,
 ) {
     // SAFETY: WGC/D3D interop must run on a COM-initialized thread (`01 §6`).
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
 
-    let mut monitors = match setup(&config) {
+    let mut monitors = match setup(&config, &item_closed) {
         Ok(m) => m,
         Err(e) => {
             let _ = ready.send(Err(e));
@@ -80,23 +100,28 @@ pub fn worker_main(
     let _ = ready.send(Ok(infos));
 
     while let Ok(req) = req_rx.recv() {
-        let mut changed = Vec::new();
+        let mut results = Vec::with_capacity(monitors.len());
         for ms in monitors.iter_mut() {
+            if req.skip.contains(&ms.info.index) {
+                continue;
+            }
             // The demanded monitor (if this is a capture_now) bypasses its diff gate; all
             // others stay changed-only (`03 §7b`, D8).
             let bypass = req.bypass_for == Some(ms.info.index);
-            match ms.capture_changed(bypass) {
-                Ok(Some(fd)) => changed.push(fd),
-                Ok(None) => {}
+            let result = match ms.capture_changed(bypass) {
+                Ok(result) => result,
                 Err(e) => {
-                    tracing::warn!(monitor = ms.info.index, error = %e, "capture: readback failed")
+                    tracing::warn!(monitor = ms.info.index, error = %e, "capture: readback failed");
+                    MonitorResult::Error
                 }
-            }
+            };
+            results.push((ms.info.index, result));
         }
-        let _ = req.resp.send(Ok(changed));
+        let _ = req.resp.send(Ok(results));
     }
 
     for ms in &monitors {
+        let _ = ms.item.RemoveClosed(ms.closed_token);
         let _ = ms.session.Close();
         let _ = ms.pool.Close();
     }
@@ -104,7 +129,7 @@ pub fn worker_main(
     unsafe { CoUninitialize() };
 }
 
-fn setup(config: &CaptureConfig) -> Result<Vec<MonitorState>> {
+fn setup(config: &CaptureConfig, item_closed: &Arc<AtomicBool>) -> Result<Vec<MonitorState>> {
     let all = monitors::enumerate();
     if all.is_empty() {
         bail!("no monitors found");
@@ -121,7 +146,7 @@ fn setup(config: &CaptureConfig) -> Result<Vec<MonitorState>> {
     }
     selected
         .into_iter()
-        .map(|em| MonitorState::new(em, config.diff_threshold))
+        .map(|em| MonitorState::new(em, config.diff_threshold, item_closed.clone()))
         .collect()
 }
 
@@ -138,6 +163,8 @@ struct MonitorState {
     // monitor's current size to force a fresh full frame when the pool is empty
     // (static-screen `capture_now`, `03 §7b`).
     item: GraphicsCaptureItem,
+    /// Registration of the item's `Closed` handler, removed at teardown.
+    closed_token: i64,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     prev: Option<Fingerprint>,
@@ -145,7 +172,11 @@ struct MonitorState {
 }
 
 impl MonitorState {
-    fn new(em: EnumeratedMonitor, diff_threshold: f32) -> Result<Self> {
+    fn new(
+        em: EnumeratedMonitor,
+        diff_threshold: f32,
+        item_closed: Arc<AtomicBool>,
+    ) -> Result<Self> {
         let (device, context) = create_d3d_device()?;
         let d3d_device = create_winrt_device(&device)?;
 
@@ -154,6 +185,15 @@ impl MonitorState {
         // SAFETY: standard WGC item creation from an HMONITOR.
         let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(em.hmonitor)? };
         let size = item.Size()?;
+        // The item closes when its display goes away or is reconfigured. The handler runs on
+        // a WinRT thread, so it only sets a flag; the capture source turns it into a topology
+        // signal on its next cycle (`03 §7k`).
+        let closed_token = item.Closed(
+            &TypedEventHandler::<GraphicsCaptureItem, IInspectable>::new(move |_, _| {
+                item_closed.store(true, Ordering::SeqCst);
+                Ok(())
+            }),
+        )?;
 
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &d3d_device,
@@ -172,6 +212,7 @@ impl MonitorState {
             context,
             d3d_device,
             item,
+            closed_token,
             pool,
             session,
             prev: None,
@@ -189,21 +230,23 @@ impl MonitorState {
     /// dropped, so under `bypass` we recreate the pool — which makes WGC redeliver the
     /// current desktop content as a fresh full frame — and retry briefly; only a real
     /// device failure then yields an error.
-    fn capture_changed(&mut self, bypass: bool) -> Result<Option<FrameData>> {
+    fn capture_changed(&mut self, bypass: bool) -> Result<MonitorResult> {
         let img = match self.grab_latest()? {
             Some(img) => img,
             None if bypass => match self.grab_after_recreate()? {
                 Some(img) => img,
                 None => bail!("no frame available from the capture device"),
             },
-            None => return Ok(None),
+            // Nothing delivered since the last read: on WGC this is also what a static screen
+            // looks like (no dirty region, no new frame), so it is not proof of a dead source.
+            None => return Ok(MonitorResult::NoFrame),
         };
         let fp = diff::fingerprint(&img);
         if !diff::gate_passes(bypass, self.prev.as_ref(), &fp, self.diff_threshold) {
-            return Ok(None);
+            return Ok(MonitorResult::Unchanged);
         }
         self.prev = Some(fp);
-        Ok(Some(FrameData {
+        Ok(MonitorResult::Frame(FrameData {
             monitor_index: self.info.index,
             width: img.width(),
             height: img.height(),

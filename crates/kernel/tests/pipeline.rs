@@ -53,6 +53,23 @@ impl CaptureSource for FakeCapture {
     }
 }
 
+/// A source that shuts down at once on the first build; every later build fails, so the
+/// capture supervisor (`03 §7k`) stays in its rebuild backoff and the test observes the loss
+/// itself rather than a rebuilt loop.
+fn shutdown_once_factory() -> CaptureFactory {
+    let built = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    Arc::new(move |_cfg, _rx| {
+        anyhow::ensure!(
+            !built.swap(true, std::sync::atomic::Ordering::SeqCst),
+            "scripted rebuild failure"
+        );
+        Ok(Box::new(FakeCapture {
+            frames: VecDeque::new(),
+            after_frames: AfterFrames::Shutdown,
+        }) as Box<dyn CaptureSource>)
+    })
+}
+
 /// A capture source that services `capture_now` demands (`03 §7b`, D8): it waits on the
 /// demand channel and, per demand, either emits one `demanded` Manual frame + acks `Ok`
 /// (the happy path), or denies with a reason (`deny`). Timer/event cycles are inert — it
@@ -406,12 +423,7 @@ async fn source_shutdown_notifies_ocr_provider() {
         stopped: stopped.clone(),
     });
 
-    let factory: CaptureFactory = Arc::new(|_cfg, _rx| {
-        Ok(Box::new(FakeCapture {
-            frames: VecDeque::new(),
-            after_frames: AfterFrames::Shutdown,
-        }) as Box<dyn CaptureSource>)
-    });
+    let factory: CaptureFactory = shutdown_once_factory();
 
     let kernel = Kernel::new(
         store.clone(),
@@ -445,12 +457,7 @@ async fn kernel_clears_capture_and_marks_error_when_source_shuts_down() {
     let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().unwrap());
     let ocr: Arc<dyn OcrProvider> = Arc::new(FakeOcr);
 
-    let factory: CaptureFactory = Arc::new(|_cfg, _rx| {
-        Ok(Box::new(FakeCapture {
-            frames: VecDeque::new(),
-            after_frames: AfterFrames::Shutdown,
-        }) as Box<dyn CaptureSource>)
-    });
+    let factory: CaptureFactory = shutdown_once_factory();
 
     let kernel = Kernel::new(
         store,
@@ -474,7 +481,10 @@ async fn kernel_clears_capture_and_marks_error_when_source_shuts_down() {
         .capture_observations(i64::MIN, i64::MAX)
         .await
         .unwrap();
-    assert!(!enabled);
+    assert!(
+        enabled,
+        "intent stays on while the supervisor recovers (03 §7k)"
+    );
     let interruption = observations
         .intervals
         .last()
@@ -484,13 +494,20 @@ async fn kernel_clears_capture_and_marks_error_when_source_shuts_down() {
         kernel::CaptureInterruptionReason::WorkerError
     );
     assert_eq!(interruption.end, None);
+    // The supervisor tried an immediate rebuild, which failed; it is now in its backoff.
+    for _ in 0..200 {
+        if kernel.readiness().capture.detail.as_deref() == Some("recovering (attempt 2)") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     let readiness = kernel.readiness().capture;
     assert_eq!(readiness.status, ComponentStatus::Error);
-    assert!(readiness
-        .detail
-        .as_deref()
-        .unwrap_or_default()
-        .contains("source shut down"));
+    assert_eq!(
+        readiness.detail.as_deref(),
+        Some("recovering (attempt 2)"),
+        "readiness names the recovery, never a silent stall"
+    );
 }
 
 #[tokio::test]
@@ -736,12 +753,7 @@ async fn stop_capture_after_source_shutdown_does_not_relabel_worker_error() {
     // observed, never inferred; actual observed endpoints are preserved).
     let tmp = tempfile::tempdir().unwrap();
     let db = Arc::new(SqliteStore::open_in_memory().unwrap());
-    let factory: CaptureFactory = Arc::new(|_cfg, _rx| {
-        Ok(Box::new(FakeCapture {
-            frames: VecDeque::new(),
-            after_frames: AfterFrames::Shutdown,
-        }) as Box<dyn CaptureSource>)
-    });
+    let factory: CaptureFactory = shutdown_once_factory();
     let kernel = Kernel::new(
         db.clone(),
         Arc::new(FakeOcr),
@@ -778,8 +790,13 @@ async fn stop_capture_after_source_shutdown_does_not_relabel_worker_error() {
         .capture_observations(i64::MIN, i64::MAX)
         .await
         .unwrap();
+    assert!(
+        before.0,
+        "intent stays on while the supervisor recovers (03 §7k)"
+    );
+    assert!(!after.0, "the stop ends intent");
     assert_eq!(
-        after, before,
+        after.1, before.1,
         "a no-handle stop must not fabricate a capture_stopped observation"
     );
     let last = after.1.intervals.last().unwrap();

@@ -69,7 +69,12 @@ pub struct CapturedFrame { pub monitor_index: u32, pub width: u32, pub height: u
     fn monitors(&self) -> Vec<MonitorInfo>;
     /// Yields the next *changed* frame (diff-gated) or None on shutdown.
     async fn next_frame(&mut self) -> Result<Option<CapturedFrame>>;
+    /// 2026-12 (A158/A159): reports each cycle's per-monitor outcome or gate skip, and topology
+    /// changes, to the kernel. Default no-op.
+    fn set_cycle_observer(&mut self, _observer: Arc<dyn CaptureCycleObserver>) {}
 }
+// `CaptureSource` reports each cycle's per-monitor outcome (`stored|unchanged|no_frame|error`) or
+// gate skip to the kernel (`§7k`, `§9`).
 // 0.3.0: `capture_now` (§7b) is NOT a method on this trait. It is a per-request flag handed to the
 // **capture worker** that drives `next_frame()`, telling it to emit exactly one frame *past* the diff
 // gate — a demanded frame (mark-this-moment) must never be dropped as "unchanged" (D8). The diff gate
@@ -885,7 +890,7 @@ loopback-only. Record any manual test-machine firewall action separately; missin
 is a blocked acceptance gate, never a substituted loopback success.
 
 **Endpoints (v1):**
-- `GET /v1/health` — version, uptime, capture state.
+- `GET /v1/health` — liveness plus an observed-health snapshot (`HealthStatus`, `§7f.6`). Additive: `version`, `uptime_secs`, `capturing` keep name, type and meaning (`capturing` = a controller handle exists; intent, never proof of stored frames). Cheap: the handler reads process memory only — live capture counters and the last heartbeat snapshot (`§9`) — never the store connection, the frames directory, capture or inference. `snapshot_at` dates the snapshot; one older than 180 s means the heartbeat itself stalled.
 - `GET /v1/search?q=&from=&to=&limit=&include_chrome=` — hybrid search, content-text default, same
   semantics as the UI.
 - `POST /v1/ask` — grounded answer, **SSE stream**, cited frame ids. Reuses the ask pipeline; the API
@@ -1188,7 +1193,7 @@ Return request window; observation time; current capture-enabled state (explicit
 
 Minimal known-interruption support is a **process-local bounded record**, not a new journal: record capture start/stop and worker errors already observed by the controller, with reason enum and observed timestamp. Keep up to 1000 transitions; return at most 100 intersecting intervals, `truncated`, observation start and unavailable-before boundary. An open pause has null end. On restart, previous-process intervals are explicitly unavailable; do not infer sleep, lock, privacy exclusion or crash durations from missing frame timestamps. A lost/overflowed observation is unknown, never silently complete. No OCR, titles or paths in transition records. Retention settings are policies, not proof of successful purge at a specific time.
 
-Empty window means **no recorded frames in this query**, not “nothing happened.” Even enabled capture plus no frames cannot prove inactivity: diff gating, errors and privacy gates exist. No work-duration/activity scoring, no fabricated percentage of a person's day. Storage failures are errors, not NO_DATA. Keep `/health` compatible and cheap; coverage is a separate read.
+Empty window means **no recorded frames in this query**, not “nothing happened.” Even enabled capture plus no frames cannot prove inactivity: diff gating, errors and privacy gates exist. This bars *reporting* inferred inactivity, not *recovery*. The capture supervisor (`§7k`) may rebuild a source on positive evidence of a dead source; a rebuild records an observed `worker_error` at detection time, closed by the next observed start, never backdated to the last stored frame. No work-duration/activity scoring, no fabricated percentage of a person's day. Storage failures are errors, not NO_DATA. Keep `/health` compatible and cheap; coverage is a separate read.
 
 ### 7f.3 Genuine read-only credential
 
@@ -1295,6 +1300,13 @@ arrays. Responses must not replace missing values with empty strings or fabricat
   advances unavailable_before. Truncated is true if the requested interval includes unavailable
   observations or if intersecting intervals exceed the response cap. Earlier process history,
   missing observations and overflow are unknown; a current enabled intent does not erase them.
+- `HealthStatus { version: String, uptime_secs: u64, capturing: bool, observed_at: i64, snapshot_at: Option<i64>, capture: CaptureHealth, queue: Vec<QueueDepth>, dead_jobs: u64, last_report: Option<ReportHealth>, disk: DiskHealth }`.
+- `CaptureHealth { state: CaptureHealthState, last_frame_at: Option<i64>, last_cycle_at: Option<i64>, window: CaptureWindowCounts, rebuilds_total: u64 }`. `CaptureHealthState` serializes `off|starting|running|recovering|error`: `off` no intent; `starting` handle, no cycle answered yet; `running` handle and the source answered a cycle within 60 s; `recovering` supervisor backoff (`§7k`); `error` intent on and neither running nor recovering. No state asserts frames were stored.
+- `CaptureWindowCounts { window_secs: u32, grabbed: u64, stored: u64, skipped: Vec<SkipCount> }`; `SkipCount { reason: CaptureSkipReason, count: u64 }`. `CaptureSkipReason` serializes `locked|own_window|excluded_app|unchanged|no_frame|capture_error|process_error|ocr_timeout|low_disk`. Closed; every member listed, zeros present. Counts cover the last complete heartbeat window, are process-local and reset at restart.
+- `QueueDepth { kind: JobKind, pending: u64, running: u64, dead: u64 }`: one entry per `JobKind`, registry order.
+- `ReportHealth { run_id, kind, phase, outcome, error_code, updated_at }`: newest run by `updated_at`; same projection and allowlist as `ReportSummary` (`§7f.5`).
+- `DiskHealth { data_free_bytes: Option<u64>, db_bytes: Option<u64>, frames_bytes: Option<u64>, frames_measured_at: Option<i64> }`: free bytes on the app-data volume; frames bytes from the last storage sweep, never walked per request; null = not measured, never 0.
+No path, app name, title or text in any health field.
 - `ReportPageRequest`: initial `{from, to, phase?, outcome?, limit?}` or `{cursor, limit?}`.
   Phase values are `queued|running|blocked|finished`; outcomes `OK|PARTIAL|NO_DATA|BLOCKED|FAILED`.
   Unknown enum values are JSON 400, not ignored. No inference from absent/null outcomes. The same
@@ -1787,6 +1799,16 @@ additive and is never the source of a claim.
 reader; the replaced evidence rows disappear with the old row. Windows are unix ms and half-open,
 `[window_start, window_end)`, matching `§7i`.
 
+## 7k. Capture supervision (proposed 2026-12)
+
+While capture intent is on, the kernel rebuilds the source (drop, re-enumerate, recreate) on: (1) loop exit `SourceShutdown`; (2) loop-task panic — the handle is cleared first, so `is_capturing()` never reports a dead task; (3) topology change — `WM_DISPLAYCHANGE` received by a hidden, never-shown **top-level** window (`WS_POPUP`, not a message-only `HWND_MESSAGE` window, which does not receive broadcasts; Windows sends `WM_DISPLAYCHANGE` only to top-level windows) owned by `crates/capture` on its own message-pump thread, debounced 2 s, or `GraphicsCaptureItem.Closed` on any captured monitor. `Closed` alone misses a display that is added while every captured monitor keeps working; a resolution or scale change also raises `WM_DISPLAYCHANGE` and causes one debounced rebuild; (4) stall — for `capture.stall_rebuild_secs` every cycle returned `no_frame` on every captured monitor while the session was unlocked, last keyboard/mouse input < 60 s old, and no privacy gate skipped the cycle. `unchanged`, `locked`, `own_window` and `excluded_app` cycles never count toward a stall. Failed-rebuild backoff 2 s doubling to 300 s, retried while intent is on; success resets it. During backoff `readiness.capture = error`, detail `recovering (attempt n)`; one error toast per episode, one info toast on recovery. A user stop cancels supervision immediately.
+
+Topology: with `capture.monitors` empty, the rebuild captures the new enumeration (replug resumes automatically). With an explicit selection, if any selected index is missing or the monitor count changed, do not capture: `readiness.capture = error`, detail names the change, the user re-selects (never silently capture an unchosen display). Index semantics stay positional.
+
+Own-window gate: skip only monitors the ScreenSearch window rect intersects; frames from other monitors store `app_hint`, `window_title`, `target_rect` as null. Lock and excluded-app gates still skip the whole cycle; a `capture_now` while our window is focused is still denied.
+
+`CaptureSource` reports each cycle's per-monitor outcome (`stored|unchanged|no_frame|error`) or gate skip to the kernel (`§3` trait addition).
+
 ## 8. Configuration / settings (keys in `settings`)
 
 Every key below lives in the `settings` KV table; 48 of the 49 `file-only` rows are additionally
@@ -1833,6 +1855,7 @@ Obsidian folder settings (`memory.*`, owned by those sections and not counted in
 | `capture.event_typing_pause_ms` | `—` | deleted | — | Removed 0.3.0 PR2 with the typing-pause trigger. |
 | `capture.interval_ms` | `3000` | UI | Capture | Timer capture cadence. |
 | `capture.monitors` | `[]` = all | UI | Capture | Monitor selection; empty means every monitor. |
+| `capture.stall_rebuild_secs` | `300` | file-only | advanced.toml | Clamp 60..=3600; `0` disables stall rebuild (triggers 1–3 stay). |
 | `capture.uia_latency_budget_ms` | `150` | file-only | advanced.toml | Clamp 20..=2000; soft per-walk budget, a 2× hard timeout guards a wedged worker. |
 | `capture.uia_max_nodes` | `4000` | file-only | advanced.toml | Clamp 100..=20000; hard cap on nodes visited per walk, replacing the former hardcoded constant. |
 | `capture.uia_max_textpattern_calls` | `64` | file-only | advanced.toml | Clamp 1..=4096; max live `TextPattern` visible-range reads per walk, the one uncacheable cross-process cost. |
@@ -2460,6 +2483,8 @@ transitions, and model load/evict are logged at info. No screen content or OCR t
   logging ends there. A successful update install ends the process with `std::process::exit`
   (no exit event), so it drains the writer from the updater's before-exit hook.
 
+**Capture heartbeat.** While a capture controller exists the kernel logs one `info` line every 60 s (fixed constant, not a setting): `state`, `grabbed`, `stored`, per-`CaptureSkipReason` counts, `last_frame_age_secs` (null if none this process). Counts only; excluded-app skips are counted, never named. Every capture skip path increments a reason counter; none returns silently. The same tick refreshes the health snapshot with one store read (`WHERE state IN ('pending','running','dead') GROUP BY kind, state`, latest report run, `db_bytes`, free space); a failed refresh keeps the prior snapshot and logs `warn`.
+
 ## 10. Testing requirements
 - **Unit:** each module against `traits` with fakes; `Store` against in-memory SQLite (`:memory:`).
 - **Job queue:** state-machine tests (claim atomicity, retry/backoff, dead-letter, concurrent
@@ -2526,6 +2551,7 @@ contract:
 - **Sidecar crash** → restart + requeue; repeated failure on a tier → surface a toast, fall back to
   Default tier.
 - **Corrupt/oversized frame** → mark + skip; capture continues.
+- **Capture source lost / panicked / stalled** → supervised rebuild with backoff (`§7k`), visible readiness error, never a silent stall.
 - **DB busy** → WAL + bounded retry.
 - **Model tier** — both surviving tiers (Default/Quality) are vanilla-arch + Apache; the 0.3.0 Beta
   retirement removed the only hybrid-arch / non-Apache incompatibility risk (`02 §5c`).

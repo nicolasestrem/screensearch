@@ -10,8 +10,9 @@
 //! (No `forbid(unsafe_code)`: the WGC/COM/D3D11 path requires `unsafe` FFI.)
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -19,8 +20,9 @@ use image::RgbaImage;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 use traits::{
-    CaptureConfig, CaptureNowReceiver, CaptureNowRequest, CaptureSource, CaptureTrigger,
-    CapturedFrame, MonitorInfo, Result,
+    CaptureConfig, CaptureCycleObserver, CaptureCycleReport, CaptureNowReceiver, CaptureNowRequest,
+    CaptureSkipReason, CaptureSource, CaptureTrigger, CapturedFrame, MonitorCycle,
+    MonitorCycleOutcome, MonitorInfo, Result,
 };
 
 mod diff;
@@ -28,13 +30,15 @@ mod events;
 mod idle;
 mod monitors;
 mod privacy;
+mod topology;
 mod trigger;
 mod wgc;
 
 pub use idle::user_idle_ms;
 #[cfg(windows)]
 pub use privacy::foreground_window_rect;
-use wgc::CaptureRequest;
+pub use topology::TOPOLOGY_DEBOUNCE;
+use wgc::{CaptureRequest, MonitorResult};
 
 /// Enumerates connected monitors as user-facing metadata. The raw `HMONITOR`s stay
 /// inside the capture crate; Settings only needs the stable index/name/size fields.
@@ -67,6 +71,78 @@ pub struct WgcCapture {
     /// Set once the demand channel closes (the kernel dropped its sender — capture is
     /// stopping), so the demand `select!` arm goes inert instead of hot-looping.
     demand_closed: bool,
+    /// Receives every cycle's per-monitor outcome or gate skip (`03 §3`, `§9`) from
+    /// `next_frame`, and topology changes from the topology pump thread (`03 §7k`). Shared so
+    /// the watcher, started in `new`, sees the observer installed afterwards.
+    observer: ObserverSlot,
+    /// Set by any captured monitor's `GraphicsCaptureItem.Closed` handler (WinRT thread);
+    /// `next_frame` turns it into one topology signal (`03 §7k`).
+    item_closed: Arc<AtomicBool>,
+    /// Hidden top-level window watching `WM_DISPLAYCHANGE` (`03 §7k`); dropped with the
+    /// source, which destroys the window and joins its thread. `None` if it failed to start
+    /// (logged; `Closed` and the other supervisor triggers still apply).
+    _topology: Option<topology::TopologyWatcher>,
+}
+
+type ObserverSlot = Arc<RwLock<Option<Arc<dyn CaptureCycleObserver>>>>;
+
+/// What the foreground window contributes to a cycle's frames.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ForegroundLabels {
+    app_hint: Option<String>,
+    window_title: Option<String>,
+    rect: Option<(i32, i32, i32, i32)>,
+    hwnd: Option<i64>,
+}
+
+/// One cycle's per-monitor own-window decision (`03 §7k`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CyclePlan {
+    /// Captured monitors not to read this cycle (our window covers them).
+    skip: Vec<u32>,
+    /// Labels for every frame captured this cycle.
+    labels: ForegroundLabels,
+}
+
+/// Whether two screen rects `(left, top, right, bottom)` overlap.
+fn rect_intersects(win: (i32, i32, i32, i32), mon: monitors::MonitorBounds) -> bool {
+    let (wl, wt, wr, wb) = win;
+    wl < mon.left + mon.width && wr > mon.left && wt < mon.top + mon.height && wb > mon.top
+}
+
+/// The own-window gate, per monitor (`03 §7k`). When a ScreenSearch window is focused, skip
+/// only the captured monitors its rect intersects (every one if the rect is unknown, or a
+/// monitor's bounds are) and label the other monitors' frames with nulls: the focused window
+/// is ours, so its app, title, rect and handle describe none of them. A null `target_rect`
+/// also keeps the UIA text source off those frames (OCR carries them). Otherwise nothing is
+/// skipped and the foreground labels apply as before.
+fn plan_cycle(
+    own_focused: bool,
+    own_rect: Option<(i32, i32, i32, i32)>,
+    foreground: ForegroundLabels,
+    bounds: &[monitors::MonitorBounds],
+    captured: &[MonitorInfo],
+) -> CyclePlan {
+    if !own_focused {
+        return CyclePlan {
+            skip: Vec::new(),
+            labels: foreground,
+        };
+    }
+    let skip = captured
+        .iter()
+        .filter(
+            |m| match (own_rect, bounds.iter().find(|b| b.index == m.index)) {
+                (Some(rect), Some(b)) => rect_intersects(rect, *b),
+                _ => true,
+            },
+        )
+        .map(|m| m.index)
+        .collect();
+    CyclePlan {
+        skip,
+        labels: ForegroundLabels::default(),
+    }
 }
 
 /// The reason [`WgcCapture::next_frame`] woke: a normal timer/event trigger, or a
@@ -153,11 +229,13 @@ impl WgcCapture {
     pub fn new(config: CaptureConfig, capture_now_rx: CaptureNowReceiver) -> Result<Self> {
         let (req_tx, req_rx) = mpsc::channel::<CaptureRequest>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<Vec<MonitorInfo>>>();
+        let item_closed = Arc::new(AtomicBool::new(false));
 
         let cfg = config.clone();
+        let closed = item_closed.clone();
         std::thread::Builder::new()
             .name("wgc-capture".to_string())
-            .spawn(move || wgc::worker_main(cfg, req_rx, ready_tx))
+            .spawn(move || wgc::worker_main(cfg, req_rx, ready_tx, closed))
             .map_err(|e| anyhow::anyhow!("failed to spawn capture thread: {e}"))?;
 
         let monitors = match ready_rx.recv() {
@@ -183,6 +261,21 @@ impl WgcCapture {
             None
         };
 
+        let observer: ObserverSlot = Arc::new(RwLock::new(None));
+        let sink_slot = observer.clone();
+        let topology = match topology::TopologyWatcher::start(Arc::new(move || {
+            tracing::info!("display topology changed");
+            if let Some(observer) = sink_slot.read().expect("observer slot poisoned").as_ref() {
+                observer.on_topology_change();
+            }
+        })) {
+            Ok(watcher) => Some(watcher),
+            Err(e) => {
+                tracing::warn!(error = %e, "display-topology watcher unavailable; display changes are seen only through a closed capture item");
+                None
+            }
+        };
+
         Ok(Self {
             monitors,
             // Same enumeration order as the worker → indices align with monitor_index.
@@ -194,7 +287,41 @@ impl WgcCapture {
             events,
             capture_now_rx,
             demand_closed: false,
+            observer,
+            item_closed,
+            _topology: topology,
         })
+    }
+
+    /// Hands one cycle's report to the observer (if any).
+    fn report_cycle(&self, gate: Option<CaptureSkipReason>, monitors: Vec<MonitorCycle>) {
+        if let Some(observer) = self
+            .observer
+            .read()
+            .expect("observer slot poisoned")
+            .as_ref()
+        {
+            observer.on_cycle(&CaptureCycleReport {
+                at_ms: now_ms(),
+                gate,
+                monitors,
+            });
+        }
+    }
+
+    /// Turns a captured item's `Closed` (set on a WinRT thread) into one topology signal.
+    fn report_item_closed(&self) {
+        if self.item_closed.swap(false, Ordering::SeqCst) {
+            tracing::info!("a captured display's capture item closed");
+            if let Some(observer) = self
+                .observer
+                .read()
+                .expect("observer slot poisoned")
+                .as_ref()
+            {
+                observer.on_topology_change();
+            }
+        }
     }
 
     /// Waits for the next reason to capture: a normal timer tick / event trigger, or a
@@ -295,10 +422,15 @@ impl WgcCapture {
         wake
     }
 
-    /// Asks the worker for one capture cycle and returns the changed frames. `bypass_for`
+    /// Asks the worker for one capture cycle and returns each monitor's result. `bypass_for`
     /// is the monitor (if any) whose diff gate to bypass for a `capture_now` demand
-    /// (`03 §7b`). `None` means the worker is gone (shutdown).
-    async fn capture_cycle(&self, bypass_for: Option<u32>) -> Option<Vec<wgc::FrameData>> {
+    /// (`03 §7b`). `None` means the worker is gone (shutdown). A failed cycle reports every
+    /// monitor as [`MonitorResult::Error`] so the failure is counted, never silent.
+    async fn capture_cycle(
+        &self,
+        bypass_for: Option<u32>,
+        skip: Vec<u32>,
+    ) -> Option<Vec<(u32, MonitorResult)>> {
         let (resp_tx, resp_rx) = oneshot::channel();
         {
             let tx = self.req_tx.lock().expect("capture req sender poisoned");
@@ -306,6 +438,7 @@ impl WgcCapture {
                 .send(CaptureRequest {
                     resp: resp_tx,
                     bypass_for,
+                    skip: skip.clone(),
                 })
                 .is_err()
             {
@@ -313,10 +446,16 @@ impl WgcCapture {
             }
         }
         match resp_rx.await {
-            Ok(Ok(frames)) => Some(frames),
+            Ok(Ok(results)) => Some(results),
             Ok(Err(e)) => {
                 tracing::warn!(error = %e, "capture cycle failed");
-                Some(Vec::new())
+                Some(
+                    self.monitors
+                        .iter()
+                        .filter(|m| !skip.contains(&m.index))
+                        .map(|m| (m.index, MonitorResult::Error))
+                        .collect(),
+                )
             }
             Err(_) => None,
         }
@@ -329,8 +468,13 @@ impl CaptureSource for WgcCapture {
         self.monitors.clone()
     }
 
+    fn set_cycle_observer(&mut self, observer: Arc<dyn CaptureCycleObserver>) {
+        *self.observer.write().expect("observer slot poisoned") = Some(observer);
+    }
+
     async fn next_frame(&mut self) -> Result<Option<CapturedFrame>> {
         loop {
+            self.report_item_closed();
             if let Some(frame) = self.queue.pop_front() {
                 return Ok(Some(frame));
             }
@@ -349,31 +493,68 @@ impl CaptureSource for WgcCapture {
             // mark hotkey surfaces the reason), never a silent no-op.
             if self.config.pause_on_lock && privacy::is_workstation_locked() {
                 deny_demand(demand, "the workstation is locked");
+                self.report_cycle(Some(CaptureSkipReason::Locked), Vec::new());
                 continue;
             }
             // Never capture our own windows: the main UI and Flow overlay only contain app
             // chrome and result rows that echo other captures. PID-based matching covers
             // every app-owned window, while the overlay's contentProtected window flag
-            // closes the unfocused-visible capture race (D7).
-            if privacy::is_own_foreground_window() {
+            // closes the unfocused-visible capture race (D7). The skip is per monitor
+            // (`03 §7k`): only monitors our window covers; a demand is still denied.
+            let own_focused = privacy::is_own_foreground_window();
+            if own_focused && demand.is_some() {
                 deny_demand(demand, "a ScreenSearch window is focused");
+                self.report_cycle(Some(CaptureSkipReason::OwnWindow), Vec::new());
                 continue;
             }
-            let (app_hint, window_title) = privacy::foreground_context();
-            if privacy::is_excluded(
-                app_hint.as_deref(),
-                window_title.as_deref(),
-                &self.config.excluded_apps,
-            ) {
-                deny_demand(demand, "the focused app is excluded from capture");
+            let (foreground, own_rect) = if own_focused {
+                (
+                    ForegroundLabels::default(),
+                    privacy::foreground_window_rect(),
+                )
+            } else {
+                let (app_hint, window_title) = privacy::foreground_context();
+                if privacy::is_excluded(
+                    app_hint.as_deref(),
+                    window_title.as_deref(),
+                    &self.config.excluded_apps,
+                ) {
+                    deny_demand(demand, "the focused app is excluded from capture");
+                    // Counted, never named (`03 §9`).
+                    self.report_cycle(Some(CaptureSkipReason::ExcludedApp), Vec::new());
+                    continue;
+                }
+                // Foreground-window rect, read at the same instant as the app/title so the
+                // target window is consistent with the frame's context (PR3 `target_rect`).
+                // Foreground window handle, so a live-window text provider (UIA) can detect
+                // a focus change between capture and recognition and fall back to OCR
+                // (`07` #48).
+                let labels = ForegroundLabels {
+                    app_hint,
+                    window_title,
+                    rect: privacy::foreground_window_rect(),
+                    hwnd: privacy::foreground_hwnd(),
+                };
+                (labels, None)
+            };
+            let plan = plan_cycle(
+                own_focused,
+                own_rect,
+                foreground,
+                &self.monitor_bounds,
+                &self.monitors,
+            );
+            if !plan.skip.is_empty() && plan.skip.len() >= self.monitors.len() {
+                // Our window covers every captured monitor: the whole cycle is skipped.
+                self.report_cycle(Some(CaptureSkipReason::OwnWindow), Vec::new());
                 continue;
             }
-            // Foreground-window rect, read at the same instant as the app/title so the
-            // target window is consistent with the frame's context (PR3 `target_rect`).
-            let fg_rect = privacy::foreground_window_rect();
-            // Foreground window handle, so a live-window text provider (UIA) can detect a
-            // focus change between capture and recognition and fall back to OCR (`07` #48).
-            let fg_hwnd = privacy::foreground_hwnd();
+            let ForegroundLabels {
+                app_hint,
+                window_title,
+                rect: fg_rect,
+                hwnd: fg_hwnd,
+            } = plan.labels;
 
             // For a demand, bypass the diff gate on the foreground-window monitor (primary
             // as fallback) so exactly one guaranteed frame is marked (`03 §7b`).
@@ -381,17 +562,40 @@ impl CaptureSource for WgcCapture {
                 .as_ref()
                 .map(|_| select_target_monitor(fg_rect, &self.monitor_bounds, &self.monitors));
 
-            let Some(frames) = self.capture_cycle(bypass_for).await else {
+            let Some(results) = self.capture_cycle(bypass_for, plan.skip.clone()).await else {
                 deny_demand(demand, "the capture worker is unavailable");
                 return Ok(None); // worker gone
             };
 
             let captured_at = now_ms();
             let mut demanded_found = false;
-            for fd in frames {
+            let mut outcomes: Vec<MonitorCycle> = plan
+                .skip
+                .iter()
+                .map(|&index| cycle(index, MonitorCycleOutcome::OwnWindow))
+                .collect();
+            for (index, result) in results {
+                let fd = match result {
+                    MonitorResult::Frame(fd) => fd,
+                    MonitorResult::Unchanged => {
+                        outcomes.push(cycle(index, MonitorCycleOutcome::Unchanged));
+                        continue;
+                    }
+                    MonitorResult::NoFrame => {
+                        outcomes.push(cycle(index, MonitorCycleOutcome::NoFrame));
+                        continue;
+                    }
+                    MonitorResult::Error => {
+                        outcomes.push(cycle(index, MonitorCycleOutcome::Error));
+                        continue;
+                    }
+                };
                 let Some(pixels) = RgbaImage::from_raw(fd.width, fd.height, fd.rgba) else {
+                    // A buffer that does not match its dimensions is a read-back failure.
+                    outcomes.push(cycle(index, MonitorCycleOutcome::Error));
                     continue;
                 };
+                outcomes.push(cycle(index, MonitorCycleOutcome::Frame));
                 // Map the foreground rect into this monitor's frame; `None` unless the
                 // window is on this monitor → no positional suppression there.
                 let target_rect = fg_rect.and_then(|w| {
@@ -419,6 +623,9 @@ impl CaptureSource for WgcCapture {
                     demanded: is_demanded,
                 });
             }
+            outcomes.sort_by_key(|m| m.index);
+            self.report_cycle(None, outcomes);
+            self.report_item_closed();
             // Ack the demand once its frame is queued — the kernel then reads it back and
             // returns the mark's `frame_id`. An `Ok` guarantees the loop will observe the
             // demanded frame; report a miss honestly if the target produced nothing.
@@ -434,6 +641,10 @@ impl CaptureSource for WgcCapture {
             // Loop: drain the queue, or sleep and try again if nothing changed.
         }
     }
+}
+
+fn cycle(index: u32, outcome: MonitorCycleOutcome) -> MonitorCycle {
+    MonitorCycle { index, outcome }
 }
 
 /// Current time in unix-epoch milliseconds.
@@ -564,5 +775,93 @@ mod tests {
         let monitors = [info(0, false), info(1, true)];
         let offscreen = Some((10_000, 10_000, 10_800, 10_700));
         assert_eq!(select_target_monitor(offscreen, &bounds, &monitors), 1);
+    }
+
+    fn labels() -> ForegroundLabels {
+        ForegroundLabels {
+            app_hint: Some("someapp".into()),
+            window_title: Some("some title".into()),
+            rect: Some((100, 100, 900, 700)),
+            hwnd: Some(42),
+        }
+    }
+
+    #[test]
+    fn own_window_skips_only_intersecting_monitors() {
+        let bounds = [
+            mon(0, 0, 0, 1920, 1080),
+            mon(1, 1920, 0, 1920, 1080),
+            mon(2, 3840, 0, 1920, 1080),
+        ];
+        let monitors = [info(0, true), info(1, false), info(2, false)];
+        // Our window on monitor 1 only.
+        let plan = plan_cycle(
+            true,
+            Some((2000, 100, 2800, 700)),
+            labels(),
+            &bounds,
+            &monitors,
+        );
+        assert_eq!(plan.skip, vec![1]);
+        // Straddling monitors 0 and 1.
+        let plan = plan_cycle(
+            true,
+            Some((1500, 100, 2300, 700)),
+            labels(),
+            &bounds,
+            &monitors,
+        );
+        assert_eq!(plan.skip, vec![0, 1]);
+        // Touching an edge is not an overlap (right edge == monitor 1's left).
+        let plan = plan_cycle(
+            true,
+            Some((1000, 0, 1920, 500)),
+            labels(),
+            &bounds,
+            &monitors,
+        );
+        assert_eq!(plan.skip, vec![0]);
+        // Unknown rect (minimized / unresolved): every captured monitor, conservatively.
+        let plan = plan_cycle(true, None, labels(), &bounds, &monitors);
+        assert_eq!(plan.skip, vec![0, 1, 2]);
+        // A captured monitor without known bounds counts as covered.
+        let plan = plan_cycle(
+            true,
+            Some((2000, 100, 2800, 700)),
+            labels(),
+            &bounds[..1],
+            &monitors,
+        );
+        assert_eq!(plan.skip, vec![1, 2]);
+        // Someone else's window focused: nothing is skipped.
+        let plan = plan_cycle(false, None, labels(), &bounds, &monitors);
+        assert!(plan.skip.is_empty());
+    }
+
+    #[test]
+    fn other_monitor_frames_have_null_labels() {
+        let bounds = [mon(0, 0, 0, 1920, 1080), mon(1, 1920, 0, 1920, 1080)];
+        let monitors = [info(0, true), info(1, false)];
+        let plan = plan_cycle(
+            true,
+            Some((100, 100, 900, 700)),
+            labels(),
+            &bounds,
+            &monitors,
+        );
+        assert_eq!(plan.skip, vec![0]);
+        assert_eq!(
+            plan.labels,
+            ForegroundLabels {
+                app_hint: None,
+                window_title: None,
+                rect: None,
+                hwnd: None,
+            },
+            "our window describes no other monitor's frame"
+        );
+        // Not our window: the foreground labels pass through unchanged.
+        let plan = plan_cycle(false, None, labels(), &bounds, &monitors);
+        assert_eq!(plan.labels, labels());
     }
 }
