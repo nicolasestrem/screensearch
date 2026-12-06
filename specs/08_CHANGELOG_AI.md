@@ -684,3 +684,11 @@ amendment texts A157–A166, and four spec-silent questions into `07`. Covered:
 Each unit was drafted from a read-only reading of the cited `03` sections and code at `1335a5a`.
 Q5 entity names from the personal database are quoted as published in `05`, with local paths
 redacted. Nothing is implemented; every unit waits for a maintainer decision.
+
+Review follow-up (PR #186 bot reviews), proposal text only: A161 adds a once-per-episode memory
+escalation trigger while level 2 already holds (CPU-only L2 then memory hot) and extends the
+relief cooldown to `session_summarize`; A162 waits for that cooldown; A166 no longer claims a
+reader connection makes capture "never wait" (graph writes still hold the single writer) and
+proposes bounded background writer transactions plus a writer-versus-writer test; A160 gains a
+cutover-marker decision (M); U9 records the closed `NON_TICKET_PREFIXES` trade-off (U9.e); #167
+adds rotating the API token if the wildcard bind was reachable. Still nothing implemented.
