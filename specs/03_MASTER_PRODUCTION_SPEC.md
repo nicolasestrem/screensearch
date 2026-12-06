@@ -1730,6 +1730,10 @@ throttle (`§5`): never on the capture hot path, never blocking capture, search 
 logs and degrades silently — a missing insight is not a UI error state, and stale insights are
 regenerated rather than repaired in place.
 
+The idle trigger enqueues one pass per idle episode, plus one refresh if graph or session-vector
+enrichment was still catching up at that pass and has since drained; a new episode starts when input
+resumes (amended 2026-12, `06` #154).
+
 ### 7j.4 Never notifies (0.4.5 D13)
 
 Insights are **pull-based**. Nothing in this contract notifies, badges, counts streaks, scores or
