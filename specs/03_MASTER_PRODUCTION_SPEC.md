@@ -989,6 +989,14 @@ interaction between close-to-tray and single instance (second launch behaves as 
 stopped, and the sidecar terminated via the **Job-Object lifecycle (`§6`)** — quit must never orphan
 `llama-server`.
 
+**Session end.** When Windows ends the session (sign-out, restart, power-off) or the Restart
+Manager asks the app to close (`ENDSESSION_CLOSEAPP`), the app treats the confirmed end
+(`WM_ENDSESSION` with a true `wParam`) as a quit: it runs the same graceful shutdown under a
+bounded budget of `SESSION_END_BUDGET_MS = 4000`, flushes the log, and clears the run marker only
+if the shutdown completed. `WM_QUERYENDSESSION` is always answered "yes" and starts nothing. If
+the budget runs out, the marker stays and the next start reports the previous run as unclean
+(`§9`). The app registers a shutdown block reason only while a Telegram send is in flight.
+
 **No new chords.** 0.3.2 registers no new global hotkeys; the tray is pointer/menu-keyboard only.
 The `overlay.hotkey`/`marks.hotkey` cross-chord conflict check (gap `07` #100) is a **Settings-side
 inline warning** (PR5, `UI_REFERENCE §3`), not a registration-layer change.

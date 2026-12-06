@@ -2417,6 +2417,9 @@ async fn deliver_telegram(
         {
             break;
         }
+        // In flight from `sending` until the outcome is written: a session end in that window
+        // shows a shutdown block reason (`03 §7d`, `06` #168).
+        let in_flight = crate::session_end::TelegramSendInFlight::begin();
         let prior = item.state;
         item.state = ReportDeliveryState::Sending;
         item.attempt += 1;
@@ -2452,6 +2455,7 @@ async fn deliver_telegram(
         }
         let succeeded = item.state == ReportDeliveryState::Succeeded;
         update_delivery(store.as_ref(), &mut item, ReportDeliveryState::Sending).await?;
+        drop(in_flight);
         if !succeeded {
             break;
         }

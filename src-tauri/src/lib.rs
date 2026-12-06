@@ -45,6 +45,7 @@ mod memory_files;
 mod memory_telegram;
 mod overlay;
 mod promotion;
+mod session_end;
 mod tray;
 mod update;
 
@@ -1767,6 +1768,10 @@ pub fn run() {
             // Start the local API if it was left enabled (loud on a bind failure, D6).
             local_api::autostart(app.handle());
             memory::start(app.handle());
+            // Windows session end (sign-out, restart, power-off) runs the same graceful
+            // shutdown under a bounded budget (`03 §7d`, `06` #168). After `AppState` is managed:
+            // the handler reads it.
+            app.manage(session_end::spawn(app.handle().clone()));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
