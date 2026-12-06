@@ -38,6 +38,7 @@ use store::SqliteStore;
 use tokio::task::JoinHandle;
 
 mod crash_trace;
+mod disk_probe;
 mod graph;
 mod local_api;
 mod memory;
@@ -1634,6 +1635,15 @@ pub fn run() {
                 {
                     let kernel = kernel.clone();
                     tauri::async_runtime::spawn(async move { kernel.reconfigure_throttle().await });
+                }
+                // The 60 s capture heartbeat and `/v1/health` snapshot (`03 §9`, A158). It runs
+                // for the kernel's whole life, capture on or off; only its log line waits for
+                // capture intent.
+                {
+                    let kernel = kernel.clone();
+                    tauri::async_runtime::spawn(async move {
+                        kernel.start_health_heartbeat(Some(Arc::new(disk_probe::Win32DiskProbe)));
+                    });
                 }
 
                 kernel.set_embed_readiness(

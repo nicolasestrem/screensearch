@@ -19,8 +19,9 @@ use image::RgbaImage;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 use traits::{
-    CaptureConfig, CaptureNowReceiver, CaptureNowRequest, CaptureSource, CaptureTrigger,
-    CapturedFrame, MonitorInfo, Result,
+    CaptureConfig, CaptureCycleObserver, CaptureCycleReport, CaptureNowReceiver, CaptureNowRequest,
+    CaptureSkipReason, CaptureSource, CaptureTrigger, CapturedFrame, MonitorCycle,
+    MonitorCycleOutcome, MonitorInfo, Result,
 };
 
 mod diff;
@@ -34,7 +35,7 @@ mod wgc;
 pub use idle::user_idle_ms;
 #[cfg(windows)]
 pub use privacy::foreground_window_rect;
-use wgc::CaptureRequest;
+use wgc::{CaptureRequest, MonitorResult};
 
 /// Enumerates connected monitors as user-facing metadata. The raw `HMONITOR`s stay
 /// inside the capture crate; Settings only needs the stable index/name/size fields.
@@ -67,6 +68,9 @@ pub struct WgcCapture {
     /// Set once the demand channel closes (the kernel dropped its sender — capture is
     /// stopping), so the demand `select!` arm goes inert instead of hot-looping.
     demand_closed: bool,
+    /// Receives every cycle's per-monitor outcome or gate skip (`03 §3`, `§9`). Called only
+    /// from `next_frame` (the async capture task), never from the WGC COM thread.
+    observer: Option<Arc<dyn CaptureCycleObserver>>,
 }
 
 /// The reason [`WgcCapture::next_frame`] woke: a normal timer/event trigger, or a
@@ -194,7 +198,19 @@ impl WgcCapture {
             events,
             capture_now_rx,
             demand_closed: false,
+            observer: None,
         })
+    }
+
+    /// Hands one cycle's report to the observer (if any).
+    fn report_cycle(&self, gate: Option<CaptureSkipReason>, monitors: Vec<MonitorCycle>) {
+        if let Some(observer) = &self.observer {
+            observer.on_cycle(&CaptureCycleReport {
+                at_ms: now_ms(),
+                gate,
+                monitors,
+            });
+        }
     }
 
     /// Waits for the next reason to capture: a normal timer tick / event trigger, or a
@@ -295,10 +311,11 @@ impl WgcCapture {
         wake
     }
 
-    /// Asks the worker for one capture cycle and returns the changed frames. `bypass_for`
+    /// Asks the worker for one capture cycle and returns each monitor's result. `bypass_for`
     /// is the monitor (if any) whose diff gate to bypass for a `capture_now` demand
-    /// (`03 §7b`). `None` means the worker is gone (shutdown).
-    async fn capture_cycle(&self, bypass_for: Option<u32>) -> Option<Vec<wgc::FrameData>> {
+    /// (`03 §7b`). `None` means the worker is gone (shutdown). A failed cycle reports every
+    /// monitor as [`MonitorResult::Error`] so the failure is counted, never silent.
+    async fn capture_cycle(&self, bypass_for: Option<u32>) -> Option<Vec<(u32, MonitorResult)>> {
         let (resp_tx, resp_rx) = oneshot::channel();
         {
             let tx = self.req_tx.lock().expect("capture req sender poisoned");
@@ -313,10 +330,15 @@ impl WgcCapture {
             }
         }
         match resp_rx.await {
-            Ok(Ok(frames)) => Some(frames),
+            Ok(Ok(results)) => Some(results),
             Ok(Err(e)) => {
                 tracing::warn!(error = %e, "capture cycle failed");
-                Some(Vec::new())
+                Some(
+                    self.monitors
+                        .iter()
+                        .map(|m| (m.index, MonitorResult::Error))
+                        .collect(),
+                )
             }
             Err(_) => None,
         }
@@ -327,6 +349,10 @@ impl WgcCapture {
 impl CaptureSource for WgcCapture {
     fn monitors(&self) -> Vec<MonitorInfo> {
         self.monitors.clone()
+    }
+
+    fn set_cycle_observer(&mut self, observer: Arc<dyn CaptureCycleObserver>) {
+        self.observer = Some(observer);
     }
 
     async fn next_frame(&mut self) -> Result<Option<CapturedFrame>> {
@@ -349,6 +375,7 @@ impl CaptureSource for WgcCapture {
             // mark hotkey surfaces the reason), never a silent no-op.
             if self.config.pause_on_lock && privacy::is_workstation_locked() {
                 deny_demand(demand, "the workstation is locked");
+                self.report_cycle(Some(CaptureSkipReason::Locked), Vec::new());
                 continue;
             }
             // Never capture our own windows: the main UI and Flow overlay only contain app
@@ -357,6 +384,7 @@ impl CaptureSource for WgcCapture {
             // closes the unfocused-visible capture race (D7).
             if privacy::is_own_foreground_window() {
                 deny_demand(demand, "a ScreenSearch window is focused");
+                self.report_cycle(Some(CaptureSkipReason::OwnWindow), Vec::new());
                 continue;
             }
             let (app_hint, window_title) = privacy::foreground_context();
@@ -366,6 +394,8 @@ impl CaptureSource for WgcCapture {
                 &self.config.excluded_apps,
             ) {
                 deny_demand(demand, "the focused app is excluded from capture");
+                // Counted, never named (`03 §9`).
+                self.report_cycle(Some(CaptureSkipReason::ExcludedApp), Vec::new());
                 continue;
             }
             // Foreground-window rect, read at the same instant as the app/title so the
@@ -381,17 +411,36 @@ impl CaptureSource for WgcCapture {
                 .as_ref()
                 .map(|_| select_target_monitor(fg_rect, &self.monitor_bounds, &self.monitors));
 
-            let Some(frames) = self.capture_cycle(bypass_for).await else {
+            let Some(results) = self.capture_cycle(bypass_for).await else {
                 deny_demand(demand, "the capture worker is unavailable");
                 return Ok(None); // worker gone
             };
 
             let captured_at = now_ms();
             let mut demanded_found = false;
-            for fd in frames {
+            let mut outcomes = Vec::with_capacity(results.len());
+            for (index, result) in results {
+                let fd = match result {
+                    MonitorResult::Frame(fd) => fd,
+                    MonitorResult::Unchanged => {
+                        outcomes.push(cycle(index, MonitorCycleOutcome::Unchanged));
+                        continue;
+                    }
+                    MonitorResult::NoFrame => {
+                        outcomes.push(cycle(index, MonitorCycleOutcome::NoFrame));
+                        continue;
+                    }
+                    MonitorResult::Error => {
+                        outcomes.push(cycle(index, MonitorCycleOutcome::Error));
+                        continue;
+                    }
+                };
                 let Some(pixels) = RgbaImage::from_raw(fd.width, fd.height, fd.rgba) else {
+                    // A buffer that does not match its dimensions is a read-back failure.
+                    outcomes.push(cycle(index, MonitorCycleOutcome::Error));
                     continue;
                 };
+                outcomes.push(cycle(index, MonitorCycleOutcome::Frame));
                 // Map the foreground rect into this monitor's frame; `None` unless the
                 // window is on this monitor → no positional suppression there.
                 let target_rect = fg_rect.and_then(|w| {
@@ -419,6 +468,7 @@ impl CaptureSource for WgcCapture {
                     demanded: is_demanded,
                 });
             }
+            self.report_cycle(None, outcomes);
             // Ack the demand once its frame is queued — the kernel then reads it back and
             // returns the mark's `frame_id`. An `Ok` guarantees the loop will observe the
             // demanded frame; report a miss honestly if the target produced nothing.
@@ -434,6 +484,10 @@ impl CaptureSource for WgcCapture {
             // Loop: drain the queue, or sleep and try again if nothing changed.
         }
     }
+}
+
+fn cycle(index: u32, outcome: MonitorCycleOutcome) -> MonitorCycle {
+    MonitorCycle { index, outcome }
 }
 
 /// Current time in unix-epoch milliseconds.

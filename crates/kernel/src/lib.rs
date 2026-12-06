@@ -28,6 +28,7 @@ use traits::{
 
 pub mod ask;
 mod ask_plan;
+mod capture_health;
 mod capture_loop;
 mod capture_observations;
 mod events;
@@ -627,6 +628,7 @@ mod sessions_scheduler_contract_tests {
     }
 }
 
+pub use capture_health::{CaptureHealthTracker, HEARTBEAT_INTERVAL, RUNNING_CYCLE_WINDOW_MS};
 pub use capture_loop::{run_capture_loop, CaptureLoopExit, LoopCtx, PendingDemand};
 pub use capture_observations::{
     CaptureInterruption, CaptureInterruptionReason, CaptureObservations,
@@ -706,6 +708,11 @@ pub struct Kernel {
     capture_generation: AtomicU64,
     /// Process-local, privacy-safe controller observations; never a health journal.
     capture_observations: Arc<std::sync::Mutex<CaptureObservationBuffer>>,
+    /// Observed capture health and the heartbeat snapshot (`03 §7f.6`, `§9`, A158): memory
+    /// only, so `GET /v1/health` never waits on the store or the capture mutex.
+    health: Arc<CaptureHealthTracker>,
+    /// The 60 s heartbeat task, once [`Kernel::start_health_heartbeat`] ran.
+    heartbeat: std::sync::Mutex<Option<JoinHandle<()>>>,
     /// The loaded embedding provider, attached after it finishes loading off the
     /// launch thread (`03 §5`); `None` until [`Kernel::attach_embedder`]. Shared live
     /// with the worker pool so inference can start vision workers first.
@@ -862,6 +869,8 @@ impl Kernel {
             capture_observations: Arc::new(std::sync::Mutex::new(CaptureObservationBuffer::new(
                 worker_pool::now_ms(),
             ))),
+            health: Arc::new(CaptureHealthTracker::new()),
+            heartbeat: std::sync::Mutex::new(None),
             embedder: Arc::new(RwLock::new(None)),
             workers: Mutex::new(None),
             vision: Arc::new(RwLock::new(None)),
@@ -960,6 +969,44 @@ impl Kernel {
         self.capture.lock().await.is_some()
     }
 
+    /// The `GET /v1/health` document (`03 §7c`, `§7f.6`), assembled from process memory only:
+    /// live capture counters plus the last heartbeat snapshot. Never touches the store, the
+    /// capture mutex, the frames directory, capture or inference, so it answers while any of
+    /// them is wedged. `version`/`uptime_secs` come from the caller (the API host owns them).
+    pub fn health_status(&self, version: String, uptime_secs: u64) -> traits::HealthStatus {
+        self.health
+            .health_status(version, uptime_secs, worker_pool::now_ms())
+    }
+
+    /// The live health tracker, for the storage sweep to record measured frame bytes (A166).
+    pub fn health_tracker(&self) -> Arc<CaptureHealthTracker> {
+        self.health.clone()
+    }
+
+    /// Starts the 60 s capture heartbeat (`03 §9`, A158), idempotent. It runs for the rest of
+    /// the kernel's life, whether or not capture is on: it closes the counter window, logs one
+    /// `info` line while capture intent is on, and refreshes the health snapshot with one store
+    /// read plus `disk`'s free-space probe of the app-data directory. Called by the composition
+    /// root inside the async runtime (like [`Kernel::reconfigure_throttle`]).
+    pub fn start_health_heartbeat(&self, disk: Option<Arc<dyn traits::DiskProbe>>) {
+        let mut slot = self.heartbeat.lock().expect("heartbeat slot poisoned");
+        if slot.is_some() {
+            return;
+        }
+        let data_dir = self
+            .frames_dir
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.frames_dir.clone());
+        let ctx = capture_health::HeartbeatCtx {
+            tracker: self.health.clone(),
+            store: self.store.clone(),
+            disk,
+            data_dir,
+        };
+        *slot = Some(tokio::spawn(capture_health::run_heartbeat(ctx)));
+    }
+
     /// Read current controller intent and bounded capture observations together.
     /// This does not consult frames, start capture, or call any provider/inference.
     /// `true` means a controller handle exists, never that capture is healthy.
@@ -1007,7 +1054,7 @@ impl Kernel {
         // the source holds the receiver, the handle keeps the sender. Bounded + small —
         // demands are serialized by `capture_now_gate`, so one is ever in flight.
         let (capture_now_tx, capture_now_rx) = mpsc::channel::<CaptureNowRequest>(4);
-        let capture = match (self.capture_factory)(cfg, capture_now_rx) {
+        let mut capture = match (self.capture_factory)(cfg, capture_now_rx) {
             Ok(c) => c,
             Err(e) => {
                 self.set_capture_readiness(ComponentStatus::Unavailable, Some(e.to_string()));
@@ -1017,6 +1064,8 @@ impl Kernel {
                 return Err(e);
             }
         };
+
+        capture.set_cycle_observer(self.health.clone());
 
         let (stop_tx, stop_rx) = watch::channel(false);
         let ctx = LoopCtx {
@@ -1037,21 +1086,26 @@ impl Kernel {
         let events = self.events.clone();
         let ocr_for_shutdown = self.ocr.clone();
         let observations = self.capture_observations.clone();
+        let health = self.health.clone();
         // Observe start before the task can emit an error, without interpreting the
         // accepted startup request as a health/recovery probe.
         self.observe_capture(CaptureObservation::Started);
+        // Before the loop can report its first cycle, so that cycle counts for this handle.
+        self.health.handle_installed(worker_pool::now_ms());
         let join = tokio::spawn(async move {
             let exit = capture_loop::run_capture_loop_observed(
                 capture,
                 ctx,
                 stop_rx,
                 Some(observations.clone()),
+                Some(health.clone()),
             )
             .await;
             if exit == CaptureLoopExit::SourceShutdown {
                 let mut guard = capture_slot.lock().await;
                 if guard.as_ref().is_some_and(|h| h.id == id) {
                     *guard = None;
+                    health.handle_lost();
                     observations
                         .lock()
                         .expect("capture observations lock poisoned")
@@ -1094,6 +1148,7 @@ impl Kernel {
     pub async fn stop_capture(&self) {
         let handle = {
             let mut capture = self.capture.lock().await;
+            self.health.intent_off();
             capture.take()
         };
         if let Some(h) = handle {
@@ -1794,6 +1849,18 @@ impl Kernel {
             .throttle_status
             .read()
             .expect("throttle status lock poisoned")
+    }
+}
+
+impl Drop for Kernel {
+    /// The heartbeat holds no kernel reference, so it would outlive a dropped kernel (tests
+    /// build many); stop it here.
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.heartbeat.lock() {
+            if let Some(task) = slot.take() {
+                task.abort();
+            }
+        }
     }
 }
 

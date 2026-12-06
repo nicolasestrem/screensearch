@@ -13,9 +13,11 @@ use std::sync::Arc;
 use image::{ExtendedColorType, ImageEncoder, RgbaImage};
 use tokio::sync::{broadcast, watch};
 use traits::{
-    CaptureSource, CaptureTick, CapturedFrame, JobKind, NewFrame, NewJob, OcrProvider, Result,
-    Store, TextFilterContext,
+    CaptureSkipReason, CaptureSource, CaptureTick, CapturedFrame, JobKind, NewFrame, NewJob,
+    OcrProvider, Result, Store, TextFilterContext,
 };
+
+use crate::capture_health::CaptureHealthTracker;
 
 use crate::capture_observations::{
     CaptureInterruptionReason, CaptureObservation, CaptureObservationBuffer,
@@ -73,7 +75,7 @@ pub async fn run_capture_loop(
     ctx: LoopCtx,
     stop: watch::Receiver<bool>,
 ) -> CaptureLoopExit {
-    run_capture_loop_observed(capture, ctx, stop, None).await
+    run_capture_loop_observed(capture, ctx, stop, None, None).await
 }
 
 /// The controller installs its observer directly, rather than relying on the
@@ -83,6 +85,7 @@ pub(crate) async fn run_capture_loop_observed(
     ctx: LoopCtx,
     mut stop: watch::Receiver<bool>,
     observations: Option<Arc<std::sync::Mutex<CaptureObservationBuffer>>>,
+    health: Option<Arc<CaptureHealthTracker>>,
 ) -> CaptureLoopExit {
     loop {
         tokio::select! {
@@ -94,10 +97,24 @@ pub(crate) async fn run_capture_loop_observed(
             res = capture.next_frame() => match res {
                 Ok(Some(frame)) => {
                     let monitor = frame.monitor_index;
-                    if let Err(e) = process_frame(&ctx, frame).await {
-                        // No frame content in the log (privacy, 03 §9) — just the error.
-                        tracing::warn!(monitor, error = %e, "capture loop: dropping frame");
-                        observe_worker_error(&observations);
+                    let captured_at = frame.captured_at;
+                    if let Some(health) = &health {
+                        health.record_grabbed();
+                    }
+                    match process_frame(&ctx, frame).await {
+                        Ok(()) => {
+                            if let Some(health) = &health {
+                                health.record_stored(captured_at);
+                            }
+                        }
+                        Err(e) => {
+                            // No frame content in the log (privacy, 03 §9) — just the error.
+                            tracing::warn!(monitor, error = %e, "capture loop: dropping frame");
+                            if let Some(health) = &health {
+                                health.record_skip(CaptureSkipReason::ProcessError);
+                            }
+                            observe_worker_error(&observations);
+                        }
                     }
                 }
                 Ok(None) => {
@@ -106,6 +123,9 @@ pub(crate) async fn run_capture_loop_observed(
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "capture loop: source error");
+                    if let Some(health) = &health {
+                        health.record_skip(CaptureSkipReason::CaptureError);
+                    }
                     observe_worker_error(&observations);
                 }
             }

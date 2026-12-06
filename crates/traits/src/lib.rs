@@ -22,6 +22,7 @@ pub mod contracts;
 pub mod domain;
 pub mod graph;
 pub mod graph_ipc;
+pub mod health;
 pub mod history;
 pub mod insights;
 pub mod ipc;
@@ -41,6 +42,7 @@ pub use contracts::{
 pub use domain::*;
 pub use graph::*;
 pub use graph_ipc::*;
+pub use health::*;
 pub use history::*;
 pub use insights::*;
 pub use ipc::*;

@@ -45,7 +45,20 @@ pub struct FrameData {
     pub content_hash: String,
 }
 
-/// One capture request; the worker replies with the changed frames.
+/// What one monitor produced in one cycle. Every silent path of the old `Ok(None)` is now a
+/// distinguishable outcome so the kernel can count it (`03 §9`, A158).
+pub enum MonitorResult {
+    /// A changed frame (or a demanded one past the diff gate).
+    Frame(FrameData),
+    /// WGC delivered a frame and the diff gate rejected it.
+    Unchanged,
+    /// WGC delivered nothing: an empty pool or a surface-less frame.
+    NoFrame,
+    /// The read-back failed (logged by the worker, never with screen content).
+    Error,
+}
+
+/// One capture request; the worker replies with one [`MonitorResult`] per captured monitor.
 ///
 /// `bypass_for` is the 0.3.0 mark-this-moment demand (`03 §7b`, D8): the monitor index
 /// (if any) whose diff gate must be bypassed for this one cycle so a demanded frame is
@@ -53,7 +66,7 @@ pub struct FrameData {
 /// monitor bypasses; every other monitor stays changed-only, so one `capture_now`
 /// yields exactly one guaranteed frame plus any genuinely-changed others.
 pub struct CaptureRequest {
-    pub resp: oneshot::Sender<Result<Vec<FrameData>>>,
+    pub resp: oneshot::Sender<Result<Vec<(u32, MonitorResult)>>>,
     pub bypass_for: Option<u32>,
 }
 
@@ -80,20 +93,21 @@ pub fn worker_main(
     let _ = ready.send(Ok(infos));
 
     while let Ok(req) = req_rx.recv() {
-        let mut changed = Vec::new();
+        let mut results = Vec::with_capacity(monitors.len());
         for ms in monitors.iter_mut() {
             // The demanded monitor (if this is a capture_now) bypasses its diff gate; all
             // others stay changed-only (`03 §7b`, D8).
             let bypass = req.bypass_for == Some(ms.info.index);
-            match ms.capture_changed(bypass) {
-                Ok(Some(fd)) => changed.push(fd),
-                Ok(None) => {}
+            let result = match ms.capture_changed(bypass) {
+                Ok(result) => result,
                 Err(e) => {
-                    tracing::warn!(monitor = ms.info.index, error = %e, "capture: readback failed")
+                    tracing::warn!(monitor = ms.info.index, error = %e, "capture: readback failed");
+                    MonitorResult::Error
                 }
-            }
+            };
+            results.push((ms.info.index, result));
         }
-        let _ = req.resp.send(Ok(changed));
+        let _ = req.resp.send(Ok(results));
     }
 
     for ms in &monitors {
@@ -189,21 +203,23 @@ impl MonitorState {
     /// dropped, so under `bypass` we recreate the pool — which makes WGC redeliver the
     /// current desktop content as a fresh full frame — and retry briefly; only a real
     /// device failure then yields an error.
-    fn capture_changed(&mut self, bypass: bool) -> Result<Option<FrameData>> {
+    fn capture_changed(&mut self, bypass: bool) -> Result<MonitorResult> {
         let img = match self.grab_latest()? {
             Some(img) => img,
             None if bypass => match self.grab_after_recreate()? {
                 Some(img) => img,
                 None => bail!("no frame available from the capture device"),
             },
-            None => return Ok(None),
+            // Nothing delivered since the last read: on WGC this is also what a static screen
+            // looks like (no dirty region, no new frame), so it is not proof of a dead source.
+            None => return Ok(MonitorResult::NoFrame),
         };
         let fp = diff::fingerprint(&img);
         if !diff::gate_passes(bypass, self.prev.as_ref(), &fp, self.diff_threshold) {
-            return Ok(None);
+            return Ok(MonitorResult::Unchanged);
         }
         self.prev = Some(fp);
-        Ok(Some(FrameData {
+        Ok(MonitorResult::Frame(FrameData {
             monitor_index: self.info.index,
             width: img.width(),
             height: img.height(),

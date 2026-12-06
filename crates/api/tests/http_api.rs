@@ -85,6 +85,17 @@ impl ApiHost for TestHost {
     async fn is_capturing(&self) -> bool {
         false
     }
+    /// Hosts built with a capture kernel serve its memory-only health (`03 §7c`, A158).
+    async fn health_snapshot(&self) -> Option<traits::HealthStatus> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let uptime_secs = ((now - self.started_at_ms).max(0) / 1000) as u64;
+        self.capture_kernel
+            .as_ref()
+            .map(|k| k.health_status(self.version(), uptime_secs))
+    }
     fn store(&self) -> Arc<dyn Store> {
         self.store.clone()
     }
@@ -2487,4 +2498,456 @@ async fn shutdown_closes_held_sockets_and_cuts_streaming_after_the_grace() {
         tokio::net::TcpStream::connect(addr).await.is_err(),
         "the listener should be closed after shutdown"
     );
+}
+
+// ---- A158: observed health on `GET /v1/health` (`03 §7c`, `§7f.6`) ----
+
+mod observed_health {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::time::Duration;
+    use traits::{
+        CaptureCycleObserver, CaptureCycleReport, CaptureSkipReason, CaptureSource, CapturedFrame,
+        DiskProbe, JobKind, MonitorCycle, MonitorCycleOutcome, MonitorInfo, NewJob, OcrProvider,
+    };
+
+    const SECRET_APP: &str = "SecretAppNameXyz";
+    const SECRET_TITLE: &str = "Secret Window Title Xyz";
+    const SECRET_ERROR: &str = "C:/Users/someone/private-report-path";
+
+    struct FixedDisk;
+    impl DiskProbe for FixedDisk {
+        fn free_bytes(&self, _: &std::path::Path) -> Option<u64> {
+            Some(123_456_789)
+        }
+    }
+
+    struct PlainOcr;
+    #[async_trait]
+    impl OcrProvider for PlainOcr {
+        async fn recognize(&self, _: &CapturedFrame) -> anyhow::Result<OcrResult> {
+            Ok(OcrResult {
+                text: String::new(),
+                mean_confidence: 1.0,
+                engine: "fake".into(),
+                spans: Vec::new(),
+            })
+        }
+    }
+
+    /// Reports one unchanged cycle, yields one frame carrying an app name and a title, then
+    /// idles.
+    struct OneFrameSource {
+        frames: VecDeque<CapturedFrame>,
+        observer: Option<Arc<dyn CaptureCycleObserver>>,
+    }
+    #[async_trait]
+    impl CaptureSource for OneFrameSource {
+        fn monitors(&self) -> Vec<MonitorInfo> {
+            Vec::new()
+        }
+        async fn next_frame(&mut self) -> anyhow::Result<Option<CapturedFrame>> {
+            if let Some(observer) = self.observer.take() {
+                observer.on_cycle(&CaptureCycleReport {
+                    at_ms: 1,
+                    gate: None,
+                    monitors: vec![MonitorCycle {
+                        index: 0,
+                        outcome: MonitorCycleOutcome::Frame,
+                    }],
+                });
+            }
+            match self.frames.pop_front() {
+                Some(frame) => Ok(Some(frame)),
+                None => std::future::pending().await,
+            }
+        }
+        fn set_cycle_observer(&mut self, observer: Arc<dyn CaptureCycleObserver>) {
+            self.observer = Some(observer);
+        }
+    }
+
+    fn secret_frame() -> CapturedFrame {
+        CapturedFrame {
+            monitor_index: 0,
+            width: 2,
+            height: 2,
+            captured_at: 7_000,
+            pixels: Arc::new(image::RgbaImage::new(2, 2)),
+            content_hash: "h".into(),
+            app_hint: Some(SECRET_APP.into()),
+            window_title: Some(SECRET_TITLE.into()),
+            target_rect: None,
+            foreground_hwnd: None,
+            trigger: traits::CaptureTrigger::Timer,
+            demanded: false,
+        }
+    }
+
+    fn host_with_kernel(store: Arc<SqliteStore>, kernel: Arc<kernel::Kernel>) -> Arc<TestHost> {
+        Arc::new(TestHost {
+            store,
+            answer: None,
+            started_at_ms: 500,
+            capture_kernel: Some(kernel),
+            history_fault: None,
+            report_page_override: None,
+        })
+    }
+
+    fn idle_kernel(store: Arc<dyn Store>, frames_dir: std::path::PathBuf) -> Arc<kernel::Kernel> {
+        Arc::new(kernel::Kernel::new(
+            store,
+            Arc::new(PlainOcr),
+            Arc::new(|_, _| {
+                Ok(Box::new(OneFrameSource {
+                    frames: VecDeque::new(),
+                    observer: None,
+                }) as Box<dyn CaptureSource>)
+            }),
+            frames_dir,
+            traits::Readiness::default(),
+        ))
+    }
+
+    async fn get_health(base: &str) -> serde_json::Value {
+        let r = client()
+            .get(format!("{base}/v1/health"))
+            .headers(bearer(TEST_TOKEN))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        r.json().await.unwrap()
+    }
+
+    async fn wait_for(base: &str, cond: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
+        for _ in 0..200 {
+            let body = get_health(base).await;
+            if cond(&body) {
+                return body;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("health never reached the expected state");
+    }
+
+    fn keys(value: &serde_json::Value) -> Vec<&str> {
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    #[tokio::test]
+    async fn health_carries_every_field_with_explicit_nulls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let kernel = idle_kernel(store.clone(), tmp.path().join("frames"));
+        let (base, server, _t) = start_server(host_with_kernel(store, kernel.clone())).await;
+
+        // Before the first heartbeat refresh: every field present, unknowns explicit null.
+        let body = get_health(&base).await;
+        assert_eq!(
+            keys(&body),
+            [
+                "capture",
+                "capturing",
+                "dead_jobs",
+                "disk",
+                "last_report",
+                "observed_at",
+                "queue",
+                "snapshot_at",
+                "uptime_secs",
+                "version"
+            ]
+        );
+        assert_eq!(body["version"], "test-0.3.0");
+        assert!(body["uptime_secs"].is_u64());
+        assert_eq!(body["capturing"], false);
+        assert!(body["observed_at"].is_i64());
+        assert!(body["snapshot_at"].is_null());
+        assert!(body["last_report"].is_null());
+        let capture = &body["capture"];
+        assert_eq!(
+            keys(capture),
+            [
+                "last_cycle_at",
+                "last_frame_at",
+                "rebuilds_total",
+                "state",
+                "window"
+            ]
+        );
+        assert_eq!(capture["state"], "off");
+        assert!(capture["last_frame_at"].is_null());
+        assert!(capture["last_cycle_at"].is_null());
+        assert_eq!(capture["rebuilds_total"], 0);
+        let window = &capture["window"];
+        assert_eq!(
+            keys(window),
+            ["grabbed", "skipped", "stored", "window_secs"]
+        );
+        assert_eq!(window["window_secs"], 0);
+        let reasons: Vec<&str> = window["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                assert_eq!(s["count"], 0);
+                s["reason"].as_str().unwrap()
+            })
+            .collect();
+        assert_eq!(
+            reasons,
+            CaptureSkipReason::ALL
+                .iter()
+                .map(|r| r.as_str())
+                .collect::<Vec<_>>(),
+            "closed enum, every member listed with zeros"
+        );
+        assert_eq!(
+            keys(&body["disk"]),
+            [
+                "data_free_bytes",
+                "db_bytes",
+                "frames_bytes",
+                "frames_measured_at"
+            ]
+        );
+        for field in [
+            "data_free_bytes",
+            "db_bytes",
+            "frames_bytes",
+            "frames_measured_at",
+        ] {
+            assert!(body["disk"][field].is_null(), "{field} unmeasured is null");
+        }
+
+        // After the heartbeat's first refresh the measured figures appear; frames bytes stay
+        // null because no storage sweep measured them (never 0, never walked per request).
+        kernel.start_health_heartbeat(Some(Arc::new(FixedDisk)));
+        let body = wait_for(&base, |b| !b["snapshot_at"].is_null()).await;
+        assert!(body["snapshot_at"].is_i64());
+        assert_eq!(body["disk"]["data_free_bytes"], 123_456_789_u64);
+        assert!(body["disk"]["db_bytes"].as_u64().is_some_and(|b| b > 0));
+        assert!(body["disk"]["frames_bytes"].is_null());
+        assert!(body["disk"]["frames_measured_at"].is_null());
+        assert_eq!(body["dead_jobs"], 0);
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn health_lists_one_queue_entry_per_job_kind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        for kind in JobKind::ALL {
+            store
+                .enqueue_job(NewJob {
+                    kind,
+                    frame_id: None,
+                    priority: 0,
+                    max_attempts: 3,
+                    not_before: 0,
+                })
+                .await
+                .unwrap();
+        }
+        let kernel = idle_kernel(store.clone(), tmp.path().join("frames"));
+        kernel.start_health_heartbeat(None);
+        let (base, server, _t) = start_server(host_with_kernel(store, kernel)).await;
+        let body = wait_for(&base, |b| !b["snapshot_at"].is_null()).await;
+        let queue = body["queue"].as_array().unwrap();
+        let expected: Vec<serde_json::Value> = JobKind::ALL
+            .iter()
+            .map(|k| serde_json::to_value(k).unwrap())
+            .collect();
+        assert_eq!(
+            queue.iter().map(|q| q["kind"].clone()).collect::<Vec<_>>(),
+            expected,
+            "one entry per JobKind, registry order"
+        );
+        for entry in queue {
+            assert_eq!(keys(entry), ["dead", "kind", "pending", "running"]);
+            assert_eq!(entry["pending"], 1, "{entry}");
+            assert_eq!(entry["running"], 0);
+            assert_eq!(entry["dead"], 0);
+        }
+        server.stop().await;
+    }
+
+    /// A store that never answers: every call parks forever, as if the single store mutex
+    /// were held by a wedged writer.
+    struct WedgedStore;
+    #[async_trait]
+    impl Store for WedgedStore {
+        async fn health_store_read(&self) -> anyhow::Result<traits::HealthStoreRead> {
+            std::future::pending().await
+        }
+        async fn insert_frame(&self, _: NewFrame) -> anyhow::Result<i64> {
+            std::future::pending().await
+        }
+        async fn insert_ocr(&self, _: i64, _: OcrResult) -> anyhow::Result<()> {
+            std::future::pending().await
+        }
+        async fn insert_vision(&self, _: i64, _: traits::VisionAnalysis) -> anyhow::Result<()> {
+            std::future::pending().await
+        }
+        async fn upsert_text_embedding(
+            &self,
+            _: i64,
+            _: i32,
+            _: &str,
+            _: traits::ChunkSource,
+            _: &traits::Embedding,
+            _: &str,
+        ) -> anyhow::Result<()> {
+            std::future::pending().await
+        }
+        async fn hybrid_search(
+            &self,
+            _: &traits::SearchQuery,
+        ) -> anyhow::Result<Vec<traits::SearchHit>> {
+            std::future::pending().await
+        }
+        async fn get_enrichment_input(
+            &self,
+            _: i64,
+        ) -> anyhow::Result<Option<traits::FrameEnrichmentInput>> {
+            std::future::pending().await
+        }
+        async fn enqueue_job(&self, _: NewJob) -> anyhow::Result<i64> {
+            std::future::pending().await
+        }
+        async fn claim_jobs(
+            &self,
+            _: &[JobKind],
+            _: u32,
+            _: i64,
+        ) -> anyhow::Result<Vec<traits::Job>> {
+            std::future::pending().await
+        }
+        async fn complete_job(&self, _: i64) -> anyhow::Result<()> {
+            std::future::pending().await
+        }
+        async fn fail_job(&self, _: i64, _: &str, _: Option<i64>) -> anyhow::Result<()> {
+            std::future::pending().await
+        }
+        async fn job_stats(&self) -> anyhow::Result<traits::JobStats> {
+            std::future::pending().await
+        }
+        async fn reset_stale_running_jobs(&self, _: i64) -> anyhow::Result<u64> {
+            std::future::pending().await
+        }
+        async fn get_setting(&self, _: &str) -> anyhow::Result<Option<String>> {
+            std::future::pending().await
+        }
+        async fn set_setting(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            std::future::pending().await
+        }
+        async fn delete_settings(&self, _: &[&str]) -> anyhow::Result<Vec<String>> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test]
+    async fn health_answers_while_the_store_mutex_is_held() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kernel = idle_kernel(Arc::new(WedgedStore), tmp.path().join("frames"));
+        kernel.start_health_heartbeat(None);
+        // A capture start holds the capture mutex across its settings read, which never
+        // returns here: health must not wait on either.
+        let starting = {
+            let kernel = kernel.clone();
+            tokio::spawn(async move { kernel.start_capture().await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let fixture = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let (base, server, _t) = start_server(host_with_kernel(fixture, kernel)).await;
+        let body = tokio::time::timeout(Duration::from_secs(5), get_health(&base))
+            .await
+            .expect("health answers while the store and the capture start are wedged");
+        assert_eq!(body["capturing"], false);
+        assert!(
+            body["snapshot_at"].is_null(),
+            "the wedged refresh never landed"
+        );
+        assert!(!starting.is_finished(), "the start really is wedged");
+        starting.abort();
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn health_has_no_path_app_name_or_title() {
+        let tmp = tempfile::tempdir().unwrap();
+        let frames_dir = tmp.path().join("PrivateFramesFolderXyz").join("frames");
+        let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+        store
+            .create_report_run(traits::ReportRun {
+                requested_range: None,
+                run_id: "run-1".into(),
+                source_id: "profile".into(),
+                kind: traits::ReportRunKind::Daily,
+                schedule_id: None,
+                revision_of: None,
+                window_start: 0,
+                window_end: 1,
+                timezone: "UTC".into(),
+                local_date: "1970-01-01".into(),
+                phase: traits::ReportRunPhase::Finished,
+                outcome: Some(traits::ReportOutcome::Failed),
+                error: Some(traits::ReportError {
+                    code: "GENERATION_FAILED".into(),
+                    message: SECRET_ERROR.into(),
+                }),
+                result: None,
+                config_snapshot: "{}".into(),
+                created_at: 10,
+                updated_at: 10,
+            })
+            .await
+            .unwrap();
+        let kernel = Arc::new(kernel::Kernel::new(
+            store.clone(),
+            Arc::new(PlainOcr),
+            Arc::new(|_, _| {
+                Ok(Box::new(OneFrameSource {
+                    frames: VecDeque::from([secret_frame()]),
+                    observer: None,
+                }) as Box<dyn CaptureSource>)
+            }),
+            frames_dir,
+            traits::Readiness::default(),
+        ));
+        kernel.start_health_heartbeat(Some(Arc::new(FixedDisk)));
+        kernel.start_capture().await.unwrap();
+        let (base, server, _t) = start_server(host_with_kernel(store, kernel.clone())).await;
+        let body = wait_for(&base, |b| {
+            !b["snapshot_at"].is_null() && !b["capture"]["last_frame_at"].is_null()
+        })
+        .await;
+        assert_eq!(body["capturing"], true);
+        assert_eq!(body["last_report"]["run_id"], "run-1");
+        assert_eq!(body["last_report"]["error_code"], "GENERATION_FAILED");
+        let text = body.to_string();
+        let tmp_path = tmp.path().to_string_lossy().replace('\\', "/");
+        for needle in [
+            SECRET_APP,
+            SECRET_TITLE,
+            SECRET_ERROR,
+            "PrivateFramesFolderXyz",
+            "frames/",
+            "\\\\",
+            tmp_path.as_str(),
+        ] {
+            assert!(!text.contains(needle), "health leaked {needle:?}: {text}");
+        }
+        kernel.stop_capture().await;
+        server.stop().await;
+    }
 }

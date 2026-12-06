@@ -69,7 +69,12 @@ pub struct CapturedFrame { pub monitor_index: u32, pub width: u32, pub height: u
     fn monitors(&self) -> Vec<MonitorInfo>;
     /// Yields the next *changed* frame (diff-gated) or None on shutdown.
     async fn next_frame(&mut self) -> Result<Option<CapturedFrame>>;
+    /// 2026-12 (A158/A159): reports each cycle's per-monitor outcome or gate skip, and topology
+    /// changes, to the kernel. Default no-op.
+    fn set_cycle_observer(&mut self, _observer: Arc<dyn CaptureCycleObserver>) {}
 }
+// `CaptureSource` reports each cycle's per-monitor outcome (`stored|unchanged|no_frame|error`) or
+// gate skip to the kernel (`§7k`, `§9`).
 // 0.3.0: `capture_now` (§7b) is NOT a method on this trait. It is a per-request flag handed to the
 // **capture worker** that drives `next_frame()`, telling it to emit exactly one frame *past* the diff
 // gate — a demanded frame (mark-this-moment) must never be dropped as "unchanged" (D8). The diff gate
@@ -877,7 +882,7 @@ loopback-only. Record any manual test-machine firewall action separately; missin
 is a blocked acceptance gate, never a substituted loopback success.
 
 **Endpoints (v1):**
-- `GET /v1/health` — version, uptime, capture state.
+- `GET /v1/health` — liveness plus an observed-health snapshot (`HealthStatus`, `§7f.6`). Additive: `version`, `uptime_secs`, `capturing` keep name, type and meaning (`capturing` = a controller handle exists; intent, never proof of stored frames). Cheap: the handler reads process memory only — live capture counters and the last heartbeat snapshot (`§9`) — never the store connection, the frames directory, capture or inference. `snapshot_at` dates the snapshot; one older than 180 s means the heartbeat itself stalled.
 - `GET /v1/search?q=&from=&to=&limit=&include_chrome=` — hybrid search, content-text default, same
   semantics as the UI.
 - `POST /v1/ask` — grounded answer, **SSE stream**, cited frame ids. Reuses the ask pipeline; the API
@@ -1262,6 +1267,13 @@ arrays. Responses must not replace missing values with empty strings or fabricat
   advances unavailable_before. Truncated is true if the requested interval includes unavailable
   observations or if intersecting intervals exceed the response cap. Earlier process history,
   missing observations and overflow are unknown; a current enabled intent does not erase them.
+- `HealthStatus { version: String, uptime_secs: u64, capturing: bool, observed_at: i64, snapshot_at: Option<i64>, capture: CaptureHealth, queue: Vec<QueueDepth>, dead_jobs: u64, last_report: Option<ReportHealth>, disk: DiskHealth }`.
+- `CaptureHealth { state: CaptureHealthState, last_frame_at: Option<i64>, last_cycle_at: Option<i64>, window: CaptureWindowCounts, rebuilds_total: u64 }`. `CaptureHealthState` serializes `off|starting|running|recovering|error`: `off` no intent; `starting` handle, no cycle answered yet; `running` handle and the source answered a cycle within 60 s; `recovering` supervisor backoff (`§7k`); `error` intent on and neither running nor recovering. No state asserts frames were stored.
+- `CaptureWindowCounts { window_secs: u32, grabbed: u64, stored: u64, skipped: Vec<SkipCount> }`; `SkipCount { reason: CaptureSkipReason, count: u64 }`. `CaptureSkipReason` serializes `locked|own_window|excluded_app|unchanged|no_frame|capture_error|process_error|ocr_timeout|low_disk`. Closed; every member listed, zeros present. Counts cover the last complete heartbeat window, are process-local and reset at restart.
+- `QueueDepth { kind: JobKind, pending: u64, running: u64, dead: u64 }`: one entry per `JobKind`, registry order.
+- `ReportHealth { run_id, kind, phase, outcome, error_code, updated_at }`: newest run by `updated_at`; same projection and allowlist as `ReportSummary` (`§7f.5`).
+- `DiskHealth { data_free_bytes: Option<u64>, db_bytes: Option<u64>, frames_bytes: Option<u64>, frames_measured_at: Option<i64> }`: free bytes on the app-data volume; frames bytes from the last storage sweep, never walked per request; null = not measured, never 0.
+No path, app name, title or text in any health field.
 - `ReportPageRequest`: initial `{from, to, phase?, outcome?, limit?}` or `{cursor, limit?}`.
   Phase values are `queued|running|blocked|finished`; outcomes `OK|PARTIAL|NO_DATA|BLOCKED|FAILED`.
   Unknown enum values are JSON 400, not ignored. No inference from absent/null outcomes. The same
@@ -2425,6 +2437,8 @@ transitions, and model load/evict are logged at info. No screen content or OCR t
 - **Flush.** The clean-exit path drains the non-blocking writer after `graceful_shutdown`; file
   logging ends there. A successful update install ends the process with `std::process::exit`
   (no exit event), so it drains the writer from the updater's before-exit hook.
+
+**Capture heartbeat.** While a capture controller exists the kernel logs one `info` line every 60 s (fixed constant, not a setting): `state`, `grabbed`, `stored`, per-`CaptureSkipReason` counts, `last_frame_age_secs` (null if none this process). Counts only; excluded-app skips are counted, never named. Every capture skip path increments a reason counter; none returns silently. The same tick refreshes the health snapshot with one store read (`WHERE state IN ('pending','running','dead') GROUP BY kind, state`, latest report run, `db_bytes`, free space); a failed refresh keeps the prior snapshot and logs `warn`.
 
 ## 10. Testing requirements
 - **Unit:** each module against `traits` with fakes; `Store` against in-memory SQLite (`:memory:`).
