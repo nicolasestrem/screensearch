@@ -692,3 +692,7 @@ reader connection makes capture "never wait" (graph writes still hold the single
 proposes bounded background writer transactions plus a writer-versus-writer test; A160 gains a
 cutover-marker decision (M); U9 records the closed `NON_TICKET_PREFIXES` trade-off (U9.e); #167
 adds rotating the API token if the wildcard bind was reachable. Still nothing implemented.
+Second review round: A159's topology trigger uses a hidden top-level window (a message-only
+window never receives the `WM_DISPLAYCHANGE` broadcast) plus a live display-attach check, and A162
+enforces the vision-before-summary ordering at claim time in the worker pool, not only at enqueue,
+with claim-gate tests.
