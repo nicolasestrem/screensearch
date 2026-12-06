@@ -1199,6 +1199,7 @@ fn base_report_run(
         config_snapshot: "{}".to_string(),
         created_at,
         updated_at: created_at,
+        auto_retry: None,
     }
 }
 

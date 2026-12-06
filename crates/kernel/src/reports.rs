@@ -3446,6 +3446,7 @@ mod tests {
             config_snapshot: "{}".to_string(),
             created_at: start,
             updated_at: start,
+            auto_retry: None,
         }
     }
 

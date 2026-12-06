@@ -15,6 +15,8 @@ use tokio::sync::{Mutex, Notify};
 use traits::*;
 use uuid::Uuid;
 
+#[path = "memory_retry.rs"]
+mod auto_retry;
 #[path = "memory_weekly.rs"]
 mod weekly;
 
@@ -598,6 +600,7 @@ async fn enqueue(
         config_snapshot: snapshot(state, config).await?,
         created_at: now,
         updated_at: now,
+        auto_retry: None,
     };
     let run = store.create_report_run(run).await.map_err(storage)?;
     tracing::info!(run_id=%run.run_id, window_start=run.window_start, window_end=run.window_end, explicit_range=run.requested_range.is_some(), "memory report enqueued");
@@ -862,12 +865,7 @@ pub async fn retry_memory_report(
             update_delivery(store.as_ref(), &mut item, ReportDeliveryState::Failed).await?;
         }
     }
-    run.phase = ReportRunPhase::Queued;
-    run.error = None;
-    if run.result.is_none() {
-        run.outcome = None;
-    }
-    run.updated_at = now_ms();
+    reopen_for_manual_retry(&mut run, now_ms());
     store
         .update_report_run(run.clone())
         .await
@@ -875,6 +873,19 @@ pub async fn retry_memory_report(
     runtime.wake.notify_one();
     notify(&app);
     Ok(run)
+}
+
+/// The `03 §8c` Retry transition: the same run back to queued with the failure cleared.
+/// Manual Retry requeues immediately, so it clears a pending automatic retry and keeps
+/// its attempt count.
+fn reopen_for_manual_retry(run: &mut ReportRun, now: i64) {
+    run.phase = ReportRunPhase::Queued;
+    run.error = None;
+    if run.result.is_none() {
+        run.outcome = None;
+    }
+    auto_retry::clear_pending(run);
+    run.updated_at = now;
 }
 #[tauri::command]
 pub async fn regenerate_memory_report(
@@ -928,6 +939,8 @@ pub async fn regenerate_memory_report(
         prior.requested_range.clone(),
     )
     .await?;
+    // `03 §8c`: Regenerate cancels the base run's pending automatic retry.
+    auto_retry::cancel_for_regenerate(store.as_ref(), &prior, now_ms()).await?;
     runtime.wake.notify_one();
     notify(&app);
     Ok(run)
@@ -2084,6 +2097,19 @@ fn settle_failed_generation(
     }
 }
 
+/// The `03 §8c` automatic-retry step of a settle: only a settled FAILED run can schedule
+/// one; a shutdown requeue is never an attempt and leaves `auto_retry` untouched.
+fn auto_retry_on_settle(
+    run: &mut ReportRun,
+    settled: &FailedGeneration,
+    now: i64,
+) -> auto_retry::SettledRetry {
+    match settled {
+        FailedGeneration::Settled => auto_retry::after_settle(run, now),
+        FailedGeneration::Requeued => auto_retry::SettledRetry::NotEligible,
+    }
+}
+
 async fn process_run(
     state: &AppState,
     mut run: ReportRun,
@@ -2107,11 +2133,17 @@ async fn process_run(
             FailedGeneration::Settled
         }
     };
-    run.updated_at = now_ms();
+    let settled_at = now_ms();
+    // `03 §8c` automatic retry: the pending retry is written in the same store write as
+    // the FAILED settle, so the weekly missed-week sweep never sees one without the other.
+    // A shutdown requeue is not an attempt and never reaches this.
+    let retry = auto_retry_on_settle(&mut run, &settled, settled_at);
+    run.updated_at = settled_at;
     store
         .update_report_run(run.clone())
         .await
         .map_err(storage)?;
+    auto_retry::log_settled(&run, retry);
     if settled == FailedGeneration::Requeued {
         tracing::info!(run_id=%run.run_id, kind=?run.kind, "memory report run interrupted by shutdown; requeued for the next start");
         return Ok(());
@@ -2122,6 +2154,15 @@ async fn process_run(
     let telegram_result = deliver_telegram(state, &run, &config).await;
     file_result?;
     telegram_result?;
+    Ok(())
+}
+
+/// Fires due `03 §8c` automatic retries under the control lock, like the schedulers.
+async fn fire_due_auto_retries(state: &AppState) -> Result<(), ReportError> {
+    let store = db(state)?;
+    let _guard = state.memory_runtime.control.lock().await;
+    check_open(&state.memory_runtime)?;
+    auto_retry::fire_due(store.as_ref(), now_ms()).await?;
     Ok(())
 }
 
@@ -2162,6 +2203,9 @@ pub fn start(app: &AppHandle) {
             let result=async{
                 let mut batch_error = schedule_due(&state).await.err();
                 if let Err(error) = weekly::schedule_due(&state).await { batch_error.get_or_insert(error); }
+                // `03 §8c` automatic retry: after both cursors advanced (the catch-up cap
+                // check reads them), before listing, so a requeued run is claimed this pass.
+                if let Err(error) = fire_due_auto_retries(&state).await { batch_error.get_or_insert(error); }
                 let store=db(&state)?;
                 let mut runs=store.list_pending_report_runs().await.map_err(storage)?;
                 order_pending_runs(&mut runs);
@@ -2372,12 +2416,15 @@ fn telegram_enabled(config: &MemorySettings, kind: ReportRunKind) -> bool {
     }
 }
 
-async fn deliver_telegram(
-    state: &AppState,
+/// Records the `03 §8d` Telegram receipts of a settled run without sending: a skip
+/// receipt (disabled, not OK/PARTIAL, or blocked by an earlier revision) or the full
+/// immutable chunk intents in one transaction. Returns the run's receipts when chunks
+/// remain to send, `None` when there is nothing to send.
+async fn record_telegram_intents(
+    store: &dyn Store,
     run: &ReportRun,
     config: &RunSnapshot,
-) -> Result<(), ReportError> {
-    let store = db(state)?;
+) -> Result<Option<Vec<ReportDelivery>>, ReportError> {
     let mut receipts = store
         .list_report_deliveries(&run.run_id)
         .await
@@ -2407,7 +2454,7 @@ async fn deliver_telegram(
         ) {
             Some("No digest is sent for a no-data, blocked or failed report.")
         } else {
-            ancestor_delivery_block(store.as_ref(), run).await?
+            ancestor_delivery_block(store, run).await?
         };
         if let Some(reason) = skip {
             // A revisited run records its skip once, like `skip_delivery` does for files.
@@ -2417,7 +2464,7 @@ async fn deliver_telegram(
                     && d.state == ReportDeliveryState::Skipped
                     && d.error.as_ref().map(|error| error.message.as_str()) == Some(reason)
             }) {
-                return Ok(());
+                return Ok(None);
             }
             let mut item = delivery(
                 run,
@@ -2428,15 +2475,15 @@ async fn deliver_telegram(
             item.error = Some(fail("DELIVERY_FAILED", reason));
             store.create_report_delivery(item).await.map_err(storage)?;
             tracing::info!(run_id=%run.run_id, destination="telegram", state="skipped", outcome=?run.outcome, reason, "memory delivery skipped");
-            return Ok(());
+            return Ok(None);
         }
         let chat_id = config
             .memory
             .telegram_chat_id
             .clone()
             .ok_or_else(|| fail("INVALID_CONFIG", "Saved Telegram destination is missing."))?;
-        let Some(chunks) = saved_digest_chunks(store.as_ref(), run, &chat_id).await? else {
-            return Ok(());
+        let Some(chunks) = saved_digest_chunks(store, run, &chat_id).await? else {
+            return Ok(None);
         };
         let count = chunks.len() as u32;
         // One transaction persists the full immutable digest before any send.
@@ -2465,6 +2512,18 @@ async fn deliver_telegram(
             .await
             .map_err(storage)?;
     }
+    Ok(Some(receipts))
+}
+
+async fn deliver_telegram(
+    state: &AppState,
+    run: &ReportRun,
+    config: &RunSnapshot,
+) -> Result<(), ReportError> {
+    let store = db(state)?;
+    let Some(receipts) = record_telegram_intents(store.as_ref(), run, config).await? else {
+        return Ok(());
+    };
     let current = settings(store.as_ref()).await?;
     if !telegram_enabled(&current, run.kind)
         || state.memory_runtime.stopping.load(Ordering::Acquire)
@@ -3153,6 +3212,7 @@ mod tests {
             config_snapshot: "{}".into(),
             created_at: 1,
             updated_at: 1,
+            auto_retry: None,
         }
     }
     #[tokio::test]
@@ -4550,5 +4610,590 @@ mod tests {
         duplicate.run_id = uuid();
         let reused = store.create_report_run(duplicate).await.unwrap();
         assert_eq!(reused.run_id, base.run_id);
+    }
+
+    // ---- A157 (`03 §8c` Automatic retry): bounded requeue of failed scheduled runs ----
+
+    const DAILY_SCHEDULE: &str = "daily-schedule";
+    /// A fixed settle instant for the time seam (UTC ms); every retry decision takes `now`.
+    const SETTLED_AT: i64 = 1_800_000_000_000;
+
+    fn scheduled_running(kind: ReportRunKind) -> ReportRun {
+        let mut run = run_fixture();
+        run.run_id = format!("scheduled-{kind:?}");
+        run.kind = kind;
+        run.schedule_id = Some(DAILY_SCHEDULE.into());
+        run.phase = ReportRunPhase::Running;
+        run.outcome = None;
+        run.result = None;
+        run
+    }
+
+    /// The real settle path of `process_run`: classification, then the retry step.
+    fn settle(
+        run: &mut ReportRun,
+        code: &str,
+        interrupted: bool,
+        now: i64,
+    ) -> (FailedGeneration, auto_retry::SettledRetry) {
+        let settled = settle_failed_generation(run, fail(code, "fixture failure"), interrupted);
+        let retry = auto_retry_on_settle(run, &settled, now);
+        run.updated_at = now;
+        (settled, retry)
+    }
+
+    async fn enable_daily_schedule(store: &SqliteStore, schedule_id: &str, cursor_end: i64) {
+        store
+            .set_setting("memory.schedule.enabled", "true")
+            .await
+            .unwrap();
+        let state = ReportScheduleState {
+            schedule_id: schedule_id.into(),
+            activated_at: 0,
+            last_window_end: Some(cursor_end),
+            gap_start: None,
+            gap_end: None,
+        };
+        store
+            .set_setting(SCHEDULE_STATE, &serde_json::to_string(&state).unwrap())
+            .await
+            .unwrap();
+    }
+
+    fn pending_at(run: &ReportRun) -> Option<i64> {
+        run.auto_retry.and_then(|retry| retry.next_attempt_at)
+    }
+
+    #[tokio::test]
+    async fn scheduled_failed_daily_requeued_after_backoff() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut run = scheduled_running(ReportRunKind::Daily);
+        enable_daily_schedule(&store, DAILY_SCHEDULE, run.window_end).await;
+        store.create_report_run(run.clone()).await.unwrap();
+        let (settled, retry) = settle(&mut run, "GENERATION_FAILED", false, SETTLED_AT);
+        assert_eq!(settled, FailedGeneration::Settled);
+        let due = SETTLED_AT + auto_retry::AUTO_RETRY_DELAYS_MS[0];
+        assert_eq!(
+            retry,
+            auto_retry::SettledRetry::Scheduled {
+                attempt: 1,
+                at: due
+            }
+        );
+        // FAILED and the pending retry land in one write.
+        store.update_report_run(run.clone()).await.unwrap();
+        let stored = store.get_report_run(&run.run_id).await.unwrap().unwrap();
+        assert_eq!(stored.outcome, Some(ReportOutcome::Failed));
+        assert_eq!(pending_at(&stored), Some(due));
+        assert!(stored.auto_retry_pending());
+
+        // Not before the 15 min backoff.
+        assert_eq!(auto_retry::fire_due(&store, due - 1).await.unwrap(), 0);
+        let waiting = store.get_report_run(&run.run_id).await.unwrap().unwrap();
+        assert_eq!(waiting.phase, ReportRunPhase::Finished);
+        assert_eq!(waiting.outcome, Some(ReportOutcome::Failed));
+
+        // At the backoff the same run is requeued: same identity, window and snapshot.
+        assert_eq!(auto_retry::fire_due(&store, due).await.unwrap(), 1);
+        let requeued = store.get_report_run(&run.run_id).await.unwrap().unwrap();
+        assert_eq!(requeued.phase, ReportRunPhase::Queued);
+        assert_eq!(requeued.outcome, None);
+        assert_eq!(requeued.error, None);
+        assert_eq!(
+            requeued.auto_retry,
+            Some(ReportAutoRetry {
+                attempts: 1,
+                next_attempt_at: None
+            })
+        );
+        assert_eq!(
+            (
+                requeued.window_start,
+                requeued.window_end,
+                &requeued.config_snapshot
+            ),
+            (run.window_start, run.window_end, &run.config_snapshot)
+        );
+        assert!(store
+            .list_pending_report_runs()
+            .await
+            .unwrap()
+            .iter()
+            .any(|pending| pending.run_id == run.run_id));
+        assert!(store.claim_report_run(&run.run_id, due).await.unwrap());
+        // A requeued run is no longer due.
+        assert_eq!(auto_retry::fire_due(&store, due * 2).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn auto_retry_bounded_and_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("retry.db");
+        let mut run = scheduled_running(ReportRunKind::Daily);
+        let mut now = SETTLED_AT;
+        {
+            let store = SqliteStore::open_path(&db_path).unwrap();
+            enable_daily_schedule(&store, DAILY_SCHEDULE, run.window_end).await;
+            store.create_report_run(run.clone()).await.unwrap();
+            settle(&mut run, "GENERATION_FAILED", false, now);
+            store.update_report_run(run.clone()).await.unwrap();
+        }
+        let mut attempts_seen = Vec::new();
+        for (index, delay) in auto_retry::AUTO_RETRY_DELAYS_MS.iter().enumerate() {
+            // The pending UTC time is read back from disk by a fresh store (a restart).
+            let store = SqliteStore::open_path(&db_path).unwrap();
+            store.recover_report_work(now).await.unwrap();
+            let stored = store.get_report_run(&run.run_id).await.unwrap().unwrap();
+            assert_eq!(pending_at(&stored), Some(now + delay));
+            assert_eq!(
+                auto_retry::fire_due(&store, now + delay - 1).await.unwrap(),
+                0
+            );
+            now += delay;
+            assert_eq!(auto_retry::fire_due(&store, now).await.unwrap(), 1);
+            assert!(store.claim_report_run(&run.run_id, now).await.unwrap());
+            run = store.get_report_run(&run.run_id).await.unwrap().unwrap();
+            attempts_seen.push(run.auto_retry.unwrap().attempts);
+            assert_eq!(run.auto_retry.unwrap().attempts as usize, index + 1);
+            // A restart while the retried attempt runs keeps the attempt count.
+            store.recover_report_work(now).await.unwrap();
+            let recovered = store.get_report_run(&run.run_id).await.unwrap().unwrap();
+            assert_eq!(recovered.phase, ReportRunPhase::Queued);
+            assert_eq!(recovered.auto_retry, run.auto_retry);
+            assert!(store.claim_report_run(&run.run_id, now).await.unwrap());
+            run = store.get_report_run(&run.run_id).await.unwrap().unwrap();
+            let (_, retry) = settle(&mut run, "STORE_ERROR", false, now);
+            store.update_report_run(run.clone()).await.unwrap();
+            if index + 1 < auto_retry::AUTO_RETRY_MAX as usize {
+                assert!(matches!(
+                    retry,
+                    auto_retry::SettledRetry::Scheduled { attempt, .. } if attempt as usize == index + 2
+                ));
+            } else {
+                assert_eq!(
+                    retry,
+                    auto_retry::SettledRetry::Exhausted {
+                        attempts: auto_retry::AUTO_RETRY_MAX
+                    }
+                );
+            }
+        }
+        assert_eq!(attempts_seen, vec![1, 2]);
+        // Exhausted: terminal FAILED, never due again.
+        let store = SqliteStore::open_path(&db_path).unwrap();
+        let terminal = store.get_report_run(&run.run_id).await.unwrap().unwrap();
+        assert_eq!(terminal.outcome, Some(ReportOutcome::Failed));
+        assert!(!terminal.auto_retry_pending());
+        assert_eq!(auto_retry::fire_due(&store, i64::MAX).await.unwrap(), 0);
+    }
+
+    #[test]
+    fn manual_range_and_revision_runs_not_auto_retried() {
+        let mut manual = scheduled_running(ReportRunKind::Daily);
+        manual.schedule_id = None;
+        let mut range = scheduled_running(ReportRunKind::Daily);
+        range.schedule_id = None;
+        range.requested_range = Some(MemoryReportRange {
+            start_date: "1970-01-01".into(),
+            end_date: "1970-01-01".into(),
+        });
+        let mut revision = scheduled_running(ReportRunKind::WeeklySynthesis);
+        revision.revision_of = Some("base".into());
+        for mut run in [manual, range, revision] {
+            let (_, retry) = settle(&mut run, "GENERATION_FAILED", false, SETTLED_AT);
+            assert_eq!(
+                retry,
+                auto_retry::SettledRetry::NotEligible,
+                "{}",
+                run.run_id
+            );
+            assert_eq!(run.outcome, Some(ReportOutcome::Failed));
+            assert_eq!(run.auto_retry, None);
+        }
+    }
+
+    #[test]
+    fn blocked_and_invalid_config_not_auto_retried() {
+        for code in ["MODEL_UNAVAILABLE", "SOURCE_UNAVAILABLE", "INVALID_CONFIG"] {
+            let mut run = scheduled_running(ReportRunKind::Daily);
+            let (_, retry) = settle(&mut run, code, false, SETTLED_AT);
+            assert_eq!(retry, auto_retry::SettledRetry::NotEligible, "{code}");
+            assert_eq!(run.auto_retry, None, "{code}");
+        }
+        // Both approved codes are retried, for either kind.
+        for (code, kind) in [
+            ("GENERATION_FAILED", ReportRunKind::Daily),
+            ("STORE_ERROR", ReportRunKind::WeeklySynthesis),
+        ] {
+            let mut run = scheduled_running(kind);
+            let (_, retry) = settle(&mut run, code, false, SETTLED_AT);
+            assert!(
+                matches!(
+                    retry,
+                    auto_retry::SettledRetry::Scheduled { attempt: 1, .. }
+                ),
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn shutdown_cancel_requeues_without_consuming_attempt() {
+        let mut run = scheduled_running(ReportRunKind::Daily);
+        run.auto_retry = Some(ReportAutoRetry {
+            attempts: 1,
+            next_attempt_at: None,
+        });
+        let (settled, retry) = settle(&mut run, "GENERATION_FAILED", true, SETTLED_AT);
+        assert_eq!(settled, FailedGeneration::Requeued);
+        assert_eq!(retry, auto_retry::SettledRetry::NotEligible);
+        assert_eq!(run.phase, ReportRunPhase::Queued);
+        assert_eq!(run.outcome, None);
+        assert_eq!(
+            run.auto_retry,
+            Some(ReportAutoRetry {
+                attempts: 1,
+                next_attempt_at: None
+            }),
+            "a shutdown is not an attempt"
+        );
+    }
+
+    #[test]
+    fn deadline_failure_consumes_an_attempt() {
+        // A run deadline (`03 §8b`) settles FAILED/GENERATION_FAILED, not a shutdown
+        // requeue, so it uses one automatic retry.
+        let mut run = scheduled_running(ReportRunKind::Daily);
+        let settled = settle_failed_generation(&mut run, run_deadline_error(3_600), false);
+        let retry = auto_retry_on_settle(&mut run, &settled, SETTLED_AT);
+        assert_eq!(settled, FailedGeneration::Settled);
+        assert_eq!(
+            retry,
+            auto_retry::SettledRetry::Scheduled {
+                attempt: 1,
+                at: SETTLED_AT + auto_retry::AUTO_RETRY_DELAYS_MS[0]
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn disabled_schedule_cancels_pending_retry() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut run = scheduled_running(ReportRunKind::Daily);
+        store.create_report_run(run.clone()).await.unwrap();
+        settle(&mut run, "GENERATION_FAILED", false, SETTLED_AT);
+        store.update_report_run(run.clone()).await.unwrap();
+        // The daily schedule is off when the retry falls due (R4: the retry stops).
+        let due = SETTLED_AT + auto_retry::AUTO_RETRY_DELAYS_MS[0];
+        assert_eq!(auto_retry::fire_due(&store, due).await.unwrap(), 0);
+        let cancelled = store.get_report_run(&run.run_id).await.unwrap().unwrap();
+        assert_eq!(cancelled.phase, ReportRunPhase::Finished);
+        assert_eq!(cancelled.outcome, Some(ReportOutcome::Failed));
+        assert_eq!(
+            cancelled.auto_retry,
+            Some(ReportAutoRetry {
+                attempts: 0,
+                next_attempt_at: None
+            })
+        );
+        // Re-enabling later does not revive a cancelled retry.
+        enable_daily_schedule(&store, DAILY_SCHEDULE, run.window_end).await;
+        assert_eq!(auto_retry::fire_due(&store, due * 2).await.unwrap(), 0);
+
+        // A schedule re-enabled under a new id does not own the old run either.
+        let mut other = scheduled_running(ReportRunKind::Daily);
+        other.run_id = "replaced-schedule-run".into();
+        other.schedule_id = Some("previous-schedule".into());
+        store.create_report_run(other.clone()).await.unwrap();
+        settle(&mut other, "GENERATION_FAILED", false, SETTLED_AT);
+        store.update_report_run(other.clone()).await.unwrap();
+        assert_eq!(
+            auto_retry::due_action(
+                &other,
+                Some(&auto_retry::ScheduleOwner {
+                    schedule_id: DAILY_SCHEDULE.into(),
+                    cursor_end: Some(other.window_end)
+                })
+            ),
+            auto_retry::DueAction::Cancel("the owning schedule was replaced")
+        );
+        assert_eq!(auto_retry::fire_due(&store, due).await.unwrap(), 0);
+        assert!(!store
+            .get_report_run(&other.run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .auto_retry_pending());
+    }
+
+    #[test]
+    fn window_older_than_cap_not_retried() {
+        let day = 24 * 60 * 60 * 1000;
+        let owner = |cursor_end| auto_retry::ScheduleOwner {
+            schedule_id: DAILY_SCHEDULE.into(),
+            cursor_end: Some(cursor_end),
+        };
+        let mut daily = scheduled_running(ReportRunKind::Daily);
+        settle(&mut daily, "GENERATION_FAILED", false, SETTLED_AT);
+        // Six newer windows behind the cursor: still one of the 7 most recent.
+        assert_eq!(
+            auto_retry::due_action(&daily, Some(&owner(daily.window_end + 6 * day))),
+            auto_retry::DueAction::Requeue { attempt: 1 }
+        );
+        // A DST-shortened day still counts as a whole window.
+        assert_eq!(
+            auto_retry::due_action(&daily, Some(&owner(daily.window_end + 6 * day + 3_600_000))),
+            auto_retry::DueAction::Requeue { attempt: 1 }
+        );
+        assert_eq!(
+            auto_retry::due_action(&daily, Some(&owner(daily.window_end + 7 * day))),
+            auto_retry::DueAction::Cancel("the window is older than the catch-up cap")
+        );
+        let mut weekly = scheduled_running(ReportRunKind::WeeklySynthesis);
+        settle(&mut weekly, "GENERATION_FAILED", false, SETTLED_AT);
+        assert_eq!(
+            auto_retry::due_action(&weekly, Some(&owner(weekly.window_end + 3 * 7 * day))),
+            auto_retry::DueAction::Requeue { attempt: 1 }
+        );
+        assert_eq!(
+            auto_retry::due_action(&weekly, Some(&owner(weekly.window_end + 4 * 7 * day))),
+            auto_retry::DueAction::Cancel("the window is older than the catch-up cap")
+        );
+        assert_eq!(
+            auto_retry::due_action(&weekly, None),
+            auto_retry::DueAction::Cancel("the owning schedule is disabled")
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_retry_clears_pending_auto_retry() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut run = scheduled_running(ReportRunKind::Daily);
+        enable_daily_schedule(&store, DAILY_SCHEDULE, run.window_end).await;
+        store.create_report_run(run.clone()).await.unwrap();
+        run.auto_retry = Some(ReportAutoRetry {
+            attempts: 1,
+            next_attempt_at: None,
+        });
+        settle(&mut run, "GENERATION_FAILED", false, SETTLED_AT);
+        assert!(run.auto_retry_pending());
+        store.update_report_run(run.clone()).await.unwrap();
+        reopen_for_manual_retry(&mut run, SETTLED_AT + 1);
+        store.update_report_run(run.clone()).await.unwrap();
+        let reopened = store.get_report_run(&run.run_id).await.unwrap().unwrap();
+        assert_eq!(reopened.phase, ReportRunPhase::Queued);
+        assert_eq!(reopened.outcome, None);
+        assert_eq!(reopened.error, None);
+        assert_eq!(
+            reopened.auto_retry,
+            Some(ReportAutoRetry {
+                attempts: 1,
+                next_attempt_at: None
+            }),
+            "manual Retry keeps the attempt count"
+        );
+        assert_eq!(auto_retry::fire_due(&store, i64::MAX).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn regenerate_cancels_base_auto_retry() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut base = scheduled_running(ReportRunKind::Daily);
+        store.create_report_run(base.clone()).await.unwrap();
+        settle(&mut base, "GENERATION_FAILED", false, SETTLED_AT);
+        store.update_report_run(base.clone()).await.unwrap();
+        let mut revision = base.clone();
+        revision.run_id = "revision".into();
+        revision.revision_of = Some(base.run_id.clone());
+        revision.auto_retry = None;
+        store.create_report_run(revision.clone()).await.unwrap();
+        // Regenerating from the base or from a later revision cancels the base's retry.
+        for prior in [&revision, &base] {
+            let mut pending = store.get_report_run(&base.run_id).await.unwrap().unwrap();
+            pending.auto_retry = Some(ReportAutoRetry {
+                attempts: 0,
+                next_attempt_at: Some(SETTLED_AT + 1),
+            });
+            store.update_report_run(pending).await.unwrap();
+            auto_retry::cancel_for_regenerate(&store, prior, SETTLED_AT + 2)
+                .await
+                .unwrap();
+            let cancelled = store.get_report_run(&base.run_id).await.unwrap().unwrap();
+            assert!(!cancelled.auto_retry_pending(), "{}", prior.run_id);
+            assert_eq!(cancelled.outcome, Some(ReportOutcome::Failed));
+        }
+        assert_eq!(auto_retry::fire_due(&store, i64::MAX).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn retried_success_writes_note_and_sends_eligible_telegram() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut config = file_config(&dir);
+        config.memory.telegram_enabled = true;
+        config.memory.telegram_chat_id = Some("fixture-chat".into());
+        let mut run = scheduled_running(ReportRunKind::Daily);
+        enable_daily_schedule(&store, DAILY_SCHEDULE, run.window_end).await;
+        store.create_report_run(run.clone()).await.unwrap();
+        // The failed attempt records its honest skips (no result, no digest).
+        settle(&mut run, "GENERATION_FAILED", false, SETTLED_AT);
+        store.update_report_run(run.clone()).await.unwrap();
+        write_files(&store, &run, &config).await.unwrap();
+        assert_eq!(
+            record_telegram_intents(&store, &run, &config)
+                .await
+                .unwrap(),
+            None
+        );
+        let skipped = store.list_report_deliveries(&run.run_id).await.unwrap();
+        assert_eq!(skipped.len(), 3);
+        assert!(skipped
+            .iter()
+            .all(|item| item.state == ReportDeliveryState::Skipped));
+
+        // The automatic retry requeues the same run, which then succeeds.
+        let due = SETTLED_AT + auto_retry::AUTO_RETRY_DELAYS_MS[0];
+        assert_eq!(auto_retry::fire_due(&store, due).await.unwrap(), 1);
+        assert!(store.claim_report_run(&run.run_id, due).await.unwrap());
+        let mut retried = store.get_report_run(&run.run_id).await.unwrap().unwrap();
+        save_execution(
+            &mut retried,
+            kernel::report_service::ReportExecution {
+                output: daily_output(4, 4),
+                model: Some("local-model".into()),
+            },
+            ReportEvidence {
+                session_ids: vec![],
+                missing_frame_ids: vec![],
+            },
+        )
+        .unwrap();
+        retried.phase = ReportRunPhase::Finished;
+        retried.error = None;
+        let retry = auto_retry_on_settle(&mut retried, &FailedGeneration::Settled, due + 1);
+        assert_eq!(retry, auto_retry::SettledRetry::NotEligible);
+        store.update_report_run(retried.clone()).await.unwrap();
+        assert_eq!(retried.outcome, Some(ReportOutcome::Ok));
+
+        // Delivery follows the run's original config snapshot: a fresh linked vault and
+        // index attempt replaces each skip, and the digest is queued for sending.
+        write_files(&store, &retried, &config).await.unwrap();
+        let receipts = record_telegram_intents(&store, &retried, &config)
+            .await
+            .unwrap()
+            .expect("an OK retried run has a digest to send");
+        let note = dir
+            .path()
+            .join("ScreenSearch")
+            .join("Daily")
+            .join(format!("{}.md", retried.local_date));
+        let written = std::fs::read_to_string(&note).expect("the daily note was written");
+        assert!(written.contains("Observed activity"));
+        for destination in [ReportDestination::Vault, ReportDestination::Index] {
+            let attempt = receipts
+                .iter()
+                .find(|item| {
+                    item.destination == destination && item.state == ReportDeliveryState::Succeeded
+                })
+                .unwrap_or_else(|| panic!("{destination:?} succeeded"));
+            let skip = skipped
+                .iter()
+                .find(|item| item.destination == destination)
+                .unwrap();
+            assert_eq!(attempt.revision_of.as_deref(), Some(skip.id.as_str()));
+        }
+        let chunks: Vec<_> = receipts
+            .iter()
+            .filter(|item| {
+                item.destination == ReportDestination::Telegram && item.chunk_index.is_some()
+            })
+            .collect();
+        assert!(!chunks.is_empty());
+        assert!(chunks
+            .iter()
+            .all(|item| item.state == ReportDeliveryState::Pending));
+        let snapshot: TelegramSnapshot =
+            serde_json::from_str(&chunks[0].destination_snapshot).unwrap();
+        assert_eq!(snapshot.chat_id, "fixture-chat");
+    }
+
+    #[test]
+    fn legacy_run_payload_without_auto_retry_parses() {
+        let mut legacy = serde_json::to_value(run_fixture()).unwrap();
+        legacy.as_object_mut().unwrap().remove("auto_retry");
+        let parsed: ReportRun = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.auto_retry, None);
+        assert!(!parsed.auto_retry_pending());
+        // A run never retried serializes without the field, byte-identical to before.
+        let json = serde_json::to_string(&run_fixture()).unwrap();
+        assert!(!json.contains("auto_retry"), "{json}");
+        let mut pending = run_fixture();
+        pending.auto_retry = Some(ReportAutoRetry {
+            attempts: 1,
+            next_attempt_at: Some(SETTLED_AT),
+        });
+        let round_trip: ReportRun =
+            serde_json::from_str(&serde_json::to_string(&pending).unwrap()).unwrap();
+        assert_eq!(round_trip.auto_retry, pending.auto_retry);
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturedLog(Arc<StdMutex<Vec<u8>>>);
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn captured(run: &ReportRun, retry: auto_retry::SettledRetry) -> String {
+        let log = CapturedLog::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || auto_retry::log_settled(run, retry));
+        let bytes = log.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn exhausted_run_logs_warn_with_run_id_attempt_and_code() {
+        let mut run = scheduled_running(ReportRunKind::Daily);
+        run.auto_retry = Some(ReportAutoRetry {
+            attempts: auto_retry::AUTO_RETRY_MAX,
+            next_attempt_at: None,
+        });
+        let (_, retry) = settle(&mut run, "STORE_ERROR", false, SETTLED_AT);
+        assert_eq!(
+            retry,
+            auto_retry::SettledRetry::Exhausted {
+                attempts: auto_retry::AUTO_RETRY_MAX
+            }
+        );
+        let line = captured(&run, retry);
+        assert!(line.contains("WARN"), "{line}");
+        assert!(line.contains(&format!("run_id={}", run.run_id)), "{line}");
+        assert!(line.contains("attempt=2"), "{line}");
+        assert!(
+            line.contains("error_code=\"STORE_ERROR\"") || line.contains("error_code=STORE_ERROR"),
+            "{line}"
+        );
+        assert!(
+            !line.contains("fixture failure"),
+            "the error message is not logged: {line}"
+        );
+        // A scheduled retry logs at info with the same fields.
+        let mut first = scheduled_running(ReportRunKind::Daily);
+        let (_, scheduled) = settle(&mut first, "GENERATION_FAILED", false, SETTLED_AT);
+        let line = captured(&first, scheduled);
+        assert!(line.contains("INFO"), "{line}");
+        assert!(line.contains("attempt=1"), "{line}");
+        assert!(line.contains("GENERATION_FAILED"), "{line}");
     }
 }

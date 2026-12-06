@@ -1186,7 +1186,7 @@ Supported first client artifacts: Windows x86_64, Linux x86_64, macOS arm64. Pub
 
 ### 7f.5 Saved reports, not remote generation
 
-`GET /v1/reports?from=&to=&phase=&outcome=&limit=&cursor=` lists runs overlapping `[from,to)` (`window_start < to AND window_end > from`), newest `created_at DESC,run_id DESC`. Initial time bounds required; defaults/limits/errors match frame listing. Cursor freezes window/filter/order/high-water tuple. Phase/outcome are current observations; filtered pagination is not a status-update feed and may change during execution. Clients re-list a window to discover transitions.
+`GET /v1/reports?from=&to=&phase=&outcome=&limit=&cursor=` lists runs overlapping `[from,to)` (`window_start < to AND window_end > from`), newest `created_at DESC,run_id DESC`. Initial time bounds required; defaults/limits/errors match frame listing. Cursor freezes window/filter/order/high-water tuple. Phase/outcome are current observations; filtered pagination is not a status-update feed and may change during execution. Clients re-list a window to discover transitions. A scheduled base run's FAILED outcome is not terminal while a `§8c` automatic retry is pending: it can return to queued/null and finish with another outcome. Retry state is not projected.
 
 `GET /v1/reports/{run_id}` returns a public projection, not serialized `ReportRun` internals:
 - run/source/revision IDs; selected dates when present; UTC window/timezone/local date; created/updated times; phase/outcome; allowlisted error code;
@@ -2072,6 +2072,26 @@ belongs in the store module; these invariants are binding:
   prerequisite yields blocked/BLOCKED. Retry clears the failure and requeues the **same run**
   when no result exists. Saved results remain immutable: retry resumes pending/failed delivery
   without another generation. A failed vault write never discards a successful saved report.
+- **Automatic retry (scheduled base runs).** A run with `schedule_id` set and `revision_of`
+  null, of any `kind`, that settles finished/FAILED with `GENERATION_FAILED` or `STORE_ERROR`
+  is requeued automatically as the **same run**, with the same window and config snapshot (the
+  Retry transition above). This happens at most **two times after the first attempt**, no
+  sooner than **15 min** and then **2 h** after the failed attempt settled.
+  - Pending state is `ReportRun.auto_retry: Option<ReportAutoRetry { attempts: u32,
+    next_attempt_at: Option<i64> }>` in the run JSON. It is absent in legacy payloads, which
+    means no retry is pending. No SQL DDL change; the schema version is unchanged. The stored
+    UTC time survives restart.
+  - Never retried automatically: manual and explicit-range runs, revisions, BLOCKED,
+    `INVALID_CONFIG`, a run whose owning schedule is disabled when the retry falls due, and a
+    window more than the catch-up cap behind the cursor (7 daily windows, 4 weekly).
+  - Shutdown cancellation is not an attempt: the run returns to queued (restart rule below) and
+    is never persisted FAILED.
+  - A FAILED run with `next_attempt_at` set is non-terminal. It becomes terminal when attempts
+    are exhausted or the pending retry is cancelled.
+  - Manual Retry requeues immediately and clears `next_attempt_at`; `attempts` is unchanged.
+    Regenerate cancels the base run's pending automatic retry.
+  - Each automatic requeue logs at info, and exhaustion logs at warn, with run ID, attempt and
+    error code.
 - Restart changes interrupted running generation to queued, preserving identity/config/window.
   Interrupted file writes reconcile durable file/hash intent before retry; the old valid file
   is preserved. Delivery recovery never invents success from generation success.
@@ -2080,7 +2100,7 @@ belongs in the store module; these invariants are binding:
   if unchanged and owned; no automatic repeat of a confirmed Telegram delivery in the revision
   chain (enforced by the later adapter). Already-active same-run actions return BUSY.
 - Run history expires after 90 days from last terminal update. Never prune queued/running/blocked
-  runs or runs with active pending/sending/unknown/conflict delivery or failed delivery with
+  runs, FAILED runs with a pending automatic retry, or runs with active pending/sending/unknown/conflict delivery or failed delivery with
   nonnull next_attempt_at. Failed delivery without a pending retry is terminal and stays visible. Pruning does not delete
   exported notes. Ownership records `(path, source_id, run_id, last_hash)` outlive run pruning;
   they have no cascading run FK. Evidence IDs have no cascading frame/session FK.
@@ -2282,7 +2302,8 @@ independent review and separate merge authorization.
 - Run identity: schedule ID + explicit UTC window `[week_start, week_end)`. The window is the
   ISO week (Monday 00:00 local → next Monday 00:00 local) in the selected IANA timezone;
   DST-shortened/lengthened weeks produce 167/169-hour windows, never 24·7 UTC hours.
-- Uniqueness is `(schedule_id, window)`; retries reuse the run; Regenerate creates a linked
+- Uniqueness is `(schedule_id, window)`; retries — manual and the `§8c` automatic retry — reuse
+  the run; Regenerate creates a linked
   revision, mirroring `§8c`. `kind` is not a deduplication dimension.
 - Truthful statuses reuse C4: `NO_DATA` for a week with no saved dailies and no evidence;
   `PARTIAL` when any day in the window lacks a saved daily report or its coverage is marked
@@ -2378,6 +2399,9 @@ independent review and separate merge authorization.
 - Restart catch-up processes missed weeks oldest-first, capped at the 4 most recent complete
   ISO weeks; older gaps stay visible and are never claimed as covered. No duplicate finalized
   UTC window for the same schedule; config changes never mutate old deduplication keys.
+- A scheduled week whose base run is terminally FAILED (automatic retries exhausted or not
+  applicable) is a missed week in `memory.weekly.gaps` and is never claimed as covered. A FAILED
+  week with a pending automatic retry is not yet missed.
 
 ### Weekly Telegram digest (G6, after G5)
 

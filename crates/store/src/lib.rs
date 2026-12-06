@@ -407,6 +407,12 @@ impl Store for SqliteStore {
     async fn report_evidence(&self, frame_ids: Vec<i64>) -> Result<traits::ReportEvidence> {
         SqliteStore::report_evidence(self, frame_ids).await
     }
+    async fn list_report_runs_due_for_auto_retry(
+        &self,
+        now: i64,
+    ) -> Result<Vec<traits::ReportRun>> {
+        SqliteStore::list_report_runs_due_for_auto_retry(self, now).await
+    }
     async fn prune_report_runs(&self, before: i64) -> Result<u64> {
         SqliteStore::prune_report_runs(self, before).await
     }

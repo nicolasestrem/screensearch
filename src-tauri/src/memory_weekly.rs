@@ -304,9 +304,11 @@ pub(super) async fn schedule_due(state: &AppState) -> Result<(), ReportError> {
     catch_up(store.as_ref(), &config, &config_snapshot, now_ms()).await
 }
 
-/// A scheduled week whose original run settled FAILED was not covered, so it is a
+/// A scheduled week whose original run is terminally FAILED was not covered, so it is a
 /// missed week in the same durable gap history as weeks skipped by the backfill cap
-/// (Nico's decision on PR #140). Only the scheduler's original run decides: a manual
+/// (Nico's decision on PR #140, `03 §8e`). A FAILED week with a pending `03 §8c`
+/// automatic retry is not yet missed: it is recorded only once retries are exhausted,
+/// not applicable or cancelled. Only the scheduler's original run decides: a manual
 /// run is not the schedule's coverage, a failed regeneration leaves an earlier saved
 /// result standing, and BLOCKED is a missing prerequisite, not a failed generation.
 /// The cursor already advanced at enqueue, so catch-up never retries the week; the
@@ -325,6 +327,7 @@ async fn record_failed_weeks(store: &dyn Store) -> Result<(), ReportError> {
         run.schedule_id.is_some()
             && run.revision_of.is_none()
             && run.outcome == Some(ReportOutcome::Failed)
+            && !run.auto_retry_pending()
     }) {
         changed |= merge_gap(&mut history, (run.window_start, run.window_end));
     }
@@ -484,8 +487,19 @@ async fn enqueue_with_snapshot(
         config_snapshot: config_snapshot.to_owned(),
         created_at: now,
         updated_at: now,
+        auto_retry: None,
     };
     store.create_report_run(run).await.map_err(storage)
+}
+
+/// The weekly schedule's id and catch-up cursor, for the `03 §8c` automatic-retry
+/// ownership and catch-up-cap checks.
+pub(super) async fn schedule_cursor(
+    store: &dyn Store,
+) -> Result<Option<(String, Option<i64>)>, ReportError> {
+    Ok(load_state(store)
+        .await?
+        .map(|weekly| (weekly.schedule_id, weekly.last_window_end)))
 }
 
 async fn load_state(store: &dyn Store) -> Result<Option<WeeklyScheduleState>, ReportError> {
@@ -746,13 +760,29 @@ mod tests {
             run.outcome = Some(outcome);
             run
         };
-        // The scheduler's own run failed: the week was not covered.
-        let failed = week(
+        // The scheduler's own run failed and its automatic retries are exhausted: the week
+        // was not covered.
+        let mut failed = week(
             "failed-week",
             "2026-10-11T22:00:00Z",
             "2026-10-18T22:00:00Z",
             ReportOutcome::Failed,
         );
+        failed.auto_retry = Some(traits::ReportAutoRetry {
+            attempts: super::super::auto_retry::AUTO_RETRY_MAX,
+            next_attempt_at: None,
+        });
+        // A failed week whose automatic retry is still pending is not yet missed.
+        let mut pending = week(
+            "pending-week",
+            "2026-10-18T22:00:00Z",
+            "2026-10-25T22:00:00Z",
+            ReportOutcome::Failed,
+        );
+        pending.auto_retry = Some(traits::ReportAutoRetry {
+            attempts: 1,
+            next_attempt_at: Some(stamp("2026-10-26T12:00:00Z")),
+        });
         // A saved week whose later regeneration failed is still covered.
         let saved = week(
             "saved-week",
@@ -778,7 +808,14 @@ mod tests {
             "2026-09-27T22:00:00Z",
             ReportOutcome::Blocked,
         );
-        for run in [failed, saved, failed_revision, manual, blocked] {
+        for run in [
+            failed,
+            pending.clone(),
+            saved,
+            failed_revision,
+            manual,
+            blocked,
+        ] {
             store.create_report_run(run).await.unwrap();
         }
 
@@ -791,6 +828,128 @@ mod tests {
         // Idempotent: every worker turn sweeps again without duplicating the week.
         record_failed_weeks(&store).await.unwrap();
         assert_eq!(gaps(&store).await.unwrap(), expected);
+
+        // Once the pending week's retry is exhausted it becomes a missed week too.
+        let mut exhausted = store
+            .get_report_run(&pending.run_id)
+            .await
+            .unwrap()
+            .unwrap();
+        exhausted.auto_retry = Some(traits::ReportAutoRetry {
+            attempts: super::super::auto_retry::AUTO_RETRY_MAX,
+            next_attempt_at: None,
+        });
+        store.update_report_run(exhausted).await.unwrap();
+        record_failed_weeks(&store).await.unwrap();
+        assert_eq!(
+            gaps(&store).await.unwrap(),
+            vec![TimeRange {
+                start: stamp("2026-10-11T22:00:00Z"),
+                end: stamp("2026-10-25T22:00:00Z"),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn weekly_retry_success_records_no_gap() {
+        // `03 §8e`: a scheduled week that fails, is retried automatically and then saves a
+        // synthesis is covered; no sweep in between records it as missed.
+        let store = SqliteStore::open_in_memory().unwrap();
+        store.set_setting(WEEKLY_ENABLED, "true").await.unwrap();
+        let mut run = run_fixture("retried-week", ReportRunKind::WeeklySynthesis, 100);
+        run.schedule_id = Some("weekly-schedule".into());
+        run.window_start = stamp("2026-10-11T22:00:00Z");
+        run.window_end = stamp("2026-10-18T22:00:00Z");
+        run.phase = ReportRunPhase::Running;
+        run.outcome = None;
+        run.result = None;
+        save_state(
+            &store,
+            &WeeklyScheduleState {
+                schedule_id: "weekly-schedule".into(),
+                activated_at: 0,
+                last_window_end: Some(run.window_end),
+            },
+        )
+        .await
+        .unwrap();
+        store.create_report_run(run.clone()).await.unwrap();
+        let settled_at = stamp("2026-10-19T12:00:00Z");
+        let settled = super::super::settle_failed_generation(
+            &mut run,
+            super::super::fail("GENERATION_FAILED", "fixture failure"),
+            false,
+        );
+        let retry = super::super::auto_retry_on_settle(&mut run, &settled, settled_at);
+        assert!(matches!(
+            retry,
+            super::super::auto_retry::SettledRetry::Scheduled { attempt: 1, .. }
+        ));
+        store.update_report_run(run.clone()).await.unwrap();
+        record_failed_weeks(&store).await.unwrap();
+        assert!(
+            gaps(&store).await.unwrap().is_empty(),
+            "pending is not missed"
+        );
+
+        let due = settled_at + super::super::auto_retry::AUTO_RETRY_DELAYS_MS[0];
+        assert_eq!(
+            super::super::auto_retry::fire_due(&store, due)
+                .await
+                .unwrap(),
+            1
+        );
+        record_failed_weeks(&store).await.unwrap();
+        assert!(
+            gaps(&store).await.unwrap().is_empty(),
+            "queued is not missed"
+        );
+        assert!(store.claim_report_run(&run.run_id, due).await.unwrap());
+        let mut saved = store.get_report_run(&run.run_id).await.unwrap().unwrap();
+        saved.phase = ReportRunPhase::Finished;
+        saved.outcome = Some(ReportOutcome::Ok);
+        saved.result = run_fixture("saved", ReportRunKind::WeeklySynthesis, 100).result;
+        store.update_report_run(saved).await.unwrap();
+        record_failed_weeks(&store).await.unwrap();
+        assert!(gaps(&store).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn weekly_disabled_schedule_cancels_retry_then_records_missed_week() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut run = run_fixture("cancelled-week", ReportRunKind::WeeklySynthesis, 100);
+        run.schedule_id = Some("weekly-schedule".into());
+        run.window_start = stamp("2026-10-11T22:00:00Z");
+        run.window_end = stamp("2026-10-18T22:00:00Z");
+        run.phase = ReportRunPhase::Running;
+        run.outcome = None;
+        run.result = None;
+        store.create_report_run(run.clone()).await.unwrap();
+        let settled_at = stamp("2026-10-19T12:00:00Z");
+        let settled = super::super::settle_failed_generation(
+            &mut run,
+            super::super::fail("GENERATION_FAILED", "fixture failure"),
+            false,
+        );
+        super::super::auto_retry_on_settle(&mut run, &settled, settled_at);
+        store.update_report_run(run.clone()).await.unwrap();
+        // The weekly schedule is disabled when the retry falls due: it stops, and the
+        // week is then terminally FAILED and missed.
+        let due = settled_at + super::super::auto_retry::AUTO_RETRY_DELAYS_MS[0];
+        assert_eq!(
+            super::super::auto_retry::fire_due(&store, due)
+                .await
+                .unwrap(),
+            0
+        );
+        record_failed_weeks(&store).await.unwrap();
+        assert_eq!(
+            gaps(&store).await.unwrap(),
+            vec![TimeRange {
+                start: run.window_start,
+                end: run.window_end,
+            }]
+        );
     }
 
     #[tokio::test]
@@ -851,6 +1010,7 @@ mod tests {
             config_snapshot: "{}".into(),
             created_at,
             updated_at: created_at,
+            auto_retry: None,
         }
     }
 

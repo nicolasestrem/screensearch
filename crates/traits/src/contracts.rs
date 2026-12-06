@@ -377,6 +377,14 @@ pub trait Store: Send + Sync {
     async fn report_evidence(&self, _frame_ids: Vec<i64>) -> Result<crate::ReportEvidence> {
         anyhow::bail!("durable report storage is unsupported")
     }
+    /// FAILED scheduled base runs whose `03 §8c` automatic retry is due at `now` (UTC ms),
+    /// oldest window first. Unsupported stores fail explicitly.
+    async fn list_report_runs_due_for_auto_retry(
+        &self,
+        _now: i64,
+    ) -> Result<Vec<crate::ReportRun>> {
+        anyhow::bail!("durable report storage is unsupported")
+    }
     /// Durable reports (`03 §8c`); unsupported stores fail explicitly.
     async fn prune_report_runs(&self, _before: i64) -> Result<u64> {
         anyhow::bail!("durable report storage is unsupported")

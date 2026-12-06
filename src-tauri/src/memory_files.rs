@@ -1295,6 +1295,7 @@ body
             config_snapshot: "{}".into(),
             created_at: 1,
             updated_at: 1,
+            auto_retry: None,
         }
     }
 
