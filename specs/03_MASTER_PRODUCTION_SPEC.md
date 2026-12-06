@@ -1848,7 +1848,7 @@ Own-window gate: skip only monitors the ScreenSearch window rect intersects; fra
 
 ## 8. Configuration / settings (keys in `settings`)
 
-Every key below lives in the `settings` KV table; 51 of the 52 `file-only` rows are additionally
+Every key below lives in the `settings` KV table; 52 of the 53 `file-only` rows are additionally
 read from `advanced.toml` (app data dir, next to `screensearch.db`) at startup — one `[section]` per
 key prefix (`[capture]`, `[sidecar]`, …) with the suffix as the field name. `app.tray_toast_done` is
 the exception — a settings-KV marker (Where `—`), not an `advanced.toml` key. Thresholds are settings, never hardcoded (`§3b`/`§5`, `04 §4`).
