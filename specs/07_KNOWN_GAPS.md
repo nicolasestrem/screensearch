@@ -547,6 +547,6 @@ silent in `02`/`03`; none was guessed in code. Proposals are in `06` (#157–#16
    `06` #160 / A160 (decision T).
 
 **Resolved in this arc, recorded elsewhere:** crash tracing (panic hook, unclean-exit marker, log
-retention) was spec-silent and is now normative in `03 §9`/`§6` on PR #185 (`06` #155). Shutdown
+retention) was spec-silent and is now normative in `03 §9`/`§6`, merged in #185 (`06` #155). Shutdown
 cancellation of a report run was not silent: `03 §8c` already requires the run to return to
 queued; the code is fixed on `fix/memory-pipeline-visibility` (U2).
