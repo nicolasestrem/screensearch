@@ -6163,6 +6163,8 @@ dependencies = [
  "anyhow",
  "async-trait",
  "image",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "traits",

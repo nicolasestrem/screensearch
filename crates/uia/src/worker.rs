@@ -6,7 +6,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
@@ -26,7 +26,7 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic};
 
-use crate::{classify, geometry, monitors, window, UiaBudget, CONFIDENCE_UNKNOWN};
+use crate::{breaker, classify, geometry, monitors, window, UiaBudget, CONFIDENCE_UNKNOWN};
 
 /// A recognize request handed to the MTA worker. Carries only `Send` plain data — never
 /// the captured pixels (UIA reads the live tree, not the bitmap) and never a COM pointer.
@@ -43,6 +43,10 @@ pub(crate) struct Request {
     /// bails (→ OCR) on a mismatch, so a focus change between capture and recognize can't
     /// attribute another window's text to this frame (`07` #48).
     pub foreground_hwnd: Option<i64>,
+    /// The frame's foreground `app_hint`, carried only for the unsampled slow-walk warning
+    /// (the one log line allowed an app name, `03 §8` "UIA walk guard") and the one-strike
+    /// report. Never read for the walk itself.
+    pub app_hint: Option<String>,
     /// Per-request cancellation flag. The caller sets it when its hard timeout fires so the
     /// worker abandons a wedged walk at its next deadline checkpoint instead of hammering the
     /// (already struggling) target to completion. Shared `Arc` — the caller keeps a clone.
@@ -76,10 +80,15 @@ const MAX_SPANS: usize = 10_000;
 /// check below, this keeps the walk inside its latency + memory budget for any tree shape.
 const MAX_STACK: usize = 16_000;
 
-/// Rate-limit the "walk exceeded budget" warning: only every Nth occurrence is logged so a
-/// sustained-pressure session doesn't spam the log one line per frame.
+/// Rate-limit the sub-second "walk exceeded budget" warning: only every Nth occurrence is
+/// logged so a sustained-pressure session doesn't spam the log one line per frame. A walk of
+/// at least `SLOW_WALK_WARN_MS` is always logged, unsampled (`03 §8` "UIA walk guard").
 static OVER_BUDGET_WARNS: AtomicU64 = AtomicU64::new(0);
 const WARN_EVERY: u64 = 64;
+
+/// The most one-strike reports kept for the composite between drains; older ones beyond this
+/// are dropped (one is enough to open the breaker for an app).
+const MAX_PENDING_ONE_STRIKES: usize = 16;
 
 /// Worker entry point: init COM (MTA), create the automation object once, then service
 /// requests until the channel closes (the provider was dropped). `in_flight` is shared with
@@ -98,6 +107,7 @@ pub(crate) fn worker_main(
     budget: UiaBudget,
     in_flight: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
+    one_strikes: Arc<Mutex<Vec<String>>>,
 ) {
     // SAFETY: COM apartment init for the dedicated UIA worker thread. UIA prefers MTA.
     if let Err(e) = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok() {
@@ -168,19 +178,40 @@ pub(crate) fn worker_main(
         // Time the whole walk (incl. `ElementFromHandle`/cache setup) — the wall-clock the
         // target's UI thread was blocked, which is what the breaker reasons about.
         let started = Instant::now();
-        let outcome = read_foreground(&automation, &req, &budget, &shutdown);
+        let mut nodes: u32 = 0;
+        let outcome = read_foreground(&automation, &req, &budget, &shutdown, &mut nodes);
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let over_budget = elapsed_ms >= budget.latency_ms;
-        // A walk that consumed its full latency budget was almost certainly truncated
-        // mid-tree (the soft deadline only fires between calls), i.e. the target app is heavy.
-        // Surface it — rate-limited — so sustained pressure is visible in the log without
-        // per-frame spam. (Hoisted here from `read_foreground` so it also covers over-budget
-        // *error* walks, not just successful ones.)
-        if over_budget
+        if breaker::is_slow_walk(elapsed_ms) {
+            // Every walk of a second or more, unsampled, with its app: the one log line that
+            // may carry an app name; nothing else from the screen (`03 §8` "UIA walk guard").
+            let cancelled = req.cancel.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire);
+            let end = breaker::WalkEndLabel::classify(outcome.is_ok(), cancelled);
+            tracing::warn!(
+                app = req.app_hint.as_deref().unwrap_or("unknown"),
+                elapsed_ms,
+                nodes,
+                end = end.as_str(),
+                budget_ms = budget.latency_ms,
+                "uia walk took at least 1 s; the target app's UI thread was blocked"
+            );
+            if breaker::is_one_strike(elapsed_ms, budget.latency_ms) {
+                if let Some(app) = req.app_hint.clone() {
+                    let mut pending = one_strikes.lock().expect("uia one-strike lock");
+                    if pending.len() < MAX_PENDING_ONE_STRIKES {
+                        pending.push(app);
+                    }
+                }
+            }
+        } else if over_budget
             && OVER_BUDGET_WARNS
                 .fetch_add(1, Ordering::Relaxed)
                 .is_multiple_of(WARN_EVERY)
         {
+            // A sub-second walk that consumed its full latency budget was almost certainly
+            // truncated mid-tree (the soft deadline only fires between calls), i.e. the target
+            // app is heavy. Surface it — rate-limited — so sustained pressure is visible in the
+            // log without per-frame spam.
             tracing::warn!(
                 elapsed_ms,
                 budget_ms = budget.latency_ms,
@@ -208,6 +239,7 @@ fn read_foreground(
     req: &Request,
     budget: &UiaBudget,
     shutdown: &AtomicBool,
+    walked_nodes: &mut u32,
 ) -> Result<OcrResult> {
     // On a multi-monitor capture, `target_rect` is `Some` only for the frame whose monitor
     // holds the foreground window (capture's `normalize_window_rect` returns `None` for every
@@ -310,6 +342,8 @@ fn read_foreground(
             break;
         }
         nodes += 1;
+        // Reported per node, so a walk that returns early with an error still logs its count.
+        *walked_nodes = nodes;
 
         // ONE cross-process call fetches all of this node's properties (+ the `ValuePattern`)
         // into a cached copy; every property read below is then in-process. On a transient

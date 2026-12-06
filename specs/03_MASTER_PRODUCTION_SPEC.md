@@ -1002,6 +1002,14 @@ interaction between close-to-tray and single instance (second launch behaves as 
 stopped, and the sidecar terminated via the **Job-Object lifecycle (`§6`)** — quit must never orphan
 `llama-server`.
 
+**Session end.** When Windows ends the session (sign-out, restart, power-off) or the Restart
+Manager asks the app to close (`ENDSESSION_CLOSEAPP`), the app treats the confirmed end
+(`WM_ENDSESSION` with a true `wParam`) as a quit: it runs the same graceful shutdown under a
+bounded budget of `SESSION_END_BUDGET_MS = 4000`, flushes the log, and clears the run marker only
+if the shutdown completed. `WM_QUERYENDSESSION` is always answered "yes" and starts nothing. If
+the budget runs out, the marker stays and the next start reports the previous run as unclean
+(`§9`). The app registers a shutdown block reason only while a Telegram send is in flight.
+
 **No new chords.** 0.3.2 registers no new global hotkeys; the tray is pointer/menu-keyboard only.
 The `overlay.hotkey`/`marks.hotkey` cross-chord conflict check (gap `07` #100) is a **Settings-side
 inline warning** (PR5, `UI_REFERENCE §3`), not a registration-layer change.
@@ -1609,6 +1617,32 @@ useful with the model lane disabled.
 Dedup identity is `UNIQUE(kind, normalized_key)` where `normalized_key` is lowercase, trimmed and
 path/URL-normalized; aliases are unique per `(entity_id, alias)`.
 
+**Rule table (amended 2026-12, `06` #164).** The P5 rule table, previously recorded only in the
+P5 kickoff and `05`, is tracked here; the values are constants of `crates/graph`
+(`extraction::confidence`), pinned by a unit test:
+
+| Source | Rule | Kind | Confidence |
+|---|---|---|---|
+| browser URL | scheme plus host | `domain` | 0.95 |
+| browser URL | host only, no scheme | `domain` | 0.90 |
+| browser URL | path ending in a document extension | `document` | 0.85 |
+| browser URL | path of the form `/pull/<n>`, `/issues/<n>`, `/merge_requests/<n>` | `ref` | 0.95 |
+| any text | repository identity `<host>/<owner>/<repo>` | `repo` | 0.95 |
+| any text | absolute Windows path with a drive letter and an extension, except (b) | `file` | 0.95 |
+| window title | document name ending in a document extension | `document` | 0.90 |
+| IDE title | leading file segment (`file - workspace - editor`) | `file` | 0.90 |
+| IDE title | workspace segment | `repo` | 0.80 |
+| terminal cwd or prompt | absolute directory path, read as in (c) | `repo` | 0.80 |
+| any text | `ABC-123` style ticket key, except (a) | `ref` | 0.85 |
+| any text | `#123` with an adjacent issue/PR/ticket word, see (d) | `ref` | 0.60 |
+| any text | bare `#123` | `ref` | 0.60 |
+
+The rule table's exclusion lists are closed constants of `crates/graph`:
+(a) the `ABC-123` rule rejects the prefixes `NON_TICKET_PREFIXES = {UTF, UCS, SHA, MD, GMT, UTC, GPT, ISO, RFC}`;
+(b) the absolute-path `file` rule rejects `NON_ARTIFACT_EXTENSIONS = {exe, dll, sys, msi, lnk}`, because an executable is an application, not a work artifact;
+(c) the terminal working-directory rule takes the whole path span (the title segment before ` - <shell>`, `PS <path>>` up to `>`, `cwd: <path>` to end of line), never a whitespace token, so a path containing spaces is never cut short;
+(d) a text `#<n>` (qualified or bare) carries 0.60. A number with no repository scope can exist as an entity but never seeds a thread. URL `/pull/<n>` keeps 0.95.
+
 ### 7h.3 Linking rule
 
 A hit links to the session whose interval contains it: the hit's timestamp falls inside
@@ -1639,6 +1673,8 @@ thread whose membership would change is **rebuilt** (rows replaced), never hand-
 `threads.title` derives from the dominant seed entity's `canonical_name`; `session_count`,
 `first_seen_at` and `last_seen_at` derive from the member sessions. A session belongs to **at most
 one** thread (`thread_sessions.session_id` is `UNIQUE`); merge and split rewrite those rows.
+
+**Hub suppression (amended 2026-12, `06` #163).** An entity seeds cluster edges only while it is specific. Its strong document frequency `df(e)` is the number of distinct sessions in the clustering input holding a link to `e` at confidence ≥ 0.7. It must satisfy `df(e) ≤ max(HUB_DF_FLOOR, ⌊HUB_DF_SHARE × N⌋)`, where `N` is the number of input sessions with at least one strong link. `HUB_DF_FLOOR = 10` and `HUB_DF_SHARE = 0.5` are named constants of the clusterer, like 0.7, 7 d and 30 d (not settings, 0.4.5 D6). A hub keeps its entity row and its `session_entities` links: it still renders on sessions and still resolves in Ask (`§7i.1`). It does not join sessions, name a thread or enter a `cluster_key`. `df` is computed from the same input as the edges, so clustering stays deterministic for a given input and override set. An entity that becomes or stops being a hub between runs changes membership, and the affected threads are rebuilt (paragraph 2). Override-managed threads are unaffected (`§7h.5`).
 
 ### 7h.5 Override precedence
 
@@ -1857,13 +1893,13 @@ Obsidian folder settings (`memory.*`, owned by those sections and not counted in
 | `capture.interval_ms` | `3000` | UI | Capture | Timer capture cadence. |
 | `capture.monitors` | `[]` = all | UI | Capture | Monitor selection; empty means every monitor. |
 | `capture.stall_rebuild_secs` | `300` | file-only | advanced.toml | Clamp 60..=3600; `0` disables stall rebuild (triggers 1–3 stay). |
-| `capture.uia_latency_budget_ms` | `150` | file-only | advanced.toml | Clamp 20..=2000; soft per-walk budget, a 2× hard timeout guards a wedged worker. |
+| `capture.uia_latency_budget_ms` | `150` | file-only | advanced.toml | Clamp 20..=2000; soft per-walk budget; the 2× hard timeout bounds the capture loop's wait; the target app's UI thread is bounded only by per-call COM timeouts and in-walk checkpoints. |
 | `capture.uia_max_nodes` | `4000` | file-only | advanced.toml | Clamp 100..=20000; hard cap on nodes visited per walk, replacing the former hardcoded constant. |
 | `capture.uia_max_textpattern_calls` | `64` | file-only | advanced.toml | Clamp 1..=4096; max live `TextPattern` visible-range reads per walk, the one uncacheable cross-process cost. |
 | `capture.uia_min_text_chars` | `16` | file-only | advanced.toml | Clamp 0..=10000; below this the read is a thin yield → OCR. |
 | `capture.uia_run_on_interactive` | `—` | deleted | — | Retired 0.3.2 PR5, inert since the 0.3.0 PR2 trigger trim removed its only firing triggers (`07` #83); no live consumer. |
 | `capture.uia_suppress_during_input_ms` | `500` | file-only | advanced.toml | Clamp 0..=10000; `Timer` frames within this window of the last keyboard/mouse input skip UIA → OCR, `0` disables. The window always applies now that the `uia_run_on_interactive` bypass retired with the knob. |
-| `capture.uia_text_enabled` | `true` | file-only | advanced.toml | Default ON; OCR carries any failure/timeout/thin-yield; hot-applies per frame. |
+| `capture.uia_text_enabled` | `true` | file-only | advanced.toml | Default ON; OCR carries any failure/timeout/thin-yield; read at startup (a change needs an app restart). |
 | `capture.uia_view_control_only` | `true` | file-only | advanced.toml | Default ON; control view collapses a Chromium page's per-text-run node explosion, off = raw view, far heavier. |
 | `enrich.embed_idle_ttl_secs` | `900` | file-only | advanced.toml | Clamp 0..=86400; idle seconds before the in-process fastembed model is released, reloading on the next embed. `0` = never unload. The holder loads on first embed (or eagerly at startup so a first search is not cold) and is swept every 30 s; `dim`/model-name metadata never load the model. 0.4.5 baseline: app private 1352 MiB with the model resident vs 119 MiB with `enrich.embed_text=false` (a different configuration). An isolated real-model harness verified the holder itself — 1228 MiB loaded → 26 MiB after the sweep → 1234 MiB reloaded, identical 768-dim vector — but the whole-app footprint and reload latency remain unmeasured. The default is minutes because a cold reload costs a visible pause. |
 | `enrich.embed_text` | `true` | file-only | advanced.toml | Text-embedding lane toggle. |
@@ -1958,7 +1994,10 @@ mutating configuration; a failed read must not silently persist a disabled prefe
 There is also an **internal marker** `app.tray_toast_done` (not part of the typed `Settings` struct;
 same pattern as `api.token`, `§7c`): set to `true` the first time the one-time close-to-tray toast is
 shown so it never repeats. It is written directly to the `settings` table and read at tray init; it
-never rides through `get_settings`/`set_settings` or the ts-rs bindings.
+never rides through `get_settings`/`set_settings` or the ts-rs bindings. The internal marker
+`uia.breaker_state` (UIA walk guard, below) follows the same pattern.
+
+**UIA walk guard (2026-12, `06` #165).** Every walk whose worker-measured wall time ≥ 1000 ms logs one unsampled `warn` with `app` (the frame's `app_hint`), `elapsed_ms`, `nodes`, `end` (`completed|error|cancelled`). Sampling stays only for sub-second over-budget walks and busy skips. Breaker escalation: the k-th opening for an app within a rolling 7 days lasts 30 min × 4^(k−1), capped at 7 days; 7 days without an opening drops one level. One walk ≥ 20 × `capture.uia_latency_budget_ms` (3 s at default) opens immediately. State persists in internal KV row `uia.breaker_state` (JSON `{app:{level,open_until_ms,last_opened_at}}`; not typed `Settings`, not ts-rs, pattern of `app.tray_toast_done`), loaded at start, written per transition; a corrupt row is dropped with `warn`. Thresholds remain named constants (`07` #92 amended).
 
 Capture honors `privacy.excluded_apps` (skip frame if foreground app matches) and
 `privacy.pause_on_lock`; the **self-exclude capture gate also covers the 0.3.0 overlay window** (D7 —

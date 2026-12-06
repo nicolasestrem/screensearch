@@ -32,7 +32,7 @@ const PANIC_LOG: &str = "panic.log";
 /// `panic.log` is truncated before a write once it exceeds this size, so it stays bounded.
 const PANIC_LOG_MAX_BYTES: u64 = 1024 * 1024;
 /// The run marker's file name, in the app data dir.
-const RUN_MARKER: &str = "run.marker";
+pub(crate) const RUN_MARKER: &str = "run.marker";
 /// Boot times derived as `now - uptime` jitter by a few hundred milliseconds between reads; two
 /// readings further apart than this are different boots.
 const BOOT_TOLERANCE_MS: i64 = 120_000;
