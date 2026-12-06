@@ -245,19 +245,20 @@ async fn snapshot_refreshes_while_capture_is_off() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn lost_source_reads_error_until_the_user_stops() {
+async fn lost_source_reads_recovering_until_the_user_stops() {
     let tmp = tempfile::tempdir().unwrap();
     let store = Arc::new(MemStore::new());
     let factory =
         scripted_factory(|| vec![outcomes(&[MonitorCycleOutcome::NoFrame]), Step::Shutdown]);
     let kernel = kernel(store, factory, tmp.path());
     kernel.start_capture().await.unwrap();
-    wait_until(|| !kernel.health_status("v".into(), 0).capturing).await;
-    assert_eq!(
-        kernel.health_status("v".into(), 0).capture.state,
-        CaptureHealthState::Error,
-        "intent is still on, the source is gone"
-    );
+    // The supervisor rebuilds the lost source (`03 §7k`); between attempts, intent is on,
+    // there is no handle and health reads `recovering`.
+    wait_until(|| {
+        kernel.health_status("v".into(), 0).capture.state == CaptureHealthState::Recovering
+    })
+    .await;
+    assert!(!kernel.health_status("v".into(), 0).capturing);
     kernel.stop_capture().await;
     assert_eq!(
         kernel.health_status("v".into(), 0).capture.state,

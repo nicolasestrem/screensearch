@@ -1632,6 +1632,9 @@ pub fn run() {
                 // start the enrichment-throttle governor if `throttle.enabled` (docs/0.2.0.md
                 // former PR5). Independent of inference — it also governs embed_text.
                 kernel.set_pressure_probe(sysmon::native_probe());
+                // The capture supervisor re-enumerates displays on a rebuild to apply the
+                // explicit-selection topology rule (`03 §7k`, A159).
+                kernel.set_monitor_enumerator(Arc::new(capture::enumerate_monitors));
                 {
                     let kernel = kernel.clone();
                     tauri::async_runtime::spawn(async move { kernel.reconfigure_throttle().await });

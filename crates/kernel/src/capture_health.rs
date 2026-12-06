@@ -104,6 +104,10 @@ pub struct CaptureHealthTracker {
     last_cycle_at: AtomicI64,
     last_frame_at: AtomicI64,
     rebuilds_total: AtomicU64,
+    /// The installed handle's source has answered a cycle or yielded a frame (the supervisor's
+    /// evidence that a rebuild succeeded, `03 §7k`).
+    answered: AtomicBool,
+    answered_notify: tokio::sync::Notify,
     current: WindowCounters,
     /// Monotonic start of the window being filled (a wall-clock jump cannot distort it).
     window_started_at: Mutex<tokio::time::Instant>,
@@ -122,6 +126,8 @@ impl CaptureHealthTracker {
             last_cycle_at: AtomicI64::new(NONE_MS),
             last_frame_at: AtomicI64::new(NONE_MS),
             rebuilds_total: AtomicU64::new(0),
+            answered: AtomicBool::new(false),
+            answered_notify: tokio::sync::Notify::new(),
             current: WindowCounters::default(),
             window_started_at: Mutex::new(tokio::time::Instant::now()),
             last_window: Mutex::new(None),
@@ -135,6 +141,7 @@ impl CaptureHealthTracker {
     /// A capture loop handle was installed at `now` (initial start or a rebuild).
     pub(crate) fn handle_installed(&self, now: i64) {
         self.handle_started_at.store(now, Ordering::Relaxed);
+        self.answered.store(false, Ordering::SeqCst);
         self.intent.store(true, Ordering::Relaxed);
         self.handle_present.store(true, Ordering::Relaxed);
         self.recovering.store(false, Ordering::Relaxed);
@@ -152,6 +159,33 @@ impl CaptureHealthTracker {
         self.recovering.store(false, Ordering::Relaxed);
     }
 
+    /// The supervisor is rebuilding (`true`) or gave up / rebuilt (`false`).
+    pub(crate) fn set_recovering(&self, recovering: bool) {
+        self.recovering.store(recovering, Ordering::Relaxed);
+    }
+
+    /// One supervised rebuild installed a new source (`rebuilds_total`).
+    pub(crate) fn record_rebuild(&self) {
+        self.rebuilds_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Whether the installed handle's source has answered since it was installed.
+    pub(crate) fn answered_since_install(&self) -> bool {
+        self.answered.load(Ordering::SeqCst)
+    }
+
+    /// Resolves after the next first-answer signal (a stale wake-up is possible; re-check
+    /// [`Self::answered_since_install`]).
+    pub(crate) fn answered_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.answered_notify.notified()
+    }
+
+    fn mark_answered(&self) {
+        if !self.answered.swap(true, Ordering::SeqCst) {
+            self.answered_notify.notify_one();
+        }
+    }
+
     pub(crate) fn is_capturing(&self) -> bool {
         self.handle_present.load(Ordering::Relaxed)
     }
@@ -164,6 +198,7 @@ impl CaptureHealthTracker {
 
     /// A `Frame` outcome reached the capture loop.
     pub(crate) fn record_grabbed(&self) {
+        self.mark_answered();
         self.current.grabbed.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -322,6 +357,7 @@ impl CaptureCycleObserver for CaptureHealthTracker {
     /// once. `Frame` is counted by the loop as `grabbed` when the frame reaches it.
     fn on_cycle(&self, report: &CaptureCycleReport) {
         self.last_cycle_at.store(now_ms(), Ordering::Relaxed);
+        self.mark_answered();
         if let Some(gate) = report.gate {
             self.record_skip(gate);
         }

@@ -1160,7 +1160,7 @@ Return request window; observation time; current capture-enabled state (explicit
 
 Minimal known-interruption support is a **process-local bounded record**, not a new journal: record capture start/stop and worker errors already observed by the controller, with reason enum and observed timestamp. Keep up to 1000 transitions; return at most 100 intersecting intervals, `truncated`, observation start and unavailable-before boundary. An open pause has null end. On restart, previous-process intervals are explicitly unavailable; do not infer sleep, lock, privacy exclusion or crash durations from missing frame timestamps. A lost/overflowed observation is unknown, never silently complete. No OCR, titles or paths in transition records. Retention settings are policies, not proof of successful purge at a specific time.
 
-Empty window means **no recorded frames in this query**, not “nothing happened.” Even enabled capture plus no frames cannot prove inactivity: diff gating, errors and privacy gates exist. No work-duration/activity scoring, no fabricated percentage of a person's day. Storage failures are errors, not NO_DATA. Keep `/health` compatible and cheap; coverage is a separate read.
+Empty window means **no recorded frames in this query**, not “nothing happened.” Even enabled capture plus no frames cannot prove inactivity: diff gating, errors and privacy gates exist. This bars *reporting* inferred inactivity, not *recovery*. The capture supervisor (`§7k`) may rebuild a source on positive evidence of a dead source; a rebuild records an observed `worker_error` at detection time, closed by the next observed start, never backdated to the last stored frame. No work-duration/activity scoring, no fabricated percentage of a person's day. Storage failures are errors, not NO_DATA. Keep `/health` compatible and cheap; coverage is a separate read.
 
 ### 7f.3 Genuine read-only credential
 
@@ -1765,6 +1765,16 @@ additive and is never the source of a claim.
 reader; the replaced evidence rows disappear with the old row. Windows are unix ms and half-open,
 `[window_start, window_end)`, matching `§7i`.
 
+## 7k. Capture supervision (proposed 2026-12)
+
+While capture intent is on, the kernel rebuilds the source (drop, re-enumerate, recreate) on: (1) loop exit `SourceShutdown`; (2) loop-task panic — the handle is cleared first, so `is_capturing()` never reports a dead task; (3) topology change — `WM_DISPLAYCHANGE` received by a hidden, never-shown **top-level** window (`WS_POPUP`, not a message-only `HWND_MESSAGE` window, which does not receive broadcasts; Windows sends `WM_DISPLAYCHANGE` only to top-level windows) owned by `crates/capture` on its own message-pump thread, debounced 2 s, or `GraphicsCaptureItem.Closed` on any captured monitor. `Closed` alone misses a display that is added while every captured monitor keeps working; a resolution or scale change also raises `WM_DISPLAYCHANGE` and causes one debounced rebuild; (4) stall — for `capture.stall_rebuild_secs` every cycle returned `no_frame` on every captured monitor while the session was unlocked, last keyboard/mouse input < 60 s old, and no privacy gate skipped the cycle. `unchanged`, `locked`, `own_window` and `excluded_app` cycles never count toward a stall. Failed-rebuild backoff 2 s doubling to 300 s, retried while intent is on; success resets it. During backoff `readiness.capture = error`, detail `recovering (attempt n)`; one error toast per episode, one info toast on recovery. A user stop cancels supervision immediately.
+
+Topology: with `capture.monitors` empty, the rebuild captures the new enumeration (replug resumes automatically). With an explicit selection, if any selected index is missing or the monitor count changed, do not capture: `readiness.capture = error`, detail names the change, the user re-selects (never silently capture an unchosen display). Index semantics stay positional.
+
+Own-window gate: skip only monitors the ScreenSearch window rect intersects; frames from other monitors store `app_hint`, `window_title`, `target_rect` as null. Lock and excluded-app gates still skip the whole cycle; a `capture_now` while our window is focused is still denied.
+
+`CaptureSource` reports each cycle's per-monitor outcome (`stored|unchanged|no_frame|error`) or gate skip to the kernel (`§3` trait addition).
+
 ## 8. Configuration / settings (keys in `settings`)
 
 Every key below lives in the `settings` KV table; 48 of the 49 `file-only` rows are additionally
@@ -1811,6 +1821,7 @@ Obsidian folder settings (`memory.*`, owned by those sections and not counted in
 | `capture.event_typing_pause_ms` | `—` | deleted | — | Removed 0.3.0 PR2 with the typing-pause trigger. |
 | `capture.interval_ms` | `3000` | UI | Capture | Timer capture cadence. |
 | `capture.monitors` | `[]` = all | UI | Capture | Monitor selection; empty means every monitor. |
+| `capture.stall_rebuild_secs` | `300` | file-only | advanced.toml | Clamp 60..=3600; `0` disables stall rebuild (triggers 1–3 stay). |
 | `capture.uia_latency_budget_ms` | `150` | file-only | advanced.toml | Clamp 20..=2000; soft per-walk budget, a 2× hard timeout guards a wedged worker. |
 | `capture.uia_max_nodes` | `4000` | file-only | advanced.toml | Clamp 100..=20000; hard cap on nodes visited per walk, replacing the former hardcoded constant. |
 | `capture.uia_max_textpattern_calls` | `64` | file-only | advanced.toml | Clamp 1..=4096; max live `TextPattern` visible-range reads per walk, the one uncacheable cross-process cost. |
@@ -2506,6 +2517,7 @@ contract:
 - **Sidecar crash** → restart + requeue; repeated failure on a tier → surface a toast, fall back to
   Default tier.
 - **Corrupt/oversized frame** → mark + skip; capture continues.
+- **Capture source lost / panicked / stalled** → supervised rebuild with backoff (`§7k`), visible readiness error, never a silent stall.
 - **DB busy** → WAL + bounded retry.
 - **Model tier** — both surviving tiers (Default/Quality) are vanilla-arch + Apache; the 0.3.0 Beta
   retirement removed the only hybrid-arch / non-Apache incompatibility risk (`02 §5c`).
