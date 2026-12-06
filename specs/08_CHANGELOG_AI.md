@@ -703,3 +703,40 @@ Review follow-up: a successful update install now drains the log writer through 
 `on_before_exit` hook (the plugin exits with `std::process::exit(0)`, bypassing `RunEvent`),
 keeping the plugin's `cleanup_before_exit`; `03 §9` notes the flush and that the unclean-exit
 cause is a best-effort hint. Full gate 1673/0/17.
+
+### 2026-12-06: Reliability arc, SPEC proposals (step 4)
+
+Wrote the SPEC units of `docs/kickoffs/RELIABILITY-2026-12.md` into `06` as rows #157–#168 with
+amendment texts A157–A166, and four spec-silent questions into `07`. Covered:
+- U2 automatic retry, U3 health, U4 capture supervisor, U5 PARTIAL semantics;
+- U6 vision budget, U8 background summaries, U9 hubs and extraction, U10 UIA, U11 storage;
+- the F16 wildcard API bind (configuration check, no spec change);
+- Windows session-end shutdown (#168).
+
+Each unit was drafted from a read-only reading of the cited `03` sections and code at `1335a5a`.
+Q5 entity names from the personal database are quoted as published in `05`, with local paths
+redacted. Nothing is implemented; every unit waits for a maintainer decision.
+
+Review follow-up (PR #186 bot reviews), proposal text only: A161 adds a once-per-episode memory
+escalation trigger while level 2 already holds (CPU-only L2 then memory hot) and extends the
+relief cooldown to `session_summarize`; A162 waits for that cooldown; A166 no longer claims a
+reader connection makes capture "never wait" (graph writes still hold the single writer) and
+proposes bounded background writer transactions plus a writer-versus-writer test; A160 gains a
+cutover-marker decision (M); U9 records the closed `NON_TICKET_PREFIXES` trade-off (U9.e); #167
+adds rotating the API token if the wildcard bind was reachable. Still nothing implemented.
+Second review round: A159's topology trigger uses a hidden top-level window (a message-only
+window never receives the `WM_DISPLAYCHANGE` broadcast) plus a live display-attach check, and A162
+enforces the vision-before-summary ordering at claim time in the worker pool, not only at enqueue,
+with claim-gate tests.
+
+### 2026-12-06: Reliability U2, shutdown-interrupted report runs requeue (no auto-retry)
+
+A report run cancelled by quitting was saved as FAILED with skipped receipts, against `03 §8c`. It
+now returns to queued and runs at the next start, and a scheduled week is no longer recorded as
+missed because the app quit. The memory pipeline logs skip reasons, failure messages, worker
+start and stop, and pass-error transitions. Verified: full gate (1664/0/17), failing-first unit
+tests, and isolated-profile live quits on both shutdown paths with the requeued run completing on
+relaunch. Automatic retry stays a SPEC proposal (`06` #157).
+Review follow-up: a `stop()` that races a claim is still treated as a shutdown (`cancel ||
+stopping`, cancel re-asserted after the per-claim reset), with a failing-first unit test; full gate
+1665/0/17.
