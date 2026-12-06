@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed: quitting during a memory report no longer fails it
+
+- **A report that is still generating when the app quits is put back in the queue** and runs again
+  at the next start, as the spec requires. It used to be saved as FAILED with skipped note and
+  Telegram receipts, and a scheduled weekly report was then listed as a missed week.
+- **The memory pipeline now explains itself in the log:** why a note or digest was skipped, the
+  error behind a failed run, when the report worker starts and stops, and when its periodic pass
+  starts or stops failing. No report text is logged.
+
 ## [0.4.6] - 2026-11-10
 
 ### Fixed: updater startup race

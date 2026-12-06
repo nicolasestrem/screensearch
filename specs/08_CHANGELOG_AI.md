@@ -671,3 +671,12 @@ the command now rejects a destination that canonicalises to the source database 
 writing (usage text updated). Verified: direct and `./` spellings exit 1, the database is unchanged,
 and a normal export still succeeds. fmt/clippy clean, `cargo test -p evalfixture` 28 passed with the
 default digest still matching. Fourth commit on the PR; no merge, no bot replies.
+
+### 2026-12-06: Reliability U2, shutdown-interrupted report runs requeue (no auto-retry)
+
+A report run cancelled by quitting was saved as FAILED with skipped receipts, against `03 §8c`. It
+now returns to queued and runs at the next start, and a scheduled week is no longer recorded as
+missed because the app quit. The memory pipeline logs skip reasons, failure messages, worker
+start and stop, and pass-error transitions. Verified: full gate (1664/0/17), failing-first unit
+tests, and isolated-profile live quits on both shutdown paths with the requeued run completing on
+relaunch. Automatic retry stays a SPEC proposal (`06` #157).
