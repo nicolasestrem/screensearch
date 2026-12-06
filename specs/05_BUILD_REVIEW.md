@@ -1648,3 +1648,53 @@ children through the same `spawn_suspended` path (exit 7 and 0, `llama-server.pr
 child's output). A real sidecar crash with its exit code has not been observed. The 14-file retention is
 verified by the unit test, not by a 15-day run. A release build was not launched, so the stripped-symbol
 backtrace (`06` #156) has not been seen.
+
+**Review follow-up (2026-12-06, PR #185 bot reviews), commit `fa31b58`.**
+- **Updater install skipped the log flush (applied).** Confirmed in the pinned plugin source
+  (`tauri-plugin-updater-2.10.1/src/updater.rs`, Windows `install_inner`): it runs
+  `on_before_exit`, launches the installer with `ShellExecuteW`, then calls
+  `std::process::exit(0)`, so neither `RunEvent` arm runs. The plugin's default hook is
+  `app_handle.cleanup_before_exit()` (`src/lib.rs`, `updater_builder`). `update.rs` now builds the
+  updater with a hook that calls `cleanup_before_exit()` and then `crash_trace::flush_logs()`. A
+  failed install (extraction error) returns before the hook, so file logging stays alive and the
+  marker is re-armed as before. `03 §9` "Flush" says so.
+- **`ExitRequested` and `prevent_exit` (documented).** Nothing calls `prevent_exit`; a comment on
+  the arm says a future `prevent_exit` must skip it.
+- **Cause label is a hint (documented).** `03 §9` now says boot time is wall clock minus
+  `GetTickCount64`, so hibernation, Fast Startup and large clock corrections can mislabel
+  `system restarted since` / `same boot`; pid, version and start time are logged either way.
+- **`rearm_run_marker`** now discards the returned `PreviousRun` with an explicit `let _ =` and a
+  comment.
+- **`stop_child` exit code read (no change).** `kill_and_confirm` polls `pid_alive` until the
+  process is gone (bounded by `PROCESS_EXIT_WAIT`) and reads `exit_code()` only in the
+  not-alive branch, so the read follows the exit. The crash-recovery `warn` reads before the kill
+  by design, as its comment says.
+- Full gate (tests 1673 passed, 0 failed, 17 ignored in total):
+  ```text
+  HEAD fa31b58 on fix/crash-trace
+  $ npm ci
+  [exit 0]
+  $ npm run lint
+  [exit 0]
+  $ npm run build
+  [exit 0]
+  $ node scripts/check-quinn-security.mjs
+  [exit 0]
+  $ node scripts/stage-mcp.mjs
+  [exit 0]
+  $ cargo fmt --all -- --check
+  [exit 0]
+  $ cargo clippy --locked --workspace --all-targets -- -D warnings
+  [exit 0]
+  $ cargo build --locked --workspace
+  [exit 0]
+  $ cargo test --locked --workspace
+  [exit 0]
+  $ git diff --exit-code -- ui/src/bindings
+  [exit 0]
+  $ cargo run --locked -p doctor
+  [exit 0]
+  ALL STEPS PASSED
+  ```
+  **Not verified live:** the install-path flush needs a signed newer release to install; it rests
+  on the plugin source cited above.

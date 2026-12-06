@@ -681,3 +681,8 @@ and "same boot", because step 1 showed that Windows shutdowns, not crashes, expl
 log gaps. Logs keep 14 daily files. The sidecar keeps its previous log and every observed exit carries its
 exit code. Verified: full gate, isolated-profile kill / clean quit / debug panic proofs. A live sidecar
 crash and release-build backtraces are not yet verified (`06` #156).
+
+Review follow-up: a successful update install now drains the log writer through the updater's
+`on_before_exit` hook (the plugin exits with `std::process::exit(0)`, bypassing `RunEvent`),
+keeping the plugin's `cleanup_before_exit`; `03 §9` notes the flush and that the unclean-exit
+cause is a best-effort hint. Full gate 1673/0/17.
