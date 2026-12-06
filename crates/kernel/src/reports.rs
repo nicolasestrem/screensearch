@@ -1726,11 +1726,21 @@ impl<'a> PassRunner<'a> {
         loop {
             check_cancel(self.cancel)?;
             self.passes += 1;
-            let reason = match self
+            let result = self
                 .answer
                 .summarize_report_pass(system_prompt, instruction, chunks, self.opts)
-                .await
-            {
+                .await;
+            // Counts only (`03 §8b` native check): which stage, which attempt, how much
+            // material went in and whether text came back.
+            tracing::info!(
+                stage = stage.as_str(),
+                pass = self.passes,
+                attempt = attempt + 1,
+                chunks = chunks.len(),
+                usable_text = matches!(&result, Ok((text, _)) if !text.trim().is_empty()),
+                "report pass finished"
+            );
+            let reason = match result {
                 Ok((text, cited)) if !text.trim().is_empty() => return Ok(Some((text, cited))),
                 Ok(_) => "blank answer text",
                 Err(error) if is_first_data_timeout(&error) => "no first data",

@@ -537,7 +537,32 @@ async fn run_report_pass(
         max_tokens,
         prefill,
     );
-    let text = collect_stream(client, messages, max_tokens, Some(pass.first_token_timeout)).await?;
+    let started = std::time::Instant::now();
+    let streamed =
+        collect_stream_counted(client, messages, max_tokens, Some(pass.first_token_timeout)).await;
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    // One counts-only line per report pass for the `03 §8b` native check: whether the
+    // prefill was sent and how many reasoning vs content pieces the sidecar streamed.
+    match &streamed {
+        Ok((text, counts)) => tracing::info!(
+            reasoning_off_prefill = prefill,
+            reasoning_pieces = counts.reasoning_pieces,
+            inline_think_segments = counts.inline_think_segments,
+            content_pieces = counts.content_pieces,
+            summary_chars = text.chars().count(),
+            max_tokens,
+            elapsed_ms,
+            "report pass streamed"
+        ),
+        Err(error) => tracing::info!(
+            reasoning_off_prefill = prefill,
+            first_data_timeout = traits::is_first_data_timeout(error),
+            max_tokens,
+            elapsed_ms,
+            "report pass stream failed"
+        ),
+    }
+    let (text, _) = streamed?;
     Ok((text, cited))
 }
 
@@ -585,6 +610,28 @@ async fn collect_stream(
     max_tokens: u32,
     first_data: Option<std::time::Duration>,
 ) -> Result<String> {
+    collect_stream_counted(client, messages, max_tokens, first_data)
+        .await
+        .map(|(text, _)| text)
+}
+
+/// Piece counts of one collected stream (no text): `reasoning_content` deltas, content
+/// deltas, and inline `<think>` segments the splitter dropped from content.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct StreamCounts {
+    reasoning_pieces: u32,
+    content_pieces: u32,
+    inline_think_segments: u32,
+}
+
+/// [`collect_stream`] that also reports [`StreamCounts`].
+async fn collect_stream_counted(
+    client: &crate::client::SidecarClient,
+    messages: Vec<ChatMessage>,
+    max_tokens: u32,
+    first_data: Option<std::time::Duration>,
+) -> Result<(String, StreamCounts)> {
+    let mut counts = StreamCounts::default();
     let (ptx, mut prx) = mpsc::channel::<StreamPiece>(64);
     let c = client.clone();
     let task = AbortOnDrop::new(tokio::spawn(async move {
@@ -597,10 +644,13 @@ async fn collect_stream(
     let mut out = String::new();
     while let Some(piece) = prx.recv().await {
         match piece {
-            StreamPiece::Reasoning(_) => {}
+            StreamPiece::Reasoning(_) => counts.reasoning_pieces += 1,
             StreamPiece::Content(text) => {
+                counts.content_pieces += 1;
                 for (is_thinking, chunk) in splitter.push(&text) {
-                    if !is_thinking {
+                    if is_thinking {
+                        counts.inline_think_segments += 1;
+                    } else {
                         out.push_str(&chunk);
                     }
                 }
@@ -609,14 +659,16 @@ async fn collect_stream(
         }
     }
     if let Some((is_thinking, rest)) = splitter.flush() {
-        if !is_thinking {
+        if is_thinking {
+            counts.inline_think_segments += 1;
+        } else {
             out.push_str(&rest);
         }
     }
     task.into_inner()
         .await
         .unwrap_or_else(|e| Err(anyhow::anyhow!("report stream task panicked: {e}")))?;
-    Ok(out)
+    Ok((out, counts))
 }
 
 /// The report footer's model provenance: the answer-lane GGUF filename
@@ -1180,6 +1232,23 @@ mod tests {
                 "assistant".to_string(),
                 REPORT_REASONING_OFF_PREFILL.to_string()
             )
+        );
+        // The per-pass log counts the pieces (never their text).
+        let (_, counts) = collect_stream_counted(
+            &client,
+            vec![ChatMessage::text("user", "x")],
+            64,
+            Some(std::time::Duration::from_secs(120)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            counts,
+            StreamCounts {
+                reasoning_pieces: 1,
+                content_pieces: 1,
+                inline_think_segments: 0
+            }
         );
     }
 
