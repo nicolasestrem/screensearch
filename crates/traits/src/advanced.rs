@@ -48,6 +48,11 @@ impl AdvancedConfig {
             clamp_u32(self.capture.event_idle_threshold_ms, 1_000, 60_000);
         self.capture.event_min_interval_ms =
             clamp_u32(self.capture.event_min_interval_ms, 250, 60_000);
+        self.capture.stall_rebuild_secs = if self.capture.stall_rebuild_secs == 0 {
+            0
+        } else {
+            clamp_u32(self.capture.stall_rebuild_secs, 60, 3_600)
+        };
         self.capture.uia_latency_budget_ms =
             clamp_u32(self.capture.uia_latency_budget_ms, 20, 2_000);
         self.capture.uia_max_nodes = clamp_u32(self.capture.uia_max_nodes, 100, 20_000);
@@ -157,6 +162,9 @@ pub struct CaptureAdvanced {
     pub event_on_foreground: bool,
     /// `capture.event_on_idle` - capture when the user goes idle past the threshold.
     pub event_on_idle: bool,
+    /// `capture.stall_rebuild_secs` - stall evidence that triggers the liveness probe (and a
+    /// rebuild if the probe yields no frame, `03 §7k`); `0` disables, else 60..=3600.
+    pub stall_rebuild_secs: u32,
     /// `capture.uia_latency_budget_ms` - soft per-walk budget.
     pub uia_latency_budget_ms: u32,
     /// `capture.uia_max_nodes` - hard node cap per walk.
@@ -184,6 +192,7 @@ impl Default for CaptureAdvanced {
             event_min_interval_ms: 1_000,
             event_on_foreground: true,
             event_on_idle: false,
+            stall_rebuild_secs: 300,
             uia_latency_budget_ms: 150,
             uia_max_nodes: 4_000,
             uia_max_textpattern_calls: 64,

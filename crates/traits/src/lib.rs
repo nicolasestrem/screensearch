@@ -13,6 +13,7 @@
 //! - [`ask_ipc`] — the Ask v2 scope overrides the kernel takes (`03 §7i.4`; not wire types).
 //! - [`jobs`] — durable job-queue types (`03 §5`).
 //! - [`privacy`] — the pure excluded-apps matcher shared by `capture` + `kernel`.
+//! - [`stall`] — the pure capture-stall evidence and probe verdict (`03 §7k` trigger 4).
 
 #![forbid(unsafe_code)]
 
@@ -32,6 +33,7 @@ pub mod privacy;
 pub mod promotion;
 pub mod reports;
 pub mod sessions;
+pub mod stall;
 
 pub use advanced::*;
 pub use ask_ipc::*;
@@ -52,6 +54,7 @@ pub use privacy::is_excluded;
 pub use promotion::*;
 pub use reports::*;
 pub use sessions::*;
+pub use stall::{ProbeVerdict, StallClock, StallWatch, STALL_INPUT_FRESH_MS};
 
 /// Workspace-wide fallible result type (`03 §3`).
 ///

@@ -6,13 +6,13 @@
 //! 2. the loop task panics — the handle is cleared **first**, so `is_capturing()` never
 //!    reports a dead task;
 //! 3. the source reports a display-topology change (`CaptureCycleObserver::on_topology_change`,
-//!    raised by `crates/capture` from `WM_DISPLAYCHANGE` or `GraphicsCaptureItem.Closed`).
-//!
-//! Trigger 4 (stall) is **not wired** on this branch: trap 6 found that a healthy static
-//! screen reports `no_frame` on every monitor (the WGC pool stays empty when nothing changes),
-//! so the A159 stall rule would rebuild a healthy source every `N` seconds. The pure accounting
-//! ([`StallClock`]) is here with its tests so the maintainer's ruling can wire it; see the
-//! records for the STOP item.
+//!    raised by `crates/capture` from `WM_DISPLAYCHANGE` or `GraphicsCaptureItem.Closed`);
+//! 4. the source reports a stall (`CaptureCycleObserver::on_stall`): the stall evidence
+//!    ([`traits::StallClock`]) was met for `capture.stall_rebuild_secs` and the liveness probe
+//!    (a frame-pool recreate with a bounded wait) also yielded no frame. A healthy static screen
+//!    reports `no_frame` on every monitor too (the WGC pool stays empty when nothing changes),
+//!    so the evidence alone never rebuilds; a probe that yields a frame resets the evidence in
+//!    the source and is not a rebuild (maintainer ruling 2026-12-07 on trap 6).
 //!
 //! Failed rebuilds back off from [`REBUILD_BACKOFF_START`] doubling to [`REBUILD_BACKOFF_MAX`]
 //! and retry while intent is on. Recovery is announced once the new source has answered a
@@ -36,12 +36,11 @@ use std::time::Duration;
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
 use tokio::task::{JoinError, JoinHandle};
 use traits::{
-    AdvancedConfig, CaptureCycleObserver, CaptureCycleReport, CaptureNowRequest, CaptureSkipReason,
-    ComponentStatus, MonitorCycleOutcome, MonitorInfo, OcrProvider, Readiness, Store, Toast,
-    ToastLevel,
+    AdvancedConfig, CaptureCycleObserver, CaptureCycleReport, CaptureNowRequest, ComponentStatus,
+    MonitorInfo, OcrProvider, Readiness, Store, Toast, ToastLevel,
 };
 
-use crate::capture_health::CaptureHealthTracker;
+use crate::capture_health::{self, CaptureHealthTracker};
 use crate::capture_loop::{self, CaptureLoopExit, LoopCtx, PendingDemand};
 use crate::capture_observations::{
     CaptureInterruptionReason, CaptureObservation, CaptureObservationBuffer,
@@ -54,11 +53,9 @@ pub const REBUILD_BACKOFF_START: Duration = Duration::from_secs(2);
 pub const REBUILD_BACKOFF_MAX: Duration = Duration::from_secs(300);
 /// A rebuilt source must stay up this long before a later loss starts a new episode (an
 /// immediate rebuild, failures reset). A source that answers and then dies sooner keeps
-/// doubling the backoff, so a source that dies every cycle can never spin. Equal to the
-/// `running` window (`RUNNING_CYCLE_WINDOW_MS`).
+/// doubling the backoff, so a source that dies every cycle can never spin. Equal to the floor
+/// of the `running` window (`RUNNING_WINDOW_FLOOR_MS`).
 pub const REBUILD_STABLE_AFTER: Duration = Duration::from_secs(60);
-/// Stall evidence needs keyboard/mouse input younger than this (A159 trigger 4).
-pub const STALL_INPUT_FRESH_MS: i64 = 60_000;
 
 /// Lists the currently connected monitors (positional indices), injected by the composition
 /// root (`capture::enumerate_monitors`). Without one, the explicit-selection topology check is
@@ -112,61 +109,6 @@ pub fn topology_decision(
     }
 }
 
-/// Pure stall accounting for A159 trigger 4 (not wired; see the module docs). A cycle where
-/// every captured monitor reported `no_frame` while the session was unlocked and the user
-/// was active starts (or continues) the stall timer. A frame or `unchanged` on any monitor
-/// resets it. Gated cycles (lock, own window, excluded app), cycles while the user is idle or
-/// the session is locked, and error-only cycles neither count nor reset (trap 7).
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct StallClock {
-    since: Option<i64>,
-}
-
-impl StallClock {
-    /// Feeds one cycle observed at `now`. `input_age_ms` is the age of the last keyboard/mouse
-    /// input (`None` = unknown, treated as not active).
-    pub fn observe(
-        &mut self,
-        report: &CaptureCycleReport,
-        locked: bool,
-        input_age_ms: Option<i64>,
-        now: i64,
-    ) {
-        let delivered = report.monitors.iter().any(|m| {
-            matches!(
-                m.outcome,
-                MonitorCycleOutcome::Frame | MonitorCycleOutcome::Unchanged
-            )
-        });
-        if delivered {
-            self.since = None;
-            return;
-        }
-        let gated = report.gate.is_some_and(|g| {
-            matches!(
-                g,
-                CaptureSkipReason::Locked
-                    | CaptureSkipReason::OwnWindow
-                    | CaptureSkipReason::ExcludedApp
-            )
-        });
-        let active = !locked && input_age_ms.is_some_and(|age| age < STALL_INPUT_FRESH_MS);
-        let all_no_frame = !report.monitors.is_empty()
-            && report
-                .monitors
-                .iter()
-                .all(|m| m.outcome == MonitorCycleOutcome::NoFrame);
-        if !gated && active && all_no_frame && self.since.is_none() {
-            self.since = Some(now);
-        }
-    }
-
-    /// How long the current stall has lasted at `now`, if one is running.
-    pub fn stalled_for_ms(&self, now: i64) -> Option<i64> {
-        self.since.map(|since| (now - since).max(0))
-    }
-}
-
 /// The capture-loop handle in the kernel's slot: present ⇔ a loop task is running.
 pub(crate) struct CaptureHandle {
     pub(crate) id: u64,
@@ -211,6 +153,7 @@ enum Trigger {
     SourceShutdown,
     Panic,
     Topology,
+    Stall,
 }
 
 impl Trigger {
@@ -219,16 +162,28 @@ impl Trigger {
             Trigger::SourceShutdown => "source_shutdown",
             Trigger::Panic => "panic",
             Trigger::Topology => "topology_change",
+            Trigger::Stall => "stall",
         }
     }
 }
 
-/// Forwards one loop generation's cycle reports to health and its topology signals to the
-/// supervisor, tagged with the generation so a late signal from a replaced source is ignored.
+/// A rebuild request raised by a running source (`03 §7k` triggers 3 and 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SourceSignal {
+    Topology,
+    Stall,
+}
+
+/// The channel a source's signals reach the supervisor on, tagged with the loop generation.
+pub(crate) type SignalSender = mpsc::UnboundedSender<(u64, SourceSignal)>;
+
+/// Forwards one loop generation's cycle reports to health and its topology and stall signals
+/// to the supervisor, tagged with the generation so a late signal from a replaced source is
+/// ignored.
 struct GenerationObserver {
     id: u64,
     health: Arc<CaptureHealthTracker>,
-    topology: mpsc::UnboundedSender<u64>,
+    signals: SignalSender,
 }
 
 impl CaptureCycleObserver for GenerationObserver {
@@ -236,7 +191,10 @@ impl CaptureCycleObserver for GenerationObserver {
         self.health.on_cycle(report);
     }
     fn on_topology_change(&self) {
-        let _ = self.topology.send(self.id);
+        let _ = self.signals.send((self.id, SourceSignal::Topology));
+    }
+    fn on_stall(&self) {
+        let _ = self.signals.send((self.id, SourceSignal::Stall));
     }
 }
 
@@ -329,7 +287,7 @@ impl CaptureRuntime {
         &self,
         slot: &mut Option<CaptureHandle>,
         rebuild: bool,
-        topology: &mpsc::UnboundedSender<u64>,
+        signals: &SignalSender,
     ) -> Result<LoopRun, BuildFailure> {
         if let Some(reason) = &self.ocr_unavailable {
             let detail = format!("OCR unavailable: {reason}");
@@ -347,6 +305,7 @@ impl CaptureRuntime {
             .expect("advanced config lock poisoned")
             .clone();
         let cfg = settings::capture_config(&settings, &advanced);
+        let running_window_ms = capture_health::running_window_ms(&cfg);
 
         let enumeration = self.enumerate();
         if rebuild {
@@ -386,7 +345,7 @@ impl CaptureRuntime {
         source.set_cycle_observer(Arc::new(GenerationObserver {
             id,
             health: self.health.clone(),
-            topology: topology.clone(),
+            signals: signals.clone(),
         }));
         let (stop_tx, stop_rx) = watch::channel(false);
         let ctx = LoopCtx {
@@ -405,7 +364,8 @@ impl CaptureRuntime {
         // `worker_error` interval opened at detection (`03 §7f.2`).
         self.observe(CaptureObservation::Started);
         // Before the loop can report its first cycle, so that cycle counts for this handle.
-        self.health.handle_installed(worker_pool::now_ms());
+        self.health
+            .handle_installed(worker_pool::now_ms(), running_window_ms);
         let observations = self.observations.clone();
         let health = self.health.clone();
         let join = tokio::spawn(async move {
@@ -489,18 +449,18 @@ async fn stop_running(rt: &CaptureRuntime, run: LoopRun) -> StopOutcome {
     }
 }
 
-/// The supervisor task: owns the running loop, waits for its loss or a topology signal,
-/// rebuilds with backoff, and returns when cancelled (a user stop).
+/// The supervisor task: owns the running loop, waits for its loss or a topology or stall
+/// signal, rebuilds with backoff, and returns when cancelled (a user stop).
 pub(crate) async fn supervise(
     rt: Arc<CaptureRuntime>,
     mut run: LoopRun,
-    mut topology_rx: mpsc::UnboundedReceiver<u64>,
-    topology_tx: mpsc::UnboundedSender<u64>,
+    mut signal_rx: mpsc::UnboundedReceiver<(u64, SourceSignal)>,
+    signal_tx: SignalSender,
     mut cancel: watch::Receiver<bool>,
 ) -> StopOutcome {
     let mut episode: Option<Episode> = None;
     loop {
-        // ---- a loop is running: wait for its end, a topology change, recovery or a stop ----
+        // ---- a loop is running: wait for its end, a source signal, recovery or a stop ----
         let trigger = loop {
             let answered = rt.health.answered_notified();
             tokio::pin!(answered);
@@ -527,7 +487,7 @@ pub(crate) async fn supervise(
                         break Trigger::SourceShutdown;
                     }
                 },
-                Some(id) = topology_rx.recv() => {
+                Some((id, signal)) = signal_rx.recv() => {
                     if id != run.id {
                         continue; // a late signal from a replaced source
                     }
@@ -535,7 +495,10 @@ pub(crate) async fn supervise(
                         let _ = handle.stop.send(true);
                     }
                     let _ = (&mut run.join).await;
-                    break Trigger::Topology;
+                    break match signal {
+                        SourceSignal::Topology => Trigger::Topology,
+                        SourceSignal::Stall => Trigger::Stall,
+                    };
                 }
                 _ = &mut answered, if awaiting_answer => continue,
             }
@@ -544,9 +507,21 @@ pub(crate) async fn supervise(
         // ---- detection: clear the slot first, then record and rebuild ----
         // A topology change on a source that answered is not a failure of that source: the
         // 2 s debounce already bounds the rate, so it never extends a backoff (one debounced
-        // rebuild per change, `03 §7k`).
+        // rebuild per change, `03 §7k`). A stall always outlasts `REBUILD_STABLE_AFTER`
+        // (`capture.stall_rebuild_secs` >= 60 s), so it starts a new episode only if this
+        // source ever got a frame from WGC; a rebuilt source that answers cycles but never
+        // delivers a frame keeps backing off inside one episode (one toast).
         let stable = rt.health.answered_since_install()
-            && (trigger == Trigger::Topology || run.installed_at.elapsed() >= REBUILD_STABLE_AFTER);
+            && match trigger {
+                Trigger::Topology => true,
+                Trigger::Stall => {
+                    rt.health.delivered_since_install()
+                        && run.installed_at.elapsed() >= REBUILD_STABLE_AFTER
+                }
+                Trigger::SourceShutdown | Trigger::Panic => {
+                    run.installed_at.elapsed() >= REBUILD_STABLE_AFTER
+                }
+            };
         let _ = rt.clear_slot(run.id).await;
         rt.health.handle_lost();
         rt.health.set_recovering(true);
@@ -602,7 +577,7 @@ pub(crate) async fn supervise(
                 tokio::select! {
                     biased;
                     _ = cancel.changed() => return StopOutcome::default(),
-                    built = rt.build_and_install(&mut guard, true, &topology_tx) => built,
+                    built = rt.build_and_install(&mut guard, true, &signal_tx) => built,
                 }
             };
             match built {
@@ -638,7 +613,6 @@ pub(crate) async fn supervise(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use traits::MonitorCycle;
 
     fn info(index: u32) -> MonitorInfo {
         MonitorInfo {
@@ -647,24 +621,6 @@ mod tests {
             width: 10,
             height: 10,
             is_primary: index == 0,
-        }
-    }
-
-    fn report(
-        gate: Option<CaptureSkipReason>,
-        outcomes: &[MonitorCycleOutcome],
-    ) -> CaptureCycleReport {
-        CaptureCycleReport {
-            at_ms: 0,
-            gate,
-            monitors: outcomes
-                .iter()
-                .enumerate()
-                .map(|(i, &outcome)| MonitorCycle {
-                    index: i as u32,
-                    outcome,
-                })
-                .collect(),
         }
     }
 
@@ -709,89 +665,5 @@ mod tests {
             TopologyDecision::Capture,
             "no previous count known: only the missing-index rule applies"
         );
-    }
-
-    const ACTIVE: Option<i64> = Some(1_000);
-
-    #[test]
-    fn stall_starts_on_all_no_frame_while_active() {
-        let mut clock = StallClock::default();
-        let all_empty = report(
-            None,
-            &[MonitorCycleOutcome::NoFrame, MonitorCycleOutcome::NoFrame],
-        );
-        clock.observe(&all_empty, false, ACTIVE, 10_000);
-        clock.observe(&all_empty, false, ACTIVE, 20_000);
-        assert_eq!(clock.stalled_for_ms(310_000), Some(300_000));
-    }
-
-    #[test]
-    fn frame_or_unchanged_resets_the_stall_timer() {
-        for delivered in [MonitorCycleOutcome::Frame, MonitorCycleOutcome::Unchanged] {
-            let mut clock = StallClock::default();
-            clock.observe(
-                &report(None, &[MonitorCycleOutcome::NoFrame]),
-                false,
-                ACTIVE,
-                0,
-            );
-            assert!(clock.stalled_for_ms(1).is_some());
-            clock.observe(
-                &report(None, &[MonitorCycleOutcome::NoFrame, delivered]),
-                false,
-                ACTIVE,
-                5,
-            );
-            assert_eq!(clock.stalled_for_ms(10), None, "{delivered:?} resets");
-        }
-    }
-
-    #[test]
-    fn gated_or_idle_cycles_neither_count_nor_reset() {
-        let no_frame = report(None, &[MonitorCycleOutcome::NoFrame]);
-        // Neither start a stall...
-        let mut clock = StallClock::default();
-        for gate in [
-            CaptureSkipReason::Locked,
-            CaptureSkipReason::OwnWindow,
-            CaptureSkipReason::ExcludedApp,
-        ] {
-            clock.observe(&report(Some(gate), &[]), false, ACTIVE, 0);
-        }
-        clock.observe(&no_frame, true, ACTIVE, 0); // locked
-        clock.observe(&no_frame, false, Some(STALL_INPUT_FRESH_MS), 0); // idle
-        clock.observe(&no_frame, false, None, 0); // input age unknown
-        clock.observe(
-            &report(
-                None,
-                &[MonitorCycleOutcome::NoFrame, MonitorCycleOutcome::OwnWindow],
-            ),
-            false,
-            ACTIVE,
-            0,
-        );
-        clock.observe(
-            &report(None, &[MonitorCycleOutcome::Error]),
-            false,
-            ACTIVE,
-            0,
-        );
-        assert_eq!(clock.stalled_for_ms(1_000), None);
-        // ...nor reset one that is running.
-        clock.observe(&no_frame, false, ACTIVE, 100);
-        clock.observe(
-            &report(Some(CaptureSkipReason::Locked), &[]),
-            false,
-            ACTIVE,
-            200,
-        );
-        clock.observe(&no_frame, false, Some(STALL_INPUT_FRESH_MS * 2), 300);
-        clock.observe(
-            &report(None, &[MonitorCycleOutcome::Error]),
-            false,
-            ACTIVE,
-            400,
-        );
-        assert_eq!(clock.stalled_for_ms(1_100), Some(1_000));
     }
 }

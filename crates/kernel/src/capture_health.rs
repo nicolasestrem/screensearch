@@ -19,9 +19,9 @@ use std::time::Duration;
 
 use tokio::task::JoinHandle;
 use traits::{
-    CaptureCycleObserver, CaptureCycleReport, CaptureHealth, CaptureHealthState, CaptureSkipReason,
-    CaptureWindowCounts, DiskHealth, DiskProbe, HealthStatus, HealthStoreRead, MonitorCycleOutcome,
-    QueueDepth, SkipCount, Store,
+    CaptureConfig, CaptureCycleObserver, CaptureCycleReport, CaptureHealth, CaptureHealthState,
+    CaptureSkipReason, CaptureWindowCounts, DiskHealth, DiskProbe, HealthStatus, HealthStoreRead,
+    MonitorCycleOutcome, QueueDepth, SkipCount, Store,
 };
 
 use crate::worker_pool::now_ms;
@@ -30,10 +30,24 @@ use crate::worker_pool::now_ms;
 /// A fixed constant, not a setting (A158 decision b).
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(60);
 
-/// `running` = the source answered a cycle within this window (`03 §7f.6`). Literal A158
-/// value; a legal `capture.interval_ms` / `capture.event_fallback_interval_ms` above it reads
-/// `error` on a healthy machine (STOP item recorded for the maintainer, trap 4).
-pub const RUNNING_CYCLE_WINDOW_MS: i64 = 60_000;
+/// Floor of the `running` window (`03 §7f.6`): `running` = the source answered a cycle within
+/// `max(60 s, 2 × the effective capture interval)` ([`running_window_ms`]).
+pub const RUNNING_WINDOW_FLOOR_MS: i64 = 60_000;
+
+/// The `running` window for a source built from `cfg` (`03 §7f.6`, maintainer ruling
+/// 2026-12-07 on trap 4): `max(60 s, 2 × the effective capture interval)`. The effective
+/// interval is the one that bounds the gap between two cycles in the active mode: in event
+/// mode the source waits for a trigger or the `capture.event_fallback_interval_ms` fallback
+/// (the timer `capture.interval_ms` is not used there); in timer mode it sleeps
+/// `capture.interval_ms` between cycles.
+pub fn running_window_ms(cfg: &CaptureConfig) -> i64 {
+    let effective = if cfg.event_driven_enabled {
+        cfg.event_fallback_interval_ms
+    } else {
+        cfg.interval_ms
+    };
+    RUNNING_WINDOW_FLOOR_MS.max(2 * i64::from(effective))
+}
 
 /// Upper bound on one snapshot refresh. A refresh that has not finished by then counts as
 /// failed (the previous snapshot is kept); it stays tracked so the next tick never stacks a
@@ -101,6 +115,8 @@ pub struct CaptureHealthTracker {
     /// The supervisor is between a detected loss and a successful rebuild (`03 §7k`).
     recovering: AtomicBool,
     handle_started_at: AtomicI64,
+    /// The installed source's `running` window ([`running_window_ms`]).
+    running_window_ms: AtomicI64,
     last_cycle_at: AtomicI64,
     last_frame_at: AtomicI64,
     rebuilds_total: AtomicU64,
@@ -108,6 +124,9 @@ pub struct CaptureHealthTracker {
     /// evidence that a rebuild succeeded, `03 §7k`).
     answered: AtomicBool,
     answered_notify: tokio::sync::Notify,
+    /// The installed handle's source got a frame from WGC (`Frame` or `Unchanged` on some
+    /// monitor): a stall-triggered loss after that is a new episode, not a failed attempt.
+    delivered: AtomicBool,
     current: WindowCounters,
     /// Monotonic start of the window being filled (a wall-clock jump cannot distort it).
     window_started_at: Mutex<tokio::time::Instant>,
@@ -123,11 +142,13 @@ impl CaptureHealthTracker {
             handle_present: AtomicBool::new(false),
             recovering: AtomicBool::new(false),
             handle_started_at: AtomicI64::new(NONE_MS),
+            running_window_ms: AtomicI64::new(RUNNING_WINDOW_FLOOR_MS),
             last_cycle_at: AtomicI64::new(NONE_MS),
             last_frame_at: AtomicI64::new(NONE_MS),
             rebuilds_total: AtomicU64::new(0),
             answered: AtomicBool::new(false),
             answered_notify: tokio::sync::Notify::new(),
+            delivered: AtomicBool::new(false),
             current: WindowCounters::default(),
             window_started_at: Mutex::new(tokio::time::Instant::now()),
             last_window: Mutex::new(None),
@@ -138,10 +159,14 @@ impl CaptureHealthTracker {
 
     // ---- controller transitions (kernel) ----
 
-    /// A capture loop handle was installed at `now` (initial start or a rebuild).
-    pub(crate) fn handle_installed(&self, now: i64) {
+    /// A capture loop handle was installed at `now` (initial start or a rebuild), for a source
+    /// whose `running` window is `running_window_ms` ([`running_window_ms`]).
+    pub(crate) fn handle_installed(&self, now: i64, running_window_ms: i64) {
         self.handle_started_at.store(now, Ordering::Relaxed);
+        self.running_window_ms
+            .store(running_window_ms, Ordering::Relaxed);
         self.answered.store(false, Ordering::SeqCst);
+        self.delivered.store(false, Ordering::Relaxed);
         self.intent.store(true, Ordering::Relaxed);
         self.handle_present.store(true, Ordering::Relaxed);
         self.recovering.store(false, Ordering::Relaxed);
@@ -172,6 +197,11 @@ impl CaptureHealthTracker {
     /// Whether the installed handle's source has answered since it was installed.
     pub(crate) fn answered_since_install(&self) -> bool {
         self.answered.load(Ordering::SeqCst)
+    }
+
+    /// Whether the installed handle's source got a frame from WGC since it was installed.
+    pub(crate) fn delivered_since_install(&self) -> bool {
+        self.delivered.load(Ordering::Relaxed)
     }
 
     /// Resolves after the next first-answer signal (a stale wake-up is possible; re-check
@@ -263,6 +293,7 @@ impl CaptureHealthTracker {
             self.recovering.load(Ordering::Relaxed),
             load_opt(&self.last_cycle_at),
             load_opt(&self.handle_started_at),
+            self.running_window_ms.load(Ordering::Relaxed),
             now,
         )
     }
@@ -362,6 +393,12 @@ impl CaptureCycleObserver for CaptureHealthTracker {
             self.record_skip(gate);
         }
         for monitor in &report.monitors {
+            if matches!(
+                monitor.outcome,
+                MonitorCycleOutcome::Frame | MonitorCycleOutcome::Unchanged
+            ) {
+                self.delivered.store(true, Ordering::Relaxed);
+            }
             let reason = match monitor.outcome {
                 MonitorCycleOutcome::Frame => continue,
                 MonitorCycleOutcome::Unchanged => CaptureSkipReason::Unchanged,
@@ -374,13 +411,15 @@ impl CaptureCycleObserver for CaptureHealthTracker {
     }
 }
 
-/// The `03 §7f.6` state rule, pure so the boundaries are unit-tested.
+/// The `03 §7f.6` state rule, pure so the boundaries are unit-tested. `running_window_ms` is
+/// the installed source's [`running_window_ms`].
 pub(crate) fn capture_state(
     intent: bool,
     handle_present: bool,
     recovering: bool,
     last_cycle_at: Option<i64>,
     handle_started_at: Option<i64>,
+    running_window_ms: i64,
     now: i64,
 ) -> CaptureHealthState {
     if !intent {
@@ -401,7 +440,7 @@ pub(crate) fn capture_state(
         return CaptureHealthState::Starting;
     }
     match last_cycle_at {
-        Some(cycle) if now - cycle <= RUNNING_CYCLE_WINDOW_MS => CaptureHealthState::Running,
+        Some(cycle) if now - cycle <= running_window_ms => CaptureHealthState::Running,
         _ => CaptureHealthState::Error,
     }
 }
@@ -712,68 +751,96 @@ mod tests {
             .expect("tick returns while the store is wedged");
     }
 
+    /// The capture config the composition root derives from default settings.
+    fn default_config() -> CaptureConfig {
+        crate::settings::capture_config(&Settings::default(), &traits::AdvancedConfig::default())
+    }
+
+    fn running_at(window_ms: i64, cycle_age_ms: i64) -> CaptureHealthState {
+        let started = 1_000_000;
+        let cycle = started + 10;
+        capture_state(
+            true,
+            true,
+            false,
+            Some(cycle),
+            Some(started),
+            window_ms,
+            cycle + cycle_age_ms,
+        )
+    }
+
     #[test]
     fn health_state_is_running_across_the_longest_default_cycle_gap() {
         // The longest gap between two cycles under default settings: the timer interval in
         // timer mode, the static-screen fallback in event mode.
-        let longest = i64::from(
-            Settings::default()
-                .capture_interval_ms
-                .max(CaptureAdvanced::default().event_fallback_interval_ms),
-        );
-        let started = 1_000_000;
-        let cycle = started + 10;
-        assert_eq!(
-            capture_state(
-                true,
-                true,
-                false,
-                Some(cycle),
-                Some(started),
-                cycle + longest
-            ),
-            CaptureHealthState::Running
-        );
-        // Just past the documented window the source no longer counts as answering.
-        assert_eq!(
-            capture_state(
-                true,
-                true,
-                false,
-                Some(cycle),
-                Some(started),
-                cycle + RUNNING_CYCLE_WINDOW_MS + 1
-            ),
-            CaptureHealthState::Error
-        );
+        let timer = default_config();
+        let mut event = default_config();
+        event.event_driven_enabled = true;
+        for cfg in [timer, event] {
+            let window = running_window_ms(&cfg);
+            let gap = i64::from(if cfg.event_driven_enabled {
+                CaptureAdvanced::default().event_fallback_interval_ms
+            } else {
+                Settings::default().capture_interval_ms
+            });
+            assert_eq!(running_at(window, gap), CaptureHealthState::Running);
+            // Short default intervals keep the 60 s floor; just past it reads `error`.
+            assert_eq!(window, RUNNING_WINDOW_FLOOR_MS);
+            assert_eq!(running_at(window, window + 1), CaptureHealthState::Error);
+        }
+    }
+
+    #[test]
+    fn a_long_capture_interval_widens_the_running_window() {
+        // Maintainer ruling on trap 4: a 120 s interval with a cycle 100 s ago reads
+        // `running`; with a cycle 250 s ago it does not.
+        let mut timer = default_config();
+        timer.interval_ms = 120_000;
+        let mut event = default_config();
+        event.event_driven_enabled = true;
+        event.event_fallback_interval_ms = 120_000;
+        // Event mode paces by the fallback, not the (short) timer interval.
+        event.interval_ms = 3_000;
+        for cfg in [timer, event] {
+            let window = running_window_ms(&cfg);
+            assert_eq!(window, 2 * 120_000);
+            assert_eq!(running_at(window, 100_000), CaptureHealthState::Running);
+            assert_eq!(running_at(window, 250_000), CaptureHealthState::Error);
+        }
+        // In timer mode the event fallback does not widen the window.
+        let mut timer_only = default_config();
+        timer_only.event_fallback_interval_ms = 600_000;
+        assert_eq!(running_window_ms(&timer_only), RUNNING_WINDOW_FLOOR_MS);
     }
 
     #[test]
     fn state_rule_covers_every_member() {
         let now = 5_000_000;
+        let w = RUNNING_WINDOW_FLOOR_MS;
         assert_eq!(
-            capture_state(false, false, false, None, None, now),
+            capture_state(false, false, false, None, None, w, now),
             CaptureHealthState::Off
         );
         assert_eq!(
-            capture_state(true, true, false, None, Some(now - 5), now),
+            capture_state(true, true, false, None, Some(now - 5), w, now),
             CaptureHealthState::Starting
         );
         // A cycle from a previous handle does not count for the new one.
         assert_eq!(
-            capture_state(true, true, false, Some(now - 10), Some(now - 5), now),
+            capture_state(true, true, false, Some(now - 10), Some(now - 5), w, now),
             CaptureHealthState::Starting
         );
         assert_eq!(
-            capture_state(true, true, false, Some(now - 1), Some(now - 5), now),
+            capture_state(true, true, false, Some(now - 1), Some(now - 5), w, now),
             CaptureHealthState::Running
         );
         assert_eq!(
-            capture_state(true, false, true, Some(now - 1), Some(now - 5), now),
+            capture_state(true, false, true, Some(now - 1), Some(now - 5), w, now),
             CaptureHealthState::Recovering
         );
         assert_eq!(
-            capture_state(true, false, false, Some(now - 1), Some(now - 5), now),
+            capture_state(true, false, false, Some(now - 1), Some(now - 5), w, now),
             CaptureHealthState::Error
         );
     }

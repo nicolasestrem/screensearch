@@ -261,6 +261,9 @@ pub trait CaptureCycleObserver: Send + Sync {
     fn on_cycle(&self, report: &CaptureCycleReport);
     /// The display topology changed (debounced) or a captured monitor's capture item closed.
     fn on_topology_change(&self) {}
+    /// Stall evidence was met and the liveness probe (a frame-pool recreate with a bounded
+    /// wait) also yielded no frame: rebuild the source (`03 §7k` trigger 4).
+    fn on_stall(&self) {}
 }
 
 /// Free-space probe for the app-data volume (Win32 lives in the composition root; the kernel

@@ -243,6 +243,7 @@ pub fn capture_config(s: &Settings, advanced: &AdvancedConfig) -> CaptureConfig 
         event_min_interval_ms: advanced.capture.event_min_interval_ms,
         event_idle_threshold_ms: advanced.capture.event_idle_threshold_ms,
         event_fallback_interval_ms: advanced.capture.event_fallback_interval_ms,
+        stall_rebuild_secs: advanced.capture.stall_rebuild_secs,
     }
 }
 
@@ -414,6 +415,7 @@ pub fn load_advanced_config_with_provenance(data_dir: &Path) -> AdvancedConfigLo
         event_min_interval_ms => "event_min_interval_ms",
         event_on_foreground => "event_on_foreground",
         event_on_idle => "event_on_idle",
+        stall_rebuild_secs => "stall_rebuild_secs",
         uia_latency_budget_ms => "uia_latency_budget_ms",
         uia_max_nodes => "uia_max_nodes",
         uia_max_textpattern_calls => "uia_max_textpattern_calls",

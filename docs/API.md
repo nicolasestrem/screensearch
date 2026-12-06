@@ -215,8 +215,10 @@ order: `embed_text`, `vision_tag`, `graph_extract`, `graph_normalize`, `graph_cl
   inference, so it still answers when the database is busy.
 - **`capturing`** means a capture controller exists: intent, never proof that frames are stored.
 - **`capture.state`**: `off` (no intent), `starting` (started, no cycle answered yet),
-  `running` (the source answered a cycle within 60 s), `recovering` (the capture supervisor is
-  rebuilding the source), `error` (intent on, neither running nor recovering).
+  `running` (the source answered a cycle within 60 s, or within twice the capture interval
+  when that is longer: `capture.interval_ms` in timer mode,
+  `capture.event_fallback_interval_ms` in event-driven mode), `recovering` (the capture
+  supervisor is rebuilding the source), `error` (intent on, neither running nor recovering).
 - **`capture.window`** counts the last complete 60 s heartbeat window (`window_secs` is `0`
   until the first window completes). Every skip reason is always listed, zeros included. Counts
   are per process and reset when the app restarts.
