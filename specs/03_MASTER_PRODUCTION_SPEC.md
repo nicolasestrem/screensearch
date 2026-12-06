@@ -379,7 +379,7 @@ CREATE INDEX idx_artifacts_frame ON session_artifacts(frame_id);
 -- durable job queue (the heart of enrich-deferred) — see §5
 CREATE TABLE jobs (
   id           INTEGER PRIMARY KEY,
-  kind         TEXT NOT NULL,               -- 'embed_text' | 'vision_tag' | 'graph_extract' | 'graph_normalize' | 'graph_cluster' | 'graph_backfill' | 'session_embed' | 'insight_generate' (0.3.0 PR4 removed 'embed_image'; the eight values are exactly the `JobKind` variants, crates/traits/src/jobs.rs). No CHECK — matches schema.rs; a value CHECK is optional hardening tracked in 07 #82.
+  kind         TEXT NOT NULL,               -- 'embed_text' | 'vision_tag' | 'graph_extract' | 'graph_normalize' | 'graph_cluster' | 'graph_backfill' | 'session_embed' | 'insight_generate' | 'session_summarize' (0.3.0 PR4 removed 'embed_image'; the nine values are exactly the `JobKind` variants, crates/traits/src/jobs.rs). No CHECK — matches schema.rs; a value CHECK is optional hardening tracked in 07 #82.
   frame_id     INTEGER REFERENCES frames(id) ON DELETE CASCADE,
   state        TEXT NOT NULL DEFAULT 'pending', -- pending|running|done|failed|dead
   priority     INTEGER NOT NULL DEFAULT 0,  -- higher first
@@ -1099,8 +1099,8 @@ Explicitly best-effort: when markers don't match, the session simply has **no** 
 schema (`§4 text_spans`) and `TextRole` enum are **untouched**. `'transcript'` and `'note'` artifact
 kinds are reserved (D14 / future) — made concrete by the schema, not built this arc.
 
-**Lazy intelligence (D3).** Session creation is pure heuristic — zero model calls. Intelligence is
-generated **on demand**:
+**Lazy and background intelligence (D3, amended 2026-12, `06` #162).** Session creation is pure
+heuristic — zero model calls. Intelligence is generated **on demand**:
 - **Title / summary** generate on first request **from the in-app IPC path** and **cache** on the row
   (`sessions.title` / `summary`, with `summary_model` recording provenance); subsequent reads are
   served from the cache. The read-only API/MCP surface (`§7c`, D12) **never** triggers generation — it
@@ -1109,6 +1109,31 @@ generated **on demand**:
   **report engine (`§8b`)** scoped to the session's time range and frames, generated per request like
   any report (with the same honest footer reports already carry). Context stays pinned at **8192** —
   the recap uses the shipped map-reduce, not a bigger window.
+- **Background summaries.** A kernel producer enqueues `session_summarize` jobs for **frozen** sessions
+  (`sessions.frozen = 1`) whose `title`, `summary` or `summary_model` is NULL, newest `ended_at` first,
+  `SUMMARY_BATCH = 4` sessions per job and one job per producer tick. It enqueues only when all of these
+  hold: an answer provider is attached; the platform reports the user idle for at least
+  `SUMMARY_IDLE_MS = 300_000`; the enrichment throttle is at level 0 (the claim-kind gate, as for
+  `graph_*`); no `vision_tag` job is pending or running (one sidecar process serves both lanes, `§6`, so
+  summaries never interleave with a vision drain); and no relief cooldown is active (A161), so a summary
+  job cannot reload the model right after relief released it.
+- **Execution-time exclusion with vision.** The enqueue-time checks above only keep the producer quiet;
+  the worker pool's claim gate (`worker_pool.rs` claim kinds, where the throttle gate already lives)
+  enforces the ordering when jobs run, because workers claim independently and `vision_scheduler`
+  (timer, idle) and on-demand requests enqueue `vision_tag` at any time. A `session_summarize` job is
+  claimable only while no `vision_tag` job is pending or running. A `vision_tag` job is not claimable
+  while a `session_summarize` job is running; it waits for that one job (bounded: `SUMMARY_BATCH`
+  sessions, each bounded by the generator's token cap and retry), and then claims before any further
+  summary. So vision arriving after a summary was enqueued, or while one runs, costs at most one model
+  swap after the summary, never an interleaving. At most one `session_summarize` runs at a time. The job
+  calls the same generator as the in-app path, with the same validation, single retry and
+  `summary_model` provenance. A session that fails terminally is skipped for the rest of the process run
+  (a kernel-local set, no schema). Unfrozen sessions are summarized only on request, because their
+  boundaries can still change. Session creation still makes zero model calls.
+- The read-only API/MCP rule is unchanged: a GET never generates. It now more often returns a cached
+  value.
+- Background summaries are silent (D11): no notification, badge or event beyond the existing
+  `sessions_changed`.
 
 **Non-shaming (D11).** Session surfaces are truthful, on-demand, and neutral: **no** session
 notifications, **no** "you spent N hours in X" nudges, **no** streaks or scores. `confidence` is
@@ -1635,7 +1660,8 @@ pass), `graph_cluster` (threads + overrides), `graph_backfill` (the resumable hi
 on the capture hot path:** capture, OCR and storage never wait on a graph job, and a throttled graph
 job degrades to "the graph is behind", never to a capture stall. Failure logs and degrades; it never
 blocks capture, search or Ask. The job-kind registry gains these four values in **one** edit (P5
-owns it; P6's `session_embed` and P8's `insight_generate` are added beside them).
+owns it; P6's `session_embed` and P8's `insight_generate` are added beside them, and the 2026-12
+background `session_summarize` (`§7e`, `06` #162) beside `session_embed`).
 
 ## 7i. Ask v2 contract (0.4.5)
 

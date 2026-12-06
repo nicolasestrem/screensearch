@@ -696,6 +696,14 @@ pub trait Store: Send + Sync {
         Ok(false)
     }
 
+    /// Ids of **frozen** sessions whose `title`, `summary` or `summary_model` is still NULL,
+    /// newest `ended_at` first (ties by id, newest first), bounded by `limit`: the background
+    /// summary producer's candidates (`03 §7e`, amended 2026-12, `06` #162). Unfrozen sessions
+    /// are never returned; their boundaries can still change. Default returns nothing.
+    async fn session_summary_candidates(&self, _limit: u32) -> Result<Vec<i64>> {
+        Ok(Vec::new())
+    }
+
     /// Injects (or replaces) the query-embedding provider that lights up the vector
     /// arm of [`Self::hybrid_search`]. Set once the model has finished loading off
     /// the launch thread (`03 §5`). Default is a no-op for stores that never embed.

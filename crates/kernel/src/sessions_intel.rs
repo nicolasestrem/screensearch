@@ -1,11 +1,52 @@
-//! Lazy in-app session title/summary generation (D3). API/MCP reads never call this module.
+//! Session title/summary generation (D3): the in-app request path and, since 2026-12
+//! (`03 §7e`, `06` #162), the kernel's background `session_summarize` job. API/MCP reads never
+//! call this module.
 
+use std::fmt;
 use std::sync::Arc;
 
 use traits::{AnswerOpts, AnswerProvider, RetrievedChunk, Session, Store};
 
 const MAX_CONTEXT_FRAMES: usize = 24;
 const MIN_USEFUL_SUMMARY_CHARS: usize = 32;
+
+/// A generation failure that retrying in this process run cannot cure: the session is gone,
+/// has no filtered content to summarize, or the model's answer was rejected twice. The
+/// background job puts such a session in its per-run skip set (`03 §7e`, `06` #162); any
+/// other error (a sidecar or store failure) is transient and the job retries. The `Display`
+/// text is the message the in-app path has always returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionSummaryTerminal {
+    NotFound(i64),
+    NoContent(i64),
+    RejectedTwice(i64),
+    Disappeared(i64, &'static str),
+}
+
+impl fmt::Display for SessionSummaryTerminal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(id) => write!(f, "session {id} not found"),
+            Self::NoContent(id) => {
+                write!(f, "session {id} has no filtered content_text to summarize")
+            }
+            Self::RejectedTwice(id) => {
+                write!(
+                    f,
+                    "session {id} summary was rejected twice; cache left empty"
+                )
+            }
+            Self::Disappeared(id, when) => write!(f, "session {id} disappeared {when}"),
+        }
+    }
+}
+
+impl std::error::Error for SessionSummaryTerminal {}
+
+/// Whether `error` from [`generate_session_title_summary`] is a [`SessionSummaryTerminal`].
+pub fn is_terminal_summary_failure(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<SessionSummaryTerminal>().is_some()
+}
 
 /// Generates and validates a title + summary in at most two `summarize` calls, then
 /// caches both with model provenance. A fully cached row performs no model call.
@@ -17,7 +58,7 @@ pub async fn generate_session_title_summary(
     let mut current = store
         .get_session(session_id)
         .await?
-        .ok_or_else(|| anyhow::anyhow!("session {session_id} not found"))?;
+        .ok_or(SessionSummaryTerminal::NotFound(session_id))?;
     let rejected_cached_summary = current
         .summary
         .as_deref()
@@ -29,9 +70,11 @@ pub async fn generate_session_title_summary(
             "invalid cached session summary rejected; clearing cache before regeneration"
         );
         if !store.clear_session_title_summary(session_id).await? {
-            anyhow::bail!(
-                "session {session_id} disappeared before its invalid summary cache could be cleared"
-            );
+            return Err(SessionSummaryTerminal::Disappeared(
+                session_id,
+                "before its invalid summary cache could be cleared",
+            )
+            .into());
         }
         current.title = None;
         current.summary = None;
@@ -47,7 +90,7 @@ pub async fn generate_session_title_summary(
     let sampled_ids = evenly_sample_ids(&frames, MAX_CONTEXT_FRAMES);
     let contents = store.content_texts_for_frames(&sampled_ids).await?;
     if contents.is_empty() {
-        anyhow::bail!("session {session_id} has no filtered content_text to summarize");
+        return Err(SessionSummaryTerminal::NoContent(session_id).into());
     }
     let context: Vec<RetrievedChunk> = contents
         .into_iter()
@@ -89,7 +132,7 @@ pub async fn generate_session_title_summary(
                 summary_len = rejected_summary_len,
                 "session summary generation rejected twice; leaving cache empty"
             );
-            anyhow::bail!("session {session_id} summary was rejected twice; cache left empty");
+            return Err(SessionSummaryTerminal::RejectedTwice(session_id).into());
         }
         attempt += 1;
     };
@@ -101,12 +144,15 @@ pub async fn generate_session_title_summary(
         .set_session_title_summary(session_id, &title, &summary, &model)
         .await?
     {
-        anyhow::bail!("session {session_id} disappeared before its summary could be cached");
+        return Err(SessionSummaryTerminal::Disappeared(
+            session_id,
+            "before its summary could be cached",
+        )
+        .into());
     }
-    store
-        .get_session(session_id)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("session {session_id} disappeared after summary cache"))
+    store.get_session(session_id).await?.ok_or_else(|| {
+        SessionSummaryTerminal::Disappeared(session_id, "after summary cache").into()
+    })
 }
 
 fn evenly_sample_ids(frames: &[traits::SegmenterFrame], limit: usize) -> Vec<i64> {
@@ -184,6 +230,33 @@ mod tests {
         assert_eq!(sampled.len(), 24);
         assert_eq!(sampled.first(), Some(&1));
         assert_eq!(sampled.last(), Some(&100));
+    }
+
+    #[test]
+    fn terminal_failures_keep_the_in_app_messages() {
+        let cases = [
+            (SessionSummaryTerminal::NotFound(7), "session 7 not found"),
+            (
+                SessionSummaryTerminal::NoContent(7),
+                "session 7 has no filtered content_text to summarize",
+            ),
+            (
+                SessionSummaryTerminal::RejectedTwice(7),
+                "session 7 summary was rejected twice; cache left empty",
+            ),
+            (
+                SessionSummaryTerminal::Disappeared(7, "before its summary could be cached"),
+                "session 7 disappeared before its summary could be cached",
+            ),
+        ];
+        for (terminal, message) in cases {
+            let error: anyhow::Error = terminal.into();
+            assert_eq!(error.to_string(), message);
+            assert!(is_terminal_summary_failure(&error));
+        }
+        assert!(!is_terminal_summary_failure(&anyhow::anyhow!(
+            "sidecar down"
+        )));
     }
 
     #[test]

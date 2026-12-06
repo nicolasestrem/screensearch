@@ -224,7 +224,8 @@ ask within it.
 
 `get_session` fills in the detail between the two: pass `include_summary: true` to read a
 cached recap (it returns one only if the app already generated it, and never triggers
-generation itself).
+generation itself). Since 2026-12 the app also summarizes frozen sessions in the background
+while the machine is idle (`03 §7e`), so a cached summary is more often there.
 
 ## Protocol notes
 

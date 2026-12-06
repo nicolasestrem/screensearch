@@ -42,6 +42,7 @@ pub mod memory_schedule;
 pub mod report_service;
 pub mod reports;
 pub mod resume;
+mod session_summaries;
 mod session_vectors;
 pub mod sessions_intel;
 mod sessions_scheduler;
@@ -747,6 +748,13 @@ pub struct Kernel {
     /// `insight_generate` job per idle tick and regenerates every typed statement from the
     /// history the store already holds. Never on the capture path.
     insight_scheduler: Mutex<Option<insights::SchedulerHandle>>,
+    /// The background session-summary producer (`03 §7e`, amended 2026-12, `06` #162). It
+    /// enqueues one bounded `session_summarize` job per idle tick for frozen sessions without
+    /// a summary; it starts with inference because the job needs the answer provider.
+    session_summary_scheduler: Mutex<Option<session_summaries::SchedulerHandle>>,
+    /// Sessions whose background summary failed terminally this process run, shared by the
+    /// summary producer and the worker pool's job handler (U8.e: no schema records it).
+    session_summary_skip: session_summaries::SkipSet,
     /// Sessions whose graph links may be missing or stale after a session-ownership change.
     /// The sessions scheduler writes it, the graph scheduler drains it in bounded batches
     /// (`crate::graph_reconcile`); process-local memory, never a setting or table.
@@ -885,6 +893,8 @@ impl Kernel {
             graph_scheduler: Mutex::new(None),
             session_embed_scheduler: Mutex::new(None),
             insight_scheduler: Mutex::new(None),
+            session_summary_scheduler: Mutex::new(None),
+            session_summary_skip: session_summaries::new_skip_set(),
             dirty_sessions: graph_reconcile::new_dirty_sessions(),
             graph_enabled: Arc::new(AtomicBool::new(false)),
             graph_ready: Arc::new(AtomicBool::new(false)),
@@ -1306,6 +1316,9 @@ impl Kernel {
             concurrency: advanced.enrich.worker_concurrency.max(1) as usize,
             throttle_level: self.throttle_level.clone(),
             relief_cooldown_until_ms: self.relief_cooldown_until_ms.clone(),
+            claim_lock: Arc::new(tokio::sync::Mutex::new(())),
+            summary_running: Arc::new(AtomicBool::new(false)),
+            summary_skip: self.session_summary_skip.clone(),
             embed_text_floor: {
                 // Seed the shared floor from settings; the governor keeps it current per tick.
                 self.throttle_embed_text_floor.store(
@@ -1372,7 +1385,37 @@ impl Kernel {
         }
         self.start_workers().await;
         self.start_vision_scheduler(idle, backfill).await;
+        self.start_session_summary_scheduler().await;
         tracing::info!("inference providers attached");
+    }
+
+    /// Starts the background session-summary producer (idempotent, `03 §7e`, `06` #162). It
+    /// reads the answer slot, the platform idle slot, the throttle level and the relief
+    /// cooldown on every tick, so starting it once beside inference is enough.
+    async fn start_session_summary_scheduler(&self) {
+        let mut guard = self.session_summary_scheduler.lock().await;
+        if guard.is_none() {
+            *guard = Some(session_summaries::spawn(
+                self.store.clone(),
+                session_summaries::ProducerGates {
+                    throttle_level: self.throttle_level.clone(),
+                    idle: self.graph_idle.clone(),
+                    answer: self.answer.clone(),
+                    relief_cooldown_until_ms: self.relief_cooldown_until_ms.clone(),
+                    skip: self.session_summary_skip.clone(),
+                },
+            ));
+            tracing::info!("session summary scheduler started");
+        }
+    }
+
+    /// Stops the background session-summary producer (idempotent). Like the other producers,
+    /// the app relies on the handle's `Drop` at process exit; this is the graceful path.
+    pub async fn stop_session_summary_scheduler(&self) {
+        if let Some(handle) = self.session_summary_scheduler.lock().await.take() {
+            handle.stop().await;
+            tracing::info!("session summary scheduler stopped");
+        }
     }
 
     /// The attached answer provider, if any (backs the `ask` command).
