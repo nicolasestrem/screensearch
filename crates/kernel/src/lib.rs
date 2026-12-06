@@ -642,11 +642,12 @@ pub use memory_schedule::{parse_week_label, week_label, window_local_dates};
 
 use capture_observations::{CaptureObservation, CaptureObservationBuffer};
 pub use capture_supervisor::{
-    rebuild_backoff, topology_decision, MonitorEnumerator, StallClock, TopologyDecision,
-    REBUILD_BACKOFF_MAX, REBUILD_BACKOFF_START, REBUILD_STABLE_AFTER, STALL_INPUT_FRESH_MS,
+    rebuild_backoff, topology_decision, MonitorEnumerator, TopologyDecision, REBUILD_BACKOFF_MAX,
+    REBUILD_BACKOFF_START, REBUILD_STABLE_AFTER,
 };
 use capture_supervisor::{CaptureHandle, CaptureRuntime, Supervision};
 pub use throttle::RELIEF_COOLDOWN_MS;
+pub use traits::{ProbeVerdict, StallClock, StallWatch, STALL_INPUT_FRESH_MS};
 pub use worker_pool::process_job;
 
 /// Timeout for one `capture_now` demand end-to-end (the worker ack, then the kernel
@@ -1104,12 +1105,12 @@ impl Kernel {
         if supervision.is_some() {
             return Ok(());
         }
-        let (topology_tx, topology_rx) = mpsc::unbounded_channel();
+        let (signal_tx, signal_rx) = mpsc::unbounded_channel();
         let run = {
             let mut guard = self.capture.lock().await;
             match self
                 .capture_rt
-                .build_and_install(&mut guard, false, &topology_tx)
+                .build_and_install(&mut guard, false, &signal_tx)
                 .await
             {
                 Ok(run) => run,
@@ -1124,8 +1125,8 @@ impl Kernel {
         let join = tokio::spawn(capture_supervisor::supervise(
             self.capture_rt.clone(),
             run,
-            topology_rx,
-            topology_tx,
+            signal_rx,
+            signal_tx,
             cancel_rx,
         ));
         *supervision = Some(Supervision {

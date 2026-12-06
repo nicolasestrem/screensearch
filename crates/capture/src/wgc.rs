@@ -73,6 +73,10 @@ pub struct CaptureRequest {
     /// Monitors not to read this cycle (a ScreenSearch window covers them, `03 §7k`); they
     /// get no result.
     pub skip: Vec<u32>,
+    /// A liveness probe (`03 §7k` trigger 4): a monitor whose pool is empty recreates it and
+    /// waits briefly for a frame ([`MonitorState::grab_after_recreate`]) before reporting
+    /// `NoFrame`. The diff gate still applies, so a static screen reads `Unchanged`.
+    pub probe: bool,
 }
 
 /// Worker thread entry point. Initializes COM, sets up per-monitor capture, reports
@@ -108,7 +112,7 @@ pub fn worker_main(
             // The demanded monitor (if this is a capture_now) bypasses its diff gate; all
             // others stay changed-only (`03 §7b`, D8).
             let bypass = req.bypass_for == Some(ms.info.index);
-            let result = match ms.capture_changed(bypass) {
+            let result = match ms.capture_changed(bypass, req.probe) {
                 Ok(result) => result,
                 Err(e) => {
                     tracing::warn!(monitor = ms.info.index, error = %e, "capture: readback failed");
@@ -230,12 +234,20 @@ impl MonitorState {
     /// dropped, so under `bypass` we recreate the pool — which makes WGC redeliver the
     /// current desktop content as a fresh full frame — and retry briefly; only a real
     /// device failure then yields an error.
-    fn capture_changed(&mut self, bypass: bool) -> Result<MonitorResult> {
+    ///
+    /// A `probe` (`03 §7k` trigger 4) recreates the pool the same way but keeps the diff
+    /// gate: a frame that arrives proves the source alive (`Frame` or `Unchanged`), and one
+    /// that does not arrive within the bounded wait reads `NoFrame`.
+    fn capture_changed(&mut self, bypass: bool, probe: bool) -> Result<MonitorResult> {
         let img = match self.grab_latest()? {
             Some(img) => img,
             None if bypass => match self.grab_after_recreate()? {
                 Some(img) => img,
                 None => bail!("no frame available from the capture device"),
+            },
+            None if probe => match self.grab_after_recreate()? {
+                Some(img) => img,
+                None => return Ok(MonitorResult::NoFrame),
             },
             // Nothing delivered since the last read: on WGC this is also what a static screen
             // looks like (no dirty region, no new frame), so it is not proof of a dead source.
@@ -257,7 +269,8 @@ impl MonitorState {
 
     /// Recreates the frame pool at the monitor's current size (forcing WGC to redeliver
     /// a fresh full frame) and polls briefly for it — the static-screen `capture_now`
-    /// path (`03 §7b`, D8). Returns `None` if no frame arrives within the budget.
+    /// path (`03 §7b`, D8) and the stall liveness probe (`03 §7k`). Returns `None` if no
+    /// frame arrives within the budget (10 polls 50 ms apart).
     fn grab_after_recreate(&self) -> Result<Option<RgbaImage>> {
         let size = self.item.Size()?;
         self.pool.Recreate(

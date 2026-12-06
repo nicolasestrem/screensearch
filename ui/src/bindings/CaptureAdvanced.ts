@@ -37,6 +37,11 @@ event_on_foreground: boolean,
  */
 event_on_idle: boolean, 
 /**
+ * `capture.stall_rebuild_secs` - stall evidence that triggers the liveness probe (and a
+ * rebuild if the probe yields no frame, `03 §7k`); `0` disables, else 60..=3600.
+ */
+stall_rebuild_secs: number, 
+/**
  * `capture.uia_latency_budget_ms` - soft per-walk budget.
  */
 uia_latency_budget_ms: number, 

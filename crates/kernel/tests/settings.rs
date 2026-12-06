@@ -1179,6 +1179,29 @@ ctx_size = 0
 }
 
 #[test]
+fn advanced_stall_rebuild_secs_clamps_and_zero_disables() {
+    assert_eq!(
+        load_advanced_config(tempfile::tempdir().unwrap().path())
+            .capture
+            .stall_rebuild_secs,
+        300,
+        "default"
+    );
+    for (written, expected) in [(0, 0), (30, 60), (300, 300), (5_000, 3_600)] {
+        let dir = tempfile::tempdir().unwrap();
+        write_advanced(
+            dir.path(),
+            &format!("[capture]\nstall_rebuild_secs = {written}\n"),
+        );
+        let cfg = load_advanced_config(dir.path());
+        // `0` disables the stall trigger (`03 §8`); the clamp must not turn it into 60.
+        assert_eq!(cfg.capture.stall_rebuild_secs, expected, "{written}");
+        let capture = kernel::settings::capture_config(&Settings::default(), &cfg);
+        assert_eq!(capture.stall_rebuild_secs, expected, "reaches the source");
+    }
+}
+
+#[test]
 fn advanced_drops_unknown_section_and_field_and_rewrites_once() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_advanced(

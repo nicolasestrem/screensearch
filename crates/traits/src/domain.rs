@@ -455,6 +455,9 @@ pub struct CaptureConfig {
     /// Fallback capture interval in event mode, ms — guarantees a static screen is
     /// still sampled even with no input activity (`capture.event_fallback_interval_ms`).
     pub event_fallback_interval_ms: u32,
+    /// Stall evidence, in seconds, before the liveness probe runs (`capture.stall_rebuild_secs`,
+    /// `03 §7k` trigger 4); `0` disables.
+    pub stall_rebuild_secs: u32,
 }
 
 /// Per-frame inputs for PR3's attention filter that aren't already on the stored

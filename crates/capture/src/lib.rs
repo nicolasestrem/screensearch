@@ -22,7 +22,7 @@ use tokio::sync::oneshot;
 use traits::{
     CaptureConfig, CaptureCycleObserver, CaptureCycleReport, CaptureNowReceiver, CaptureNowRequest,
     CaptureSkipReason, CaptureSource, CaptureTrigger, CapturedFrame, MonitorCycle,
-    MonitorCycleOutcome, MonitorInfo, Result,
+    MonitorCycleOutcome, MonitorInfo, ProbeVerdict, Result, StallWatch,
 };
 
 mod diff;
@@ -82,6 +82,9 @@ pub struct WgcCapture {
     /// source, which destroys the window and joins its thread. `None` if it failed to start
     /// (logged; `Closed` and the other supervisor triggers still apply).
     _topology: Option<topology::TopologyWatcher>,
+    /// Stall evidence and the liveness-probe decision (`03 §7k` trigger 4,
+    /// `capture.stall_rebuild_secs`). Fed every captured cycle with the lock and input state.
+    stall: StallWatch,
 }
 
 type ObserverSlot = Arc<RwLock<Option<Arc<dyn CaptureCycleObserver>>>>;
@@ -245,6 +248,7 @@ impl WgcCapture {
         };
 
         let machine = trigger::TriggerMachine::new(trigger_config(&config));
+        let stall = StallWatch::new(config.stall_rebuild_secs);
         // Start the Win32 hook thread only when event mode is on and foreground capture
         // is enabled (the sole hook-backed trigger after the 0.3.0 PR2 trim). A failure
         // to install the hook is non-fatal: capture falls back to the event-mode
@@ -290,22 +294,67 @@ impl WgcCapture {
             observer,
             item_closed,
             _topology: topology,
+            stall,
         })
     }
 
-    /// Hands one cycle's report to the observer (if any).
-    fn report_cycle(&self, gate: Option<CaptureSkipReason>, monitors: Vec<MonitorCycle>) {
+    /// Hands one cycle's report to the observer (if any) and returns it.
+    fn report_cycle(
+        &self,
+        gate: Option<CaptureSkipReason>,
+        monitors: Vec<MonitorCycle>,
+    ) -> CaptureCycleReport {
+        let report = CaptureCycleReport {
+            at_ms: now_ms(),
+            gate,
+            monitors,
+        };
         if let Some(observer) = self
             .observer
             .read()
             .expect("observer slot poisoned")
             .as_ref()
         {
-            observer.on_cycle(&CaptureCycleReport {
-                at_ms: now_ms(),
-                gate,
-                monitors,
-            });
+            observer.on_cycle(&report);
+        }
+        report
+    }
+
+    /// Feeds a captured cycle to the stall watch, or judges it when it was the liveness probe
+    /// (`03 §7k` trigger 4). An answered probe logs one fixed `info` line and is not a
+    /// rebuild; a silent one asks the kernel to rebuild the source.
+    fn account_stall(
+        &mut self,
+        report: &CaptureCycleReport,
+        probe: bool,
+        locked: bool,
+        input_age_ms: Option<i64>,
+    ) {
+        if !probe {
+            self.stall
+                .observe(report, locked, input_age_ms, report.at_ms);
+            return;
+        }
+        let stalled_secs = self.stall.stalled_for_ms(report.at_ms).unwrap_or(0) / 1_000;
+        match self.stall.on_probe(report) {
+            ProbeVerdict::Answered => tracing::info!(
+                stalled_secs,
+                "capture stall probe answered: the recreated frame pool delivered a frame; no rebuild"
+            ),
+            ProbeVerdict::Silent => {
+                tracing::warn!(
+                    stalled_secs,
+                    "capture stall probe got no frame after recreating the frame pool; requesting a rebuild"
+                );
+                if let Some(observer) = self
+                    .observer
+                    .read()
+                    .expect("observer slot poisoned")
+                    .as_ref()
+                {
+                    observer.on_stall();
+                }
+            }
         }
     }
 
@@ -430,6 +479,7 @@ impl WgcCapture {
         &self,
         bypass_for: Option<u32>,
         skip: Vec<u32>,
+        probe: bool,
     ) -> Option<Vec<(u32, MonitorResult)>> {
         let (resp_tx, resp_rx) = oneshot::channel();
         {
@@ -439,6 +489,7 @@ impl WgcCapture {
                     resp: resp_tx,
                     bypass_for,
                     skip: skip.clone(),
+                    probe,
                 })
                 .is_err()
             {
@@ -491,7 +542,8 @@ impl CaptureSource for WgcCapture {
             // Privacy gate (03 §8) — still applies to a demand. A demanded frame from a
             // locked screen / our own window / an excluded app is denied **honestly** (the
             // mark hotkey surfaces the reason), never a silent no-op.
-            if self.config.pause_on_lock && privacy::is_workstation_locked() {
+            let locked = privacy::is_workstation_locked();
+            if self.config.pause_on_lock && locked {
                 deny_demand(demand, "the workstation is locked");
                 self.report_cycle(Some(CaptureSkipReason::Locked), Vec::new());
                 continue;
@@ -562,7 +614,18 @@ impl CaptureSource for WgcCapture {
                 .as_ref()
                 .map(|_| select_target_monitor(fg_rect, &self.monitor_bounds, &self.monitors));
 
-            let Some(results) = self.capture_cycle(bypass_for, plan.skip.clone()).await else {
+            // Stall trigger 4 (`03 §7k`): once the evidence is met, the next cycle that reads
+            // every captured monitor (no own-window skip, no demand) is the liveness probe.
+            // Input age `None` (unreadable) is not activity.
+            let input_age_ms = user_idle_ms().map(|ms| i64::try_from(ms).unwrap_or(i64::MAX));
+            let probe = demand.is_none()
+                && plan.skip.is_empty()
+                && self.stall.probe_due(locked, input_age_ms, now_ms());
+
+            let Some(results) = self
+                .capture_cycle(bypass_for, plan.skip.clone(), probe)
+                .await
+            else {
                 deny_demand(demand, "the capture worker is unavailable");
                 return Ok(None); // worker gone
             };
@@ -624,7 +687,8 @@ impl CaptureSource for WgcCapture {
                 });
             }
             outcomes.sort_by_key(|m| m.index);
-            self.report_cycle(None, outcomes);
+            let report = self.report_cycle(None, outcomes);
+            self.account_stall(&report, probe, locked, input_age_ms);
             self.report_item_closed();
             // Ack the demand once its frame is queued — the kernel then reads it back and
             // returns the mark's `frame_id`. An `Ok` guarantees the loop will observe the

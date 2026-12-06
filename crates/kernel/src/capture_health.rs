@@ -124,6 +124,9 @@ pub struct CaptureHealthTracker {
     /// evidence that a rebuild succeeded, `03 §7k`).
     answered: AtomicBool,
     answered_notify: tokio::sync::Notify,
+    /// The installed handle's source got a frame from WGC (`Frame` or `Unchanged` on some
+    /// monitor): a stall-triggered loss after that is a new episode, not a failed attempt.
+    delivered: AtomicBool,
     current: WindowCounters,
     /// Monotonic start of the window being filled (a wall-clock jump cannot distort it).
     window_started_at: Mutex<tokio::time::Instant>,
@@ -145,6 +148,7 @@ impl CaptureHealthTracker {
             rebuilds_total: AtomicU64::new(0),
             answered: AtomicBool::new(false),
             answered_notify: tokio::sync::Notify::new(),
+            delivered: AtomicBool::new(false),
             current: WindowCounters::default(),
             window_started_at: Mutex::new(tokio::time::Instant::now()),
             last_window: Mutex::new(None),
@@ -162,6 +166,7 @@ impl CaptureHealthTracker {
         self.running_window_ms
             .store(running_window_ms, Ordering::Relaxed);
         self.answered.store(false, Ordering::SeqCst);
+        self.delivered.store(false, Ordering::Relaxed);
         self.intent.store(true, Ordering::Relaxed);
         self.handle_present.store(true, Ordering::Relaxed);
         self.recovering.store(false, Ordering::Relaxed);
@@ -192,6 +197,11 @@ impl CaptureHealthTracker {
     /// Whether the installed handle's source has answered since it was installed.
     pub(crate) fn answered_since_install(&self) -> bool {
         self.answered.load(Ordering::SeqCst)
+    }
+
+    /// Whether the installed handle's source got a frame from WGC since it was installed.
+    pub(crate) fn delivered_since_install(&self) -> bool {
+        self.delivered.load(Ordering::Relaxed)
     }
 
     /// Resolves after the next first-answer signal (a stale wake-up is possible; re-check
@@ -383,6 +393,12 @@ impl CaptureCycleObserver for CaptureHealthTracker {
             self.record_skip(gate);
         }
         for monitor in &report.monitors {
+            if matches!(
+                monitor.outcome,
+                MonitorCycleOutcome::Frame | MonitorCycleOutcome::Unchanged
+            ) {
+                self.delivered.store(true, Ordering::Relaxed);
+            }
             let reason = match monitor.outcome {
                 MonitorCycleOutcome::Frame => continue,
                 MonitorCycleOutcome::Unchanged => CaptureSkipReason::Unchanged,

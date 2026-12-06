@@ -38,7 +38,13 @@ enum Behaviour {
     Panic,
     /// Answers one cycle, raises one topology change, then runs forever.
     AnswerThenTopology,
+    /// Answers one cycle with `outcome`, reports a stall (evidence met and the liveness
+    /// probe silent) [`STALL_AFTER`] later, then runs forever.
+    AnswerThenStall(MonitorCycleOutcome),
 }
+
+/// When a scripted source reports its stall (the default `capture.stall_rebuild_secs`).
+const STALL_AFTER: Duration = Duration::from_secs(300);
 
 /// One factory call's scripted result.
 #[derive(Clone, Copy, Debug)]
@@ -54,14 +60,15 @@ struct ScriptedSource {
 
 impl ScriptedSource {
     fn answer(&self) {
+        self.answer_with(MonitorCycleOutcome::Unchanged);
+    }
+
+    fn answer_with(&self, outcome: MonitorCycleOutcome) {
         if let Some(o) = &self.observer {
             o.on_cycle(&CaptureCycleReport {
                 at_ms: 1,
                 gate: None,
-                monitors: vec![MonitorCycle {
-                    index: 0,
-                    outcome: MonitorCycleOutcome::Unchanged,
-                }],
+                monitors: vec![MonitorCycle { index: 0, outcome }],
             });
         }
     }
@@ -94,6 +101,14 @@ impl CaptureSource for ScriptedSource {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 if let Some(o) = &self.observer {
                     o.on_topology_change();
+                }
+                std::future::pending().await
+            }
+            Behaviour::AnswerThenStall(outcome) => {
+                self.answer_with(outcome);
+                tokio::time::sleep(STALL_AFTER).await;
+                if let Some(o) = &self.observer {
+                    o.on_stall();
                 }
                 std::future::pending().await
             }
@@ -479,5 +494,72 @@ async fn each_topology_change_is_one_immediate_rebuild_without_toasts() {
     assert_eq!(gaps, [5, 5], "no backoff between topology rebuilds");
     assert_eq!(k.health_status("v".into(), 0).capture.rebuilds_total, 2);
     assert!(toasts(&mut events).is_empty());
+    k.stop_capture().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_stall_probe_is_one_immediate_rebuild() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = scripted(vec![
+        Build::Ok(Behaviour::AnswerThenStall(MonitorCycleOutcome::Unchanged)),
+        Build::Ok(Behaviour::AnswerThenRun),
+    ]);
+    let k = kernel(Arc::new(MemStore::new()), s.factory.clone(), tmp.path());
+    let mut events = k.subscribe();
+    k.start_capture().await.unwrap();
+    wait_until(|| calls(&s) == 2).await;
+    wait_until(|| state(&k) == CaptureHealthState::Running).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let at: Vec<Instant> = s.calls.lock().unwrap().iter().map(|c| c.0).collect();
+    assert_eq!(
+        (at[1] - at[0]).as_secs(),
+        STALL_AFTER.as_secs(),
+        "a stall on a source that delivered frames rebuilds at once (new episode)"
+    );
+    assert_eq!(k.health_status("v".into(), 0).capture.rebuilds_total, 1);
+    let t = toasts(&mut events);
+    assert_eq!(
+        t,
+        [
+            (
+                ToastLevel::Error,
+                "Capture source lost; recovering".to_string()
+            ),
+            (ToastLevel::Info, "Capture recovered".to_string()),
+        ]
+    );
+    k.stop_capture().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_rebuilt_source_that_never_delivers_backs_off_inside_one_episode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let s = scripted(vec![
+        Build::Ok(Behaviour::AnswerThenStall(MonitorCycleOutcome::NoFrame)),
+        Build::Ok(Behaviour::AnswerThenStall(MonitorCycleOutcome::NoFrame)),
+        Build::Ok(Behaviour::AnswerThenRun),
+    ]);
+    let k = kernel(Arc::new(MemStore::new()), s.factory.clone(), tmp.path());
+    let mut events = k.subscribe();
+    k.start_capture().await.unwrap();
+    wait_until(|| calls(&s) == 3).await;
+    wait_until(|| state(&k) == CaptureHealthState::Running).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let at: Vec<Instant> = s.calls.lock().unwrap().iter().map(|c| c.0).collect();
+    let gaps: Vec<u64> = at.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
+    assert_eq!(
+        gaps,
+        [
+            STALL_AFTER.as_secs(),
+            STALL_AFTER.as_secs() + REBUILD_BACKOFF_START.as_secs()
+        ],
+        "the second stall of a source that never delivered is a failed attempt"
+    );
+    assert_eq!(k.health_status("v".into(), 0).capture.rebuilds_total, 2);
+    let errors = toasts(&mut events)
+        .into_iter()
+        .filter(|t| t.0 == ToastLevel::Error)
+        .count();
+    assert_eq!(errors, 1, "one error toast per episode");
     k.stop_capture().await;
 }
