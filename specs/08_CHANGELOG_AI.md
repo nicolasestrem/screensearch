@@ -671,3 +671,13 @@ the command now rejects a destination that canonicalises to the source database 
 writing (usage text updated). Verified: direct and `./` spellings exit 1, the database is unchanged,
 and a normal export still succeeds. fmt/clippy clean, `cargo test -p evalfixture` 28 passed with the
 default digest still matching. Fourth commit on the PR; no merge, no bot replies.
+
+### 2026-12-06: Reliability U1, crash tracing
+
+The maintainer approved U1 with its spec text written in the same change (`03 §9`, `§6`; `06` #155). A
+panic now leaves an ERROR line with a backtrace and a synchronous `logs/panic.log` record. A run that
+never reached the clean-exit path is reported at the next start, split into "system restarted since"
+and "same boot", because step 1 showed that Windows shutdowns, not crashes, explained the production
+log gaps. Logs keep 14 daily files. The sidecar keeps its previous log and every observed exit carries its
+exit code. Verified: full gate, isolated-profile kill / clean quit / debug panic proofs. A live sidecar
+crash and release-build backtraces are not yet verified (`06` #156).
