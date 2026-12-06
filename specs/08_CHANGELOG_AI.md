@@ -680,3 +680,6 @@ missed because the app quit. The memory pipeline logs skip reasons, failure mess
 start and stop, and pass-error transitions. Verified: full gate (1664/0/17), failing-first unit
 tests, and isolated-profile live quits on both shutdown paths with the requeued run completing on
 relaunch. Automatic retry stays a SPEC proposal (`06` #157).
+Review follow-up: a `stop()` that races a claim is still treated as a shutdown (`cancel ||
+stopping`, cancel re-asserted after the per-claim reset), with a failing-first unit test; full gate
+1665/0/17.

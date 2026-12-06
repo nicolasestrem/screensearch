@@ -1674,3 +1674,52 @@ Aggregate over 89 `test result:` lines: 1664 passed, 0 failed, 17 ignored (main 
 
 **Not verified live:** the weekly path (unit test only); the WARN for a failing pass and the
 recovery-failure ERROR (no failure occurred); the requeue fix against a real production shutdown.
+
+**Review follow-up (2026-12-06, PR #187 bot reviews).**
+- **Race between `stop()` and a claim (applied).** `stop()` sets `stopping`, then `cancel`; the
+  worker checks `stopping`, claims, then reset `cancel` to false. A `stop()` landing between the
+  check and the reset erased the cancel, so a genuine failure in that window settled FAILED.
+  `process_run` now reads `shutdown_requested` (`cancel || stopping`; `stopping` is never cleared
+  while the worker runs), and the per-claim reset (`arm_cancel_for_claim`) re-asserts `cancel`
+  when a shutdown already began, so generation still stops cooperatively.
+- **Benign misclassification (documented).** A genuine failure that coincides with a quit is
+  requeued on purpose; the next start retries and settles BLOCKED/FAILED then. Comment in
+  `process_run`.
+- **Test gap (closed).** `shutdown_that_races_a_claim_still_reads_as_interrupted` covers the flag
+  read `process_run` uses. Failing-first: with the old reads (cancel only, plain reset) it fails;
+  restored, it passes:
+  ```text
+  test memory::tests::shutdown_that_races_a_claim_still_reads_as_interrupted ... FAILED
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 180 filtered out; finished in 0.00s
+  test memory::tests::shutdown_that_races_a_claim_still_reads_as_interrupted ... ok
+  test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 180 filtered out; finished in 0.00s
+  ```
+- Full gate (tests 1665 passed, 0 failed, 17 ignored in total):
+  ```text
+  HEAD 55d167f on fix/memory-pipeline-visibility (+ this change, uncommitted at run time)
+  $ npm ci
+  [exit 0]
+  $ npm run lint
+  [exit 0]
+  $ npm run build
+  [exit 0]
+  $ node scripts/check-quinn-security.mjs
+  [exit 0]
+  $ node scripts/stage-mcp.mjs
+  [exit 0]
+  $ cargo fmt --all -- --check
+  [exit 0]
+  $ cargo clippy --locked --workspace --all-targets -- -D warnings
+  [exit 0]
+  $ cargo build --locked --workspace
+  [exit 0]
+  $ cargo test --locked --workspace
+  [exit 0]
+  $ git diff --exit-code -- ui/src/bindings
+  [exit 0]
+  $ cargo run --locked -p doctor
+  [exit 0]
+  ALL STEPS PASSED
+  ```
+  Not re-run live: the change only widens the interrupt condition; the two shutdown paths were
+  observed live above.

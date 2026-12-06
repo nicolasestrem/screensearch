@@ -87,6 +87,21 @@ fn check_open(runtime: &MemoryRuntime) -> Result<(), ReportError> {
         Ok(())
     }
 }
+/// True once `stop()` has begun. `stopping` is set before `cancel` and is never cleared while
+/// the worker runs, so it also covers a `stop()` that lands between the worker's stopping check
+/// and its per-claim `cancel` reset.
+fn shutdown_requested(runtime: &MemoryRuntime) -> bool {
+    runtime.cancel.load(Ordering::Acquire) || runtime.stopping.load(Ordering::Acquire)
+}
+/// Clears `cancel` for a newly claimed run, then re-asserts it if a shutdown already began, so
+/// the reset cannot erase a `stop()` that raced the claim and generation still stops
+/// cooperatively.
+fn arm_cancel_for_claim(runtime: &MemoryRuntime) {
+    runtime.cancel.store(false, Ordering::Release);
+    if runtime.stopping.load(Ordering::Acquire) {
+        runtime.cancel.store(true, Ordering::Release);
+    }
+}
 /// Startup race guard (`03 §8c`): a queued run that still needs generation must
 /// not be claimed before inference initialization settles, or a transient
 /// `answer=None` at launch would persist a permanent `MODEL_UNAVAILABLE` block.
@@ -1956,8 +1971,10 @@ async fn process_run(state: &AppState, mut run: ReportRun) -> Result<(), ReportE
     let config: RunSnapshot = serde_json::from_str(&run.config_snapshot).map_err(storage)?;
     let settled = match generate(state, &mut run).await {
         Err(error) => {
-            // The worker resets `cancel` before each claim; only `stop()` sets it.
-            let interrupted = state.memory_runtime.cancel.load(Ordering::Acquire);
+            // Only `stop()` sets these flags. A genuine failure (e.g. model unavailable) that
+            // coincides with a quit is requeued too, on purpose: the next start retries the run
+            // and settles BLOCKED/FAILED then if the cause persists, so nothing is lost.
+            let interrupted = shutdown_requested(&state.memory_runtime);
             settle_failed_generation(&mut run, error, interrupted)
         }
         Ok(()) => {
@@ -2037,7 +2054,7 @@ pub fn start(app: &AppHandle) {
                         }else{false}
                     };
                     if claimed{
-                        runtime.cancel.store(false,Ordering::Release);notify(&handle);
+                        arm_cancel_for_claim(&runtime);notify(&handle);
                         let result=process_run(&state,run).await;
                         runtime.active.store(false,Ordering::Release);notify(&handle);
                         if let Err(error) = result { batch_error.get_or_insert(error); }
@@ -2947,6 +2964,24 @@ mod tests {
         assert!(runtime.cancel.load(Ordering::Acquire));
         assert!(runtime.join.lock().unwrap().is_none());
         assert!(runtime.stopping.load(Ordering::Acquire));
+    }
+    #[test]
+    fn shutdown_that_races_a_claim_still_reads_as_interrupted() {
+        let runtime = MemoryRuntime::new();
+        // Normal claim: nothing to interrupt.
+        arm_cancel_for_claim(&runtime);
+        assert!(!runtime.cancel.load(Ordering::Acquire));
+        assert!(!shutdown_requested(&runtime));
+        // `stop()` landed after the worker's stopping check but before its claim reset: the
+        // reset must not erase the shutdown, and `process_run` must still requeue.
+        runtime.stopping.store(true, Ordering::Release);
+        runtime.cancel.store(true, Ordering::Release);
+        arm_cancel_for_claim(&runtime);
+        assert!(runtime.cancel.load(Ordering::Acquire));
+        assert!(shutdown_requested(&runtime));
+        // Even if `cancel` reads false, `stopping` alone marks the failure as an interruption.
+        runtime.cancel.store(false, Ordering::Release);
+        assert!(shutdown_requested(&runtime));
     }
     #[tokio::test]
     async fn shutdown_bound_aborts_and_joins_unresponsive_worker() {
