@@ -550,8 +550,9 @@ and `summary_model` are always `null` on this list surface (fetch a single sessi
 One session's detail plus its **exchange** artifacts. Query param: `include_summary`, set to
 `1` to reveal the session's **cached** `summary` + `summary_model` (any other value, or absent,
 serves both as `null`). It **never generates** a summary: a GET starts no inference and writes
-no row (D12); lazy summary generation is an in-app-only action. Unknown id → 404; a non-integer
-id → 400.
+no row (D12). Summaries are generated only inside the app: on request from the Session page, and
+(since 2026-12, `03 §7e`) by an idle background job for frozen sessions, so a GET now more often
+finds a cached value. Unknown id → 404; a non-integer id → 400.
 
 ```bash
 curl -s -H "Authorization: Bearer $TOKEN" \

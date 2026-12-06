@@ -696,6 +696,14 @@ pub trait Store: Send + Sync {
         Ok(false)
     }
 
+    /// Ids of **frozen** sessions whose `title`, `summary` or `summary_model` is still NULL,
+    /// newest `ended_at` first (ties by id, newest first), bounded by `limit`: the background
+    /// summary producer's candidates (`03 §7e`, amended 2026-12, `06` #162). Unfrozen sessions
+    /// are never returned; their boundaries can still change. Default returns nothing.
+    async fn session_summary_candidates(&self, _limit: u32) -> Result<Vec<i64>> {
+        Ok(Vec::new())
+    }
+
     /// Injects (or replaces) the query-embedding provider that lights up the vector
     /// arm of [`Self::hybrid_search`]. Set once the model has finished loading off
     /// the launch thread (`03 §5`). Default is a no-op for stores that never embed.
@@ -1251,6 +1259,16 @@ pub trait PressureRelief: Send + Sync {
     /// resident process was actually released, `false` when nothing was resident or the
     /// model is pinned by an explicit user load (`03 §6`).
     async fn release_memory(&self) -> bool;
+}
+
+/// The process ids that count as ScreenSearch's own load for the throttle's self-load
+/// discount (`03 §5`, `06` #161): the app process plus the inference supervisor's
+/// **current** `llama-server` child. Implemented by the composition root, which owns both
+/// handles, and read by the `sysmon` probe on **every** sample: the sidecar is recycled
+/// every 100 to 120 vision frames, so a pid captured once would go stale.
+pub trait OwnProcessIds: Send + Sync {
+    /// The current own pids. Order is irrelevant; a missing sidecar is simply absent.
+    fn pids(&self) -> Vec<u32>;
 }
 
 /// Reads instantaneous system CPU/GPU/memory pressure for the enrichment throttle

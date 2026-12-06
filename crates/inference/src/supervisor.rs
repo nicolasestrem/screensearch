@@ -10,7 +10,7 @@
 //! in-flight so the idle-evictor never pulls the model out from under a live request.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -183,6 +183,11 @@ pub struct ModelSupervisor {
     /// "evicted right after I downloaded it" surprise). Unload or app exit clears it.
     pinned: AtomicBool,
     gate: RequestGate,
+    /// Pid of the `llama-server` child that is running right now, `0` when none. Set as soon
+    /// as the child is resumed (model load during the health wait is real load) and cleared
+    /// on every teardown, so [`Self::current_pid`] answers synchronously without the async
+    /// `state` lock, which is held across spawns and kills (`03 §5` self-load, `06` #161).
+    current_pid: AtomicU32,
 }
 
 impl ModelSupervisor {
@@ -212,9 +217,27 @@ impl ModelSupervisor {
             backfill_active: AtomicBool::new(false),
             pinned: AtomicBool::new(false),
             gate: RequestGate::new(),
+            current_pid: AtomicU32::new(0),
         });
         me.clone().spawn_evictor();
         Ok(me)
+    }
+
+    /// The pid of the running `llama-server` child, if one is running now. Read on every
+    /// pressure sample by the throttle's self-load probe, which must never cache it: the
+    /// memory recycle valve replaces the child every 100 to 120 vision frames.
+    pub fn current_pid(&self) -> Option<u32> {
+        match self.current_pid.load(Ordering::SeqCst) {
+            0 => None,
+            pid => Some(pid),
+        }
+    }
+
+    /// Forgets `pid` as the running child, unless a newer child has already replaced it.
+    fn clear_current_pid(&self, pid: u32) {
+        let _ = self
+            .current_pid
+            .compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
     }
 
     /// Subscribe to sidecar lifecycle transitions (forwarded to `sidecar_status`).
@@ -420,6 +443,7 @@ impl ModelSupervisor {
     /// executor on `WaitForSingleObject`.
     async fn kill_and_confirm(&self, reason: &str, child: process::SuspendedChild) {
         let pid = child.pid();
+        self.clear_current_pid(pid);
         let killed = child.kill();
         let deadline = Instant::now() + PROCESS_EXIT_WAIT;
         while process::pid_alive(pid) && Instant::now() < deadline {
@@ -572,6 +596,7 @@ impl ModelSupervisor {
             return Err(e);
         }
         let _ = std::fs::write(&self.config.pidfile, child.pid().to_string());
+        self.current_pid.store(child.pid(), Ordering::SeqCst);
 
         let base = format!("http://127.0.0.1:{port}");
         let client = SidecarClient::new(base);
@@ -579,6 +604,7 @@ impl ModelSupervisor {
         let deadline = Instant::now() + self.config.health_timeout;
         loop {
             if !process::pid_alive(child.pid()) {
+                self.clear_current_pid(child.pid());
                 self.emit(SidecarState::Crashed, Some(spec));
                 bail!(
                     "llama-server exited during startup with exit code {}",
@@ -589,6 +615,7 @@ impl ModelSupervisor {
                 break;
             }
             if Instant::now() >= deadline {
+                self.clear_current_pid(child.pid());
                 child.kill();
                 self.emit(SidecarState::Crashed, Some(spec));
                 bail!(
@@ -1070,6 +1097,7 @@ mod tests {
         let model = spec(r"C:\m\stand-in.gguf", None);
         let child = spawn_stand_in(&supervisor, &dir);
         let pid = child.pid();
+        supervisor.current_pid.store(pid, Ordering::SeqCst);
         *supervisor.state.lock().await = Some(SidecarProcess {
             child,
             client,
@@ -1143,12 +1171,22 @@ mod tests {
         let (supervisor, _, pid, dir) = resident_supervisor("relief-keepwarm", client).await;
         supervisor.set_backfill_active(true);
         let relief: Arc<dyn traits::PressureRelief> = supervisor.clone();
+        assert_eq!(
+            supervisor.current_pid(),
+            Some(pid),
+            "the self-load probe sees the resident child"
+        );
 
         assert!(
             relief.release_memory().await,
             "relief must report releasing the resident child"
         );
         assert_dead(pid).await;
+        assert_eq!(
+            supervisor.current_pid(),
+            None,
+            "a released child no longer counts as own load"
+        );
         assert!(
             supervisor.state.lock().await.is_none(),
             "no sidecar may remain resident after relief"

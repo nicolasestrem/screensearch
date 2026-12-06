@@ -25,6 +25,7 @@ fn kind_token(kind: JobKind) -> &'static str {
         JobKind::GraphBackfill => "graph_backfill",
         JobKind::SessionEmbed => "session_embed",
         JobKind::InsightGenerate => "insight_generate",
+        JobKind::SessionSummarize => "session_summarize",
     }
 }
 
@@ -38,6 +39,7 @@ fn kind_from_token(s: &str) -> rusqlite::Result<JobKind> {
         "graph_backfill" => Ok(JobKind::GraphBackfill),
         "session_embed" => Ok(JobKind::SessionEmbed),
         "insight_generate" => Ok(JobKind::InsightGenerate),
+        "session_summarize" => Ok(JobKind::SessionSummarize),
         other => Err(rusqlite::Error::FromSqlConversionFailure(
             0,
             rusqlite::types::Type::Text,

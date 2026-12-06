@@ -218,8 +218,11 @@ impl Default for EnrichAdvanced {
             // short enough that an app left running overnight is not holding the model.
             embed_idle_ttl_secs: 900,
             embed_text: true,
-            vision_batch_size: 20,
-            vision_idle_enabled: false,
+            // `03 §5` default budget (amended 2026-12, `06` #161): idle drain on and 200 frames
+            // per timer/idle tick, so vision keeps up with capture. Idle and timer remain the
+            // only automatic triggers (no real-time vision).
+            vision_batch_size: 200,
+            vision_idle_enabled: true,
             vision_idle_secs: 300,
             worker_concurrency: 2,
         }

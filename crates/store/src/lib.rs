@@ -698,6 +698,9 @@ impl Store for SqliteStore {
     async fn clear_session_title_summary(&self, id: i64) -> Result<bool> {
         SqliteStore::clear_session_title_summary(self, id).await
     }
+    async fn session_summary_candidates(&self, limit: u32) -> Result<Vec<i64>> {
+        SqliteStore::session_summary_candidates(self, limit).await
+    }
     fn set_embedder(&self, embedder: Arc<dyn EmbeddingProvider>) {
         SqliteStore::set_embedder(self, embedder);
     }

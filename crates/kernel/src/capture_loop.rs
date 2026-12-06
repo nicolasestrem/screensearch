@@ -201,7 +201,7 @@ async fn process_frame(ctx: &LoopCtx, frame: CapturedFrame) -> Result<()> {
             .enqueue_job(NewJob {
                 kind: JobKind::EmbedText,
                 frame_id: Some(frame_id),
-                priority: 0,
+                priority: crate::PRIO_EMBED_TEXT,
                 max_attempts: 3,
                 not_before: 0,
             })

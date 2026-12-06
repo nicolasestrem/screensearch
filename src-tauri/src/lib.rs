@@ -200,6 +200,30 @@ async fn load_ui_resume_context(
 /// A slot the composition root fills off the launch thread, shared with command
 /// handlers (the sidecar supervisor + the concrete tiered providers).
 type SharedSlot<T> = Arc<StdMutex<Option<T>>>;
+
+/// ScreenSearch's own processes for the throttle's self-load discount (`03 §5`, `06` #161):
+/// this app process plus the inference supervisor's **current** `llama-server` child. The
+/// `sysmon` probe calls [`traits::OwnProcessIds::pids`] on every sample, and the child pid is
+/// looked up each time because the memory recycle valve replaces the child every 100 to 120
+/// vision frames.
+struct OwnProcesses {
+    supervisor: SharedSlot<Arc<ModelSupervisor>>,
+}
+
+impl traits::OwnProcessIds for OwnProcesses {
+    fn pids(&self) -> Vec<u32> {
+        let mut pids = vec![std::process::id()];
+        let supervisor = self
+            .supervisor
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().cloned());
+        if let Some(pid) = supervisor.and_then(|supervisor| supervisor.current_pid()) {
+            pids.push(pid);
+        }
+        pids
+    }
+}
 type AskTasks = Arc<tokio::sync::Mutex<HashMap<String, JoinHandle<()>>>>;
 /// In-flight report cancel flags keyed by request id; `cancel_report` sets one to stop
 /// the orchestrator at its next pass boundary (cooperative, no task abort needed since
@@ -1630,7 +1654,9 @@ pub fn run() {
                 // Inject the system-pressure probe (the only `unsafe`, in `sysmon`) and
                 // start the enrichment-throttle governor if `throttle.enabled` (docs/0.2.0.md
                 // former PR5). Independent of inference — it also governs embed_text.
-                kernel.set_pressure_probe(sysmon::native_probe());
+                kernel.set_pressure_probe(sysmon::native_probe(Arc::new(OwnProcesses {
+                    supervisor: supervisor_slot.clone(),
+                })));
                 {
                     let kernel = kernel.clone();
                     tauri::async_runtime::spawn(async move { kernel.reconfigure_throttle().await });

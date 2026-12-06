@@ -1005,6 +1005,48 @@ max_results = 1
     assert_eq!(cfg.overlay.max_results, 1);
 }
 
+/// `06` #161 U6.f: the vision budget defaults changed (idle drain on, 200 frames a tick), but a
+/// value an existing `advanced.toml` pins is the user's and is left alone: it still applies,
+/// and loading the file does not rewrite it.
+#[test]
+fn pinned_advanced_values_are_left_alone() {
+    let defaults = AdvancedConfig::default();
+    assert_eq!(defaults.enrich.vision_batch_size, 200);
+    assert!(defaults.enrich.vision_idle_enabled);
+    assert_eq!(defaults.enrich.vision_idle_secs, 300);
+
+    let dir = tempfile::tempdir().unwrap();
+    let body = "[enrich]
+vision_batch_size = 20
+vision_idle_enabled = false
+";
+    let path = write_advanced(dir.path(), body);
+    let loaded = kernel::settings::load_advanced_config_with_provenance(dir.path());
+    assert_eq!(loaded.config.enrich.vision_batch_size, 20);
+    assert!(!loaded.config.enrich.vision_idle_enabled);
+    assert_eq!(
+        loaded.from_file,
+        ["enrich.vision_batch_size", "enrich.vision_idle_enabled"]
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        body,
+        "pinned values are not migrated or rewritten"
+    );
+
+    // A file that pins nothing about vision gets the new defaults.
+    let fresh = tempfile::tempdir().unwrap();
+    write_advanced(
+        fresh.path(),
+        "[overlay]
+max_results = 8
+",
+    );
+    let loaded = load_advanced_config(fresh.path());
+    assert_eq!(loaded.enrich.vision_batch_size, 200);
+    assert!(loaded.enrich.vision_idle_enabled);
+}
+
 #[test]
 fn advanced_reports_which_keys_came_from_the_file_not_the_defaults() {
     let dir = tempfile::tempdir().unwrap();

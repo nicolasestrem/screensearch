@@ -56,6 +56,20 @@ commit_limit_mb: number,
  */
 mem_monitored: boolean, 
 /**
+ * Busy % of ScreenSearch's own processes (the app and its current `llama-server`
+ * child) over the same interval as `cpu_pct`, normalised to all logical CPUs so it is
+ * directly comparable (`03 §5` self-load, `06` #161). The CPU arm compares
+ * `cpu_pct - self_cpu_pct` (floored at 0). `None` when it could not be measured this
+ * sample (the first sample, a process set that changed since the previous sample, or a
+ * failed read): the arm then uses the machine figure, the conservative reading.
+ */
+self_cpu_pct: number | null, 
+/**
+ * Private (committed) bytes of the same own processes, MiB; `0` when unavailable.
+ * Informational only: the memory arms stay whole-machine (`03 §5`).
+ */
+self_private_mb: number, 
+/**
  * When this sample was taken, unix epoch ms (the kernel clock unit, `03 §4`).
  */
 sampled_at: number, };

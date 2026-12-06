@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use kernel::sessions_intel::generate_session_title_summary;
+use kernel::sessions_intel::{generate_session_title_summary, is_terminal_summary_failure};
 use store::SqliteStore;
 use tokio::sync::mpsc::Sender;
 use traits::{
@@ -210,9 +210,78 @@ async fn invalid_cached_summary_is_cleared_when_retry_fails() {
     assert!(error
         .to_string()
         .contains("summary was rejected twice; cache left empty"));
+    // The background job skips such a session for the rest of the run (`03 §7e`, `06` #162).
+    assert!(is_terminal_summary_failure(&error));
     assert_eq!(answer.calls.load(Ordering::SeqCst), 2);
     let persisted = store.get_session(session_id).await.unwrap().unwrap();
     assert!(persisted.title.is_none());
     assert!(persisted.summary.is_none());
     assert!(persisted.summary_model.is_none());
+}
+
+/// The background job (`03 §7e`, `06` #162) tells a session it cannot summarize apart from a
+/// transient failure: a session with no filtered content is terminal and makes no model call;
+/// a provider error is not terminal, so the job retries instead of skipping the session.
+#[tokio::test]
+async fn background_summaries_tell_terminal_failures_from_transient_ones() {
+    struct FailingAnswer;
+    #[async_trait]
+    impl AnswerProvider for FailingAnswer {
+        async fn answer(
+            &self,
+            _query: &str,
+            _context: &[RetrievedChunk],
+            _opts: AnswerOpts,
+            _tx: Sender<AnswerDelta>,
+        ) -> traits::Result<()> {
+            anyhow::bail!("sidecar unavailable")
+        }
+        async fn summarize(
+            &self,
+            _system_prompt: &str,
+            _instruction: &str,
+            _context: &[RetrievedChunk],
+            _opts: AnswerOpts,
+        ) -> traits::Result<(String, Vec<i64>)> {
+            anyhow::bail!("sidecar unavailable")
+        }
+    }
+
+    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let empty = store
+        .insert_session(NewSession {
+            started_at: 500,
+            ended_at: Some(600),
+            kind: SessionKind::Ai,
+            tool: Some("codex".to_string()),
+            host: Some(SessionHost::Desktop),
+            context_key: "ai:codex".to_string(),
+            confidence: 0.9,
+            frozen: true,
+        })
+        .await
+        .unwrap();
+    let counting = Arc::new(CountingAnswer {
+        calls: AtomicUsize::new(0),
+    });
+    let error = generate_session_title_summary(store.clone(), counting.clone(), empty)
+        .await
+        .expect_err("a session without content cannot be summarized");
+    assert!(error
+        .to_string()
+        .contains("has no filtered content_text to summarize"));
+    assert!(is_terminal_summary_failure(&error));
+    assert_eq!(counting.calls.load(Ordering::SeqCst), 0);
+
+    let missing = generate_session_title_summary(store.clone(), counting.clone(), 9_999)
+        .await
+        .expect_err("an unknown session");
+    assert_eq!(missing.to_string(), "session 9999 not found");
+    assert!(is_terminal_summary_failure(&missing));
+
+    let session_id = seed_session(&store).await;
+    let transient = generate_session_title_summary(store, Arc::new(FailingAnswer), session_id)
+        .await
+        .expect_err("the provider failed");
+    assert!(!is_terminal_summary_failure(&transient));
 }

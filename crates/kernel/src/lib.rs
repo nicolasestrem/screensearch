@@ -12,7 +12,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
@@ -42,6 +42,7 @@ pub mod memory_schedule;
 pub mod report_service;
 pub mod reports;
 pub mod resume;
+mod session_summaries;
 mod session_vectors;
 pub mod sessions_intel;
 mod sessions_scheduler;
@@ -635,6 +636,7 @@ pub use events::KernelEvent;
 pub use memory_schedule::{parse_week_label, week_label, window_local_dates};
 
 use capture_observations::{CaptureObservation, CaptureObservationBuffer};
+pub use throttle::RELIEF_COOLDOWN_MS;
 pub use worker_pool::process_job;
 
 /// Timeout for one `capture_now` demand end-to-end (the worker ack, then the kernel
@@ -648,9 +650,17 @@ const CAPTURE_NOW_TIMEOUT_MS: u64 = 5_000;
 /// (`03 §5`).
 pub type IdleSource = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
-/// On-demand vision jobs outrank the background embedding backlog so a user's explicit
-/// "tag this" is serviced first (`03 §5`).
-const VISION_ONDEMAND_PRIORITY: i64 = 10;
+/// Job priority ladder (`03 §5`, amended 2026-12, `06` #161). Priorities are named kernel
+/// constants, never settings; the queue claims `ORDER BY priority DESC, id`.
+///
+/// `embed_text` for a freshly captured frame comes first, so a new frame becomes searchable
+/// before any vision backlog, an explicit range request included, is serviced.
+pub const PRIO_EMBED_TEXT: i64 = 20;
+/// An on-demand `enqueue_vision` (single frame or range) outranks every background lane.
+pub const PRIO_VISION_ONDEMAND: i64 = 10;
+/// Timer/idle `vision_tag`, every `graph_*`, `session_embed`, `insight_generate` and
+/// `session_summarize`. Equal priorities claim in `id` order.
+pub const PRIO_BACKGROUND: i64 = 0;
 /// Upper bound on frames enqueued for one `enqueue_vision` range request.
 const VISION_RANGE_CAP: u32 = 1000;
 
@@ -738,6 +748,13 @@ pub struct Kernel {
     /// `insight_generate` job per idle tick and regenerates every typed statement from the
     /// history the store already holds. Never on the capture path.
     insight_scheduler: Mutex<Option<insights::SchedulerHandle>>,
+    /// The background session-summary producer (`03 §7e`, amended 2026-12, `06` #162). It
+    /// enqueues one bounded `session_summarize` job per idle tick for frozen sessions without
+    /// a summary; it starts with inference because the job needs the answer provider.
+    session_summary_scheduler: Mutex<Option<session_summaries::SchedulerHandle>>,
+    /// Sessions whose background summary failed terminally this process run, shared by the
+    /// summary producer and the worker pool's job handler (U8.e: no schema records it).
+    session_summary_skip: session_summaries::SkipSet,
     /// Sessions whose graph links may be missing or stale after a session-ownership change.
     /// The sessions scheduler writes it, the graph scheduler drains it in bounded batches
     /// (`crate::graph_reconcile`); process-local memory, never a setting or table.
@@ -772,6 +789,10 @@ pub struct Kernel {
     /// the worker pool so a level change reaches running workers without a pool restart.
     /// Stays `0` whenever the throttle is disabled.
     throttle_level: Arc<AtomicU8>,
+    /// Unix ms until which background `vision_tag` (and `session_summarize`) claims stay
+    /// closed after a level-2 relief released the model (`03 §5`, `06` #161). Written by the
+    /// governor, read by the worker pool on every claim; `0` = no cooldown.
+    relief_cooldown_until_ms: Arc<AtomicI64>,
     /// The level-2 `embed_text` concurrency floor (clamped `>= 1`), shared live with both
     /// the worker pool (which reads it) and the governor (which rewrites it from settings
     /// each tick) so a floor edit hot-applies seamlessly, like the thresholds/dwells.
@@ -872,6 +893,8 @@ impl Kernel {
             graph_scheduler: Mutex::new(None),
             session_embed_scheduler: Mutex::new(None),
             insight_scheduler: Mutex::new(None),
+            session_summary_scheduler: Mutex::new(None),
+            session_summary_skip: session_summaries::new_skip_set(),
             dirty_sessions: graph_reconcile::new_dirty_sessions(),
             graph_enabled: Arc::new(AtomicBool::new(false)),
             graph_ready: Arc::new(AtomicBool::new(false)),
@@ -880,6 +903,7 @@ impl Kernel {
             pressure_probe: RwLock::new(None),
             pressure_relief: Arc::new(RwLock::new(None)),
             throttle_level: Arc::new(AtomicU8::new(0)),
+            relief_cooldown_until_ms: Arc::new(AtomicI64::new(0)),
             // Min clamp; the real value is written from settings by `start_workers` and the
             // governor before it's ever consulted (only at level 2).
             throttle_embed_text_floor: Arc::new(AtomicUsize::new(1)),
@@ -1291,6 +1315,10 @@ impl Kernel {
             events: self.events.clone(),
             concurrency: advanced.enrich.worker_concurrency.max(1) as usize,
             throttle_level: self.throttle_level.clone(),
+            relief_cooldown_until_ms: self.relief_cooldown_until_ms.clone(),
+            claim_lock: Arc::new(tokio::sync::Mutex::new(())),
+            summary_running: Arc::new(AtomicBool::new(false)),
+            summary_skip: self.session_summary_skip.clone(),
             embed_text_floor: {
                 // Seed the shared floor from settings; the governor keeps it current per tick.
                 self.throttle_embed_text_floor.store(
@@ -1357,7 +1385,37 @@ impl Kernel {
         }
         self.start_workers().await;
         self.start_vision_scheduler(idle, backfill).await;
+        self.start_session_summary_scheduler().await;
         tracing::info!("inference providers attached");
+    }
+
+    /// Starts the background session-summary producer (idempotent, `03 §7e`, `06` #162). It
+    /// reads the answer slot, the platform idle slot, the throttle level and the relief
+    /// cooldown on every tick, so starting it once beside inference is enough.
+    async fn start_session_summary_scheduler(&self) {
+        let mut guard = self.session_summary_scheduler.lock().await;
+        if guard.is_none() {
+            *guard = Some(session_summaries::spawn(
+                self.store.clone(),
+                session_summaries::ProducerGates {
+                    throttle_level: self.throttle_level.clone(),
+                    idle: self.graph_idle.clone(),
+                    answer: self.answer.clone(),
+                    relief_cooldown_until_ms: self.relief_cooldown_until_ms.clone(),
+                    skip: self.session_summary_skip.clone(),
+                },
+            ));
+            tracing::info!("session summary scheduler started");
+        }
+    }
+
+    /// Stops the background session-summary producer (idempotent). Like the other producers,
+    /// the app relies on the handle's `Drop` at process exit; this is the graceful path.
+    pub async fn stop_session_summary_scheduler(&self) {
+        if let Some(handle) = self.session_summary_scheduler.lock().await.take() {
+            handle.stop().await;
+            tracing::info!("session summary scheduler stopped");
+        }
     }
 
     /// The attached answer provider, if any (backs the `ask` command).
@@ -1515,7 +1573,7 @@ impl Kernel {
             let job = NewJob {
                 kind: JobKind::VisionTag,
                 frame_id: Some(frame_id),
-                priority: VISION_ONDEMAND_PRIORITY,
+                priority: PRIO_VISION_ONDEMAND,
                 max_attempts: 3,
                 not_before: 0,
             };
@@ -1747,6 +1805,7 @@ impl Kernel {
                             status: self.throttle_status.clone(),
                             events: self.events.clone(),
                             relief: self.pressure_relief.clone(),
+                            relief_cooldown_until_ms: self.relief_cooldown_until_ms.clone(),
                         },
                     ));
                     tracing::info!("enrichment throttle governor started");
