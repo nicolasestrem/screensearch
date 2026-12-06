@@ -41,7 +41,7 @@ use traits::{
     ToastLevel,
 };
 
-use crate::capture_health::CaptureHealthTracker;
+use crate::capture_health::{self, CaptureHealthTracker};
 use crate::capture_loop::{self, CaptureLoopExit, LoopCtx, PendingDemand};
 use crate::capture_observations::{
     CaptureInterruptionReason, CaptureObservation, CaptureObservationBuffer,
@@ -54,8 +54,8 @@ pub const REBUILD_BACKOFF_START: Duration = Duration::from_secs(2);
 pub const REBUILD_BACKOFF_MAX: Duration = Duration::from_secs(300);
 /// A rebuilt source must stay up this long before a later loss starts a new episode (an
 /// immediate rebuild, failures reset). A source that answers and then dies sooner keeps
-/// doubling the backoff, so a source that dies every cycle can never spin. Equal to the
-/// `running` window (`RUNNING_CYCLE_WINDOW_MS`).
+/// doubling the backoff, so a source that dies every cycle can never spin. Equal to the floor
+/// of the `running` window (`RUNNING_WINDOW_FLOOR_MS`).
 pub const REBUILD_STABLE_AFTER: Duration = Duration::from_secs(60);
 /// Stall evidence needs keyboard/mouse input younger than this (A159 trigger 4).
 pub const STALL_INPUT_FRESH_MS: i64 = 60_000;
@@ -347,6 +347,7 @@ impl CaptureRuntime {
             .expect("advanced config lock poisoned")
             .clone();
         let cfg = settings::capture_config(&settings, &advanced);
+        let running_window_ms = capture_health::running_window_ms(&cfg);
 
         let enumeration = self.enumerate();
         if rebuild {
@@ -405,7 +406,8 @@ impl CaptureRuntime {
         // `worker_error` interval opened at detection (`03 §7f.2`).
         self.observe(CaptureObservation::Started);
         // Before the loop can report its first cycle, so that cycle counts for this handle.
-        self.health.handle_installed(worker_pool::now_ms());
+        self.health
+            .handle_installed(worker_pool::now_ms(), running_window_ms);
         let observations = self.observations.clone();
         let health = self.health.clone();
         let join = tokio::spawn(async move {
