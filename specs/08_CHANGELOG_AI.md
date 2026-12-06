@@ -684,3 +684,7 @@ U0 applied the Linux-prepared patch unchanged on `fix/silent-failure-observabili
 on Windows: the full `CLAUDE.md` sequence passed, the new capture tests passed five reruns, and an
 isolated dev launch logged the new INFO pass lines. Its one behaviour change, one insight pass per
 idle episode, is `06` #154 for maintainer review.
+
+Review follow-up: the idle insights timer refreshes once more when graph or session-vector
+catch-up drains during the idle episode (Codex P2), report failures log the full error chain, and
+the attempt field saturates. Failing-first unit test; full gate 1670/0/17.

@@ -1800,3 +1800,58 @@ already persist to `jobs.last_error`. One limitation noted for review: `%e` on a
 prints only the outermost context, so a nested root cause (for example the timeout under "vision
 completion") can still be hidden; `{e:#}` would print the chain. Not changed here, so the patch stays
 as reviewed.
+
+**Review follow-up (2026-12-06, PR #184 bot reviews), commit `09b4435`.**
+- **Stale insights after an idle catch-up (Codex P2, applied).** The per-episode guard could spend
+  the episode while graph backfill, extraction, clustering, normalization or the session-vector
+  backlog was still catching up. `tick` now records whether that upstream work was busy at the
+  pass (`graph_backfill_status`: frames left or `graph_*` jobs pending or running;
+  `session_embed_pending` > 0) and re-arms the episode once upstream reads quiet on 2 consecutive
+  ticks (`UPSTREAM_QUIET_TICKS`; 2 × 30 s spans the graph scheduler's tick, so the gap before it
+  queues `graph_cluster` is not mistaken for drained). A pass taken with upstream quiet still
+  spends the episode. `06` #154 records the refinement. New test
+  `insights_refresh_once_after_upstream_catch_up_drains_in_the_idle_episode`; failing-first with
+  the re-arm disabled:
+  ```text
+  test insights::tests::insights_refresh_once_after_upstream_catch_up_drains_in_the_idle_episode ... FAILED
+  assertion `left == right` failed: a drained catch-up refreshes once
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 235 filtered out; finished in 0.01s
+  test insights::tests::insights_refresh_once_after_upstream_catch_up_drains_in_the_idle_episode ... ok
+  test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 235 filtered out; finished in 0.01s
+  ```
+- **`%e` hides nested causes (applied where it applies).** `report_service.rs` now logs
+  `{e:#}` (the whole `anyhow` chain, e.g. the transport cause behind "sidecar chat request
+  failed"). The chain was checked: `crates/inference` contexts are fixed strings, and
+  `format_http_error` already put the sidecar's (capped) error body in the outer message, so no
+  prompt or report text is added. In `worker_pool.rs` the `error` field is the `Outcome`'s
+  `String`, already formatted by each producer, so `{e:#}` does not apply there.
+- **Nit (applied):** the `attempt` log field uses `saturating_add(1)`, like `retry_exhausts_attempts`.
+- Full gate (tests 1670 passed, 0 failed, 17 ignored in total):
+  ```text
+  HEAD 09b4435 on fix/silent-failure-observability
+  $ npm ci
+  [exit 0]
+  $ npm run lint
+  [exit 0]
+  $ npm run build
+  [exit 0]
+  $ node scripts/check-quinn-security.mjs
+  [exit 0]
+  $ node scripts/stage-mcp.mjs
+  [exit 0]
+  $ cargo fmt --all -- --check
+  [exit 0]
+  $ cargo clippy --locked --workspace --all-targets -- -D warnings
+  [exit 0]
+  $ cargo build --locked --workspace
+  [exit 0]
+  $ cargo test --locked --workspace
+  [exit 0]
+  $ git diff --exit-code -- ui/src/bindings
+  [exit 0]
+  $ cargo run --locked -p doctor
+  [exit 0]
+  ALL STEPS PASSED
+  ```
+  **Not verified live:** the re-armed pass needs an idle machine (≥ 5 min) while a graph or
+  session-vector catch-up drains; covered by the unit test only.
