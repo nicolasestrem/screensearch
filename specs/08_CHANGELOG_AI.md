@@ -728,3 +728,15 @@ Second review round: A159's topology trigger uses a hidden top-level window (a m
 window never receives the `WM_DISPLAYCHANGE` broadcast) plus a live display-attach check, and A162
 enforces the vision-before-summary ordering at claim time in the worker pool, not only at enqueue,
 with claim-gate tests.
+
+### 2026-12-06: Reliability U2, shutdown-interrupted report runs requeue (no auto-retry)
+
+A report run cancelled by quitting was saved as FAILED with skipped receipts, against `03 §8c`. It
+now returns to queued and runs at the next start, and a scheduled week is no longer recorded as
+missed because the app quit. The memory pipeline logs skip reasons, failure messages, worker
+start and stop, and pass-error transitions. Verified: full gate (1664/0/17), failing-first unit
+tests, and isolated-profile live quits on both shutdown paths with the requeued run completing on
+relaunch. Automatic retry stays a SPEC proposal (`06` #157).
+Review follow-up: a `stop()` that races a claim is still treated as a shutdown (`cancel ||
+stopping`, cancel re-asserted after the per-claim reset), with a failing-first unit test; full gate
+1665/0/17.

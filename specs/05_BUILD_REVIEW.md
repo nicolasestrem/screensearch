@@ -1997,3 +1997,170 @@ backtrace (`06` #156) has not been seen.
   ```
   **Not verified live:** the install-path flush needs a signed newer release to install; it rests
   on the plugin source cited above.
+
+### 2026-12-06 — Reliability arc, U2: shutdown-interrupted report runs requeue; memory pipeline logging (no auto-retry)
+
+**Scope.** Branch `fix/memory-pipeline-visibility` from `main` `1335a5a`, commit `9b909ac`. U2's
+non-SPEC half only; automatic retry is a SPEC proposal (`06` #157, merged as a
+proposal in #186).
+
+**Spec basis, no amendment.** `03 §8c` already says shutdown "preserves recoverable durable
+state" and "Restart changes interrupted running generation to queued, preserving
+identity/config/window". FAILED is for execution errors. The code broke this. Shutdown sets
+`cancel`, `reports.rs` turns the cancel into an error, and `report_service` maps every error to
+`GENERATION_FAILED`. `process_run` then persisted finished/FAILED, wrote Skipped vault, index and
+Telegram receipts, and `record_failed_weeks` would add a scheduled weekly run to the permanent
+missed weeks.
+
+**Change.**
+- `settle_failed_generation` (pure, beside `settle_generation_failure`) returns a run interrupted
+  by shutdown to queued/null with no error and no result. `process_run` stops before
+  `write_files` and `deliver_telegram` for it. Only `stop()` sets `cancel`, and the worker resets
+  it before each claim.
+- New tracing, with fields limited to IDs, enums, counts and product-authored codes and messages:
+  - the finished line gains `kind` and `error_message`;
+  - INFO when a run is requeued on shutdown, and when the worker starts and stops;
+  - ERROR when startup recovery fails;
+  - `reason` on every skipped Telegram, vault and index receipt;
+  - WARN when a worker pass error first appears or changes, INFO once when it clears.
+- U0's kernel logs are not repeated.
+
+**Two shutdown paths, both observed live.** `reports.rs` checks `cancel` only between model
+passes, and `stop()` waits 5 s before aborting the worker. A quit in the last 5 s of a pass takes
+the cooperative path this change fixes. A quit earlier in a pass is aborted: the run stays
+`running` and startup recovery requeues it. That path was already correct and is unchanged.
+
+**Tests** (failing-first: with the shutdown flag ignored, all three fail; restored, all pass):
+
+```text
+test memory::tests::shutdown_interrupted_generation_is_requeued_not_failed ... FAILED
+test memory::tests::requeued_run_is_claimable_again_and_has_no_receipts ... FAILED
+test memory::weekly::tests::weekly_run_interrupted_by_shutdown_is_not_a_missed_week ... FAILED
+test result: FAILED. 88 passed; 3 failed; 0 ignored; 0 measured; 89 filtered out; finished in 0.17s
+```
+
+```text
+test memory::tests::requeued_run_is_claimable_again_and_has_no_receipts ... ok
+test memory::tests::shutdown_interrupted_generation_is_requeued_not_failed ... ok
+test memory::weekly::tests::weekly_run_interrupted_by_shutdown_is_not_a_missed_week ... ok
+test result: ok. 91 passed; 0 failed; 0 ignored; 0 measured; 89 filtered out; finished in 0.18s
+```
+
+**Full verify sequence (raw step markers, HEAD `9b909ac`):**
+
+```text
+$ npm ci	[exit 0]
+$ npm run lint	[exit 0]
+$ npm run build	[exit 0]
+$ node scripts/check-quinn-security.mjs	[exit 0]
+$ node scripts/stage-mcp.mjs	[exit 0]
+$ cargo fmt --all -- --check	[exit 0]
+$ cargo clippy --locked --workspace --all-targets -- -D warnings	[exit 0]
+$ cargo build --locked --workspace	[exit 0]
+$ cargo test --locked --workspace	[exit 0]
+$ git diff --exit-code -- ui/src/bindings	[exit 0]
+$ cargo run --locked -p doctor	[exit 0]
+ALL STEPS PASSED
+```
+
+Aggregate over 89 `test result:` lines: 1664 passed, 0 failed, 17 ignored (main 1661 + 3 new).
+
+**Live proof, isolated profile `app.screensearchv2c.devlaunchu2`:**
+- Setup:
+  - `ssv2c-evalfixture gen --start 2026-11-30 --weeks 1 --frames-per-week 1500 --no-embeddings`
+    (1,500 frames, 43 sessions, digest `6862976e…`);
+  - answer-model and `llama` sidecar directories junction-linked from the installed profile,
+    read-only use;
+  - daily schedule enabled for 00:30 Europe/Paris, activation backdated to 2026-12-03 00:00 local;
+  - notes folder in the session scratchpad;
+  - Telegram off, API off, close-to-tray off.
+- Quits were sent with `taskkill /PID` (WM_CLOSE). Only the launched processes were stopped. The
+  `llama-server` was confirmed to be the dev app's child (`ParentProcessId` = app pid).
+
+1. Start: three daily runs were enqueued and the first was claimed (`7cb76c54…`, `running`).
+2. Quit at 11:54:26, mid-pass. The memory stop took the full 5 s (`capture stopped` 11:54:26.45 →
+   `sessions scheduler stopped` 11:54:31.46). Aborted path: the row stayed `running`.
+3. Relaunch at 11:55:03. Recovery requeued the run and it was claimed again; `updated_at` moved to
+   11:55:03.869. Startup recovery has no log line of its own; the store returns `()`.
+4. Quit 13 s after a pass started (WM_CLOSE 11:56:59.354Z), inside the cooperative window. Raw lines:
+   ```text
+   2026-12-06T11:56:59.453398Z  INFO kernel: capture stopped
+   2026-12-06T11:57:03.315641Z  INFO screensearch_lib::memory: memory report run interrupted by shutdown; requeued for the next start run_id=7cb76c54-8ae8-4500-9c91-4c9bc3c8b26b kind=Daily
+   2026-12-06T11:57:03.316159Z  INFO screensearch_lib::memory: memory report worker stopped
+   2026-12-06T11:57:03.316516Z  INFO kernel: sessions scheduler stopped
+   ```
+   DB afterwards (`run_id | phase | outcome | error.code | error.message | window_start | updated_at`):
+   ```text
+   7cb76c54-8ae8-4500-9c91-4c9bc3c8b26b | queued | None | None | None | 1796252400000 | 1796558223314
+   e39dd1fc-0868-49ef-97e3-11b167195b88 | queued | None | None | None | 1796338800000 | 1796558044603
+   b9771fda-3bfa-4d2e-8ea0-5a0d21c3b279 | queued | None | None | None | 1796425200000 | 1796558044606
+   deliveries: []
+   ```
+   The worker joined within the 5 s budget (3.9 s) instead of being aborted.
+5. Relaunch: all three runs completed and the requeued run wrote its note.
+   ```text
+   2026-12-06T11:58:10.927009Z  INFO screensearch_lib::memory: memory report generation finished run_id=7cb76c54-8ae8-4500-9c91-4c9bc3c8b26b kind=Daily outcome=Some(Partial) frames_summarized=40
+   2026-12-06T11:58:10.937916Z  INFO screensearch_lib::memory: memory delivery transitioned run_id=7cb76c54-8ae8-4500-9c91-4c9bc3c8b26b destination=Vault state=Succeeded
+   2026-12-06T11:58:10.947561Z  INFO screensearch_lib::memory: memory delivery transitioned run_id=7cb76c54-8ae8-4500-9c91-4c9bc3c8b26b destination=Index state=Succeeded
+   2026-12-06T11:58:10.948434Z  INFO screensearch_lib::memory: memory delivery skipped run_id=7cb76c54-8ae8-4500-9c91-4c9bc3c8b26b destination="telegram" state="skipped" outcome=Some(Partial) reason="Telegram was disabled for this report."
+   ```
+   ```text
+   7cb76c54-8ae8-4500-9c91-4c9bc3c8b26b | finished | PARTIAL | None | None | 1796252400000 | 1796558290925
+   e39dd1fc-0868-49ef-97e3-11b167195b88 | finished | PARTIAL | None | None | 1796338800000 | 1796558352624
+   b9771fda-3bfa-4d2e-8ea0-5a0d21c3b279 | finished | NO_DATA | None | None | 1796425200000 | 1796558352649
+   ```
+   Notes written: `ScreenSearch/Daily/2026-12-03.md`, `2026-12-04.md`, `2026-12-05.md`, `Index.md`.
+   2026-12-05 is NO_DATA because the fixture ends on 2026-12-04. Both real days are PARTIAL with
+   40 frames summarized: that is U5 (`06` #160), not this change.
+
+**Not verified live:** the weekly path (unit test only); the WARN for a failing pass and the
+recovery-failure ERROR (no failure occurred); the requeue fix against a real production shutdown.
+
+**Review follow-up (2026-12-06, PR #187 bot reviews).**
+- **Race between `stop()` and a claim (applied).** `stop()` sets `stopping`, then `cancel`; the
+  worker checks `stopping`, claims, then reset `cancel` to false. A `stop()` landing between the
+  check and the reset erased the cancel, so a genuine failure in that window settled FAILED.
+  `process_run` now reads `shutdown_requested` (`cancel || stopping`; `stopping` is never cleared
+  while the worker runs), and the per-claim reset (`arm_cancel_for_claim`) re-asserts `cancel`
+  when a shutdown already began, so generation still stops cooperatively.
+- **Benign misclassification (documented).** A genuine failure that coincides with a quit is
+  requeued on purpose; the next start retries and settles BLOCKED/FAILED then. Comment in
+  `process_run`.
+- **Test gap (closed).** `shutdown_that_races_a_claim_still_reads_as_interrupted` covers the flag
+  read `process_run` uses. Failing-first: with the old reads (cancel only, plain reset) it fails;
+  restored, it passes:
+  ```text
+  test memory::tests::shutdown_that_races_a_claim_still_reads_as_interrupted ... FAILED
+  test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 180 filtered out; finished in 0.00s
+  test memory::tests::shutdown_that_races_a_claim_still_reads_as_interrupted ... ok
+  test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 180 filtered out; finished in 0.00s
+  ```
+- Full gate (tests 1665 passed, 0 failed, 17 ignored in total):
+  ```text
+  HEAD 55d167f on fix/memory-pipeline-visibility (+ this change, uncommitted at run time)
+  $ npm ci
+  [exit 0]
+  $ npm run lint
+  [exit 0]
+  $ npm run build
+  [exit 0]
+  $ node scripts/check-quinn-security.mjs
+  [exit 0]
+  $ node scripts/stage-mcp.mjs
+  [exit 0]
+  $ cargo fmt --all -- --check
+  [exit 0]
+  $ cargo clippy --locked --workspace --all-targets -- -D warnings
+  [exit 0]
+  $ cargo build --locked --workspace
+  [exit 0]
+  $ cargo test --locked --workspace
+  [exit 0]
+  $ git diff --exit-code -- ui/src/bindings
+  [exit 0]
+  $ cargo run --locked -p doctor
+  [exit 0]
+  ALL STEPS PASSED
+  ```
+  Not re-run live: the change only widens the interrupt condition; the two shutdown paths were
+  observed live above.
