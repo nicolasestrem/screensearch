@@ -49,6 +49,7 @@ mod session_vectors;
 pub mod sessions_intel;
 mod sessions_scheduler;
 pub mod settings;
+mod storage_guard;
 mod throttle;
 mod vision_scheduler;
 mod worker_pool;
@@ -646,6 +647,7 @@ pub use capture_supervisor::{
     REBUILD_BACKOFF_MAX, REBUILD_BACKOFF_START, REBUILD_STABLE_AFTER, STALL_INPUT_FRESH_MS,
 };
 use capture_supervisor::{CaptureHandle, CaptureRuntime, Supervision};
+pub use storage_guard::{LOW_DISK_DETAIL, LOW_DISK_RESUME_MARGIN_BYTES};
 pub use throttle::RELIEF_COOLDOWN_MS;
 pub use worker_pool::process_job;
 
@@ -1046,11 +1048,18 @@ impl Kernel {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.frames_dir.clone());
+        let low_disk = Arc::new(storage_guard::LowDiskGuard {
+            tracker: self.health.clone(),
+            readiness: self.readiness.clone(),
+            events: self.events.clone(),
+            advanced: self.advanced.clone(),
+        });
         let ctx = capture_health::HeartbeatCtx {
             tracker: self.health.clone(),
             store: self.store.clone(),
             disk,
             data_dir,
+            low_disk: Some(low_disk),
         };
         *slot = Some(tokio::spawn(capture_health::run_heartbeat(ctx)));
     }

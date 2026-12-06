@@ -1147,12 +1147,43 @@ fn advanced_storage_bound_sections_parse_and_clamp() {
         .contains("done_retention_days = 30"));
     for (raw, clamped) in [(0, 1), (100_000, 365)] {
         let dir = tempfile::tempdir().unwrap();
-        write_advanced(dir.path(), &format!("[jobs]\ndone_retention_days = {raw}\n"));
+        write_advanced(
+            dir.path(),
+            &format!("[jobs]\ndone_retention_days = {raw}\n"),
+        );
         assert_eq!(
             load_advanced_config(dir.path()).jobs.done_retention_days,
             clamped
         );
     }
+
+    // `storage.max_frames_gb` 100 (0..=10000, 0 = no cap), `storage.min_free_gb` 5 (1..=1000).
+    let defaults = AdvancedConfig::default();
+    assert_eq!(defaults.storage.max_frames_gb, 100);
+    assert_eq!(defaults.storage.min_free_gb, 5);
+    let dir = tempfile::tempdir().unwrap();
+    write_advanced(
+        dir.path(),
+        "[storage]\nmax_frames_gb = 0\nmin_free_gb = 20\n",
+    );
+    let loaded = kernel::settings::load_advanced_config_with_provenance(dir.path());
+    assert_eq!(
+        loaded.config.storage.max_frames_gb, 0,
+        "0 = no cap is legal"
+    );
+    assert_eq!(loaded.config.storage.min_free_gb, 20);
+    assert_eq!(
+        loaded.from_file,
+        ["storage.max_frames_gb", "storage.min_free_gb"]
+    );
+    let dir = tempfile::tempdir().unwrap();
+    write_advanced(
+        dir.path(),
+        "[storage]\nmax_frames_gb = 99999\nmin_free_gb = 0\n",
+    );
+    let clamped = load_advanced_config(dir.path());
+    assert_eq!(clamped.storage.max_frames_gb, 10_000);
+    assert_eq!(clamped.storage.min_free_gb, 1);
 }
 
 #[test]

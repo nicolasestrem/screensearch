@@ -1856,7 +1856,7 @@ Own-window gate: skip only monitors the ScreenSearch window rect intersects; fra
 
 ## 8. Configuration / settings (keys in `settings`)
 
-Every key below lives in the `settings` KV table; 51 of the 52 `file-only` rows are additionally
+Every key below lives in the `settings` KV table; 56 of the 57 `file-only` rows are additionally
 read from `advanced.toml` (app data dir, next to `screensearch.db`) at startup — one `[section]` per
 key prefix (`[capture]`, `[sidecar]`, …) with the suffix as the field name. `app.tray_toast_done` is
 the exception — a settings-KV marker (Where `—`), not an `advanced.toml` key. Thresholds are settings, never hardcoded (`§3b`/`§5`, `04 §4`).
@@ -1946,7 +1946,9 @@ Obsidian folder settings (`memory.*`, owned by those sections and not counted in
 | `sidecar.recycle_enabled` | `true` | file-only | advanced.toml | Recycle the sidecar process when committed host RAM crosses the ceiling; mitigates the upstream llama.cpp multimodal memory leak (`07` #72). |
 | `sidecar.recycle_rss_mb` | `0` = auto | file-only | advanced.toml | Auto → ceiling derived from total installed RAM, else clamp 8192..=131072 — the committed-RAM ceiling in MiB at which the sidecar is recycled. The 8 GiB floor matches the auto-ceiling minimum so an explicit value clears the vision model's ~6.8 GB warmup baseline and cannot trigger a recycle loop; 0 is recommended for most users. Resolved once at supervisor construction like `sidecar.idle_ttl_secs`, so changes apply on app restart. |
 | `storage.jpeg_quality` | `—` | deleted | — | Retired 0.3.2 PR5, provably inert since the lossless-WebP storage path (its own UI hint said it "has no effect today"); no live consumer. |
+| `storage.max_frames_gb` | `100` | file-only | advanced.toml | Clamp 0..=10000, `0` = no cap. The hourly sweep measures the frames directory once and degrades the oldest screenshots (retention path) until usage is ≤ 90 % of the cap. GiB units. That measurement is what `/v1/health` serves as `disk.frames_bytes` (`§7f.6`); `0` disables the degrading, not the measurement. |
 | `storage.max_width` | `1280` | UI | Data | Stored frame width cap; OCR runs on the full-res frame before this resize. |
+| `storage.min_free_gb` | `5` | file-only | advanced.toml | Clamp 1..=1000. Checked at every heartbeat. Below it, capture stores nothing (skip `low_disk`), `readiness.capture = error` "low disk space", one toast; the sweep degrades the oldest screenshots first. Resumes automatically at the threshold + 1 GiB. The heartbeat reads free space before its store read, so a wedged store cannot keep capture writing; an unmeasurable reading holds the current state. |
 | `storage.retention_days` | `30` | UI | Data | Days before a screenshot is deleted and its frame degrades to text (row, raw/content text, line spans, embeddings kept; `image_purged=1`); `0` keeps screenshots. Retention never deletes rows. |
 | `text.chrome_protect_min_chars` | `48` | file-only | advanced.toml | Lines longer than this are never suppressed for repeating. |
 | `text.chrome_region_buckets` | `8` | file-only | advanced.toml | Grid resolution for `region_bucket`. |

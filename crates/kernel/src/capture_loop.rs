@@ -120,6 +120,11 @@ pub(crate) async fn run_capture_loop_observed(
                     let captured_at = frame.captured_at;
                     if let Some(health) = &health {
                         health.record_grabbed();
+                        // Low disk (A166): store nothing, before any OCR or encode work.
+                        if health.low_disk() {
+                            health.record_skip(CaptureSkipReason::LowDisk);
+                            continue;
+                        }
                     }
                     match process_frame(&ctx, frame).await {
                         Ok(()) => {
@@ -440,7 +445,52 @@ mod tests {
             assert_eq!(w.skipped[CaptureSkipReason::ProcessError.index()], 0);
             // Only the second frame was stored, with its embed job.
             assert_eq!(store.job_stats().await.unwrap().pending, 1);
-            assert!(db.get_frame(1).await.unwrap().is_some_and(|f| f.captured_at == 2_000));
+            assert!(db
+                .get_frame(1)
+                .await
+                .unwrap()
+                .is_some_and(|f| f.captured_at == 2_000));
+        }
+
+        /// While the data volume is low (A166) a grabbed frame is neither OCRed nor stored,
+        /// and each one counts as `low_disk`.
+        #[tokio::test]
+        async fn low_disk_stores_nothing_and_counts_each_frame() {
+            let tmp = tempfile::tempdir().unwrap();
+            let db = Arc::new(store::SqliteStore::open_in_memory().unwrap());
+            let store: Arc<dyn Store> = db.clone();
+            let ocr = Arc::new(HangsOnce(AtomicUsize::new(1)));
+            let (events, _rx) = broadcast::channel(16);
+            let (_stop_tx, stop_rx) = watch::channel(false);
+            let ctx = LoopCtx {
+                store: store.clone(),
+                ocr: ocr.clone(),
+                frames_dir: tmp.path().join("frames"),
+                events,
+                enrich_embed_text: true,
+                max_width: 0,
+                chrome_suppress_min_seen: 12,
+                chrome_protect_min_chars: 48,
+                chrome_region_buckets: 8,
+                pending_demand: Arc::new(std::sync::Mutex::new(None)),
+                ocr_timeout: Duration::from_secs(5),
+            };
+            let health = Arc::new(CaptureHealthTracker::new());
+            health.set_low_disk(true);
+            run_capture_loop_observed(
+                Box::new(Replay(VecDeque::from([frame(1_000), frame(2_000)]))),
+                ctx,
+                stop_rx,
+                None,
+                Some(health.clone()),
+            )
+            .await;
+            let w = health.close_window();
+            assert_eq!((w.grabbed, w.stored), (2, 0));
+            assert_eq!(w.skipped[CaptureSkipReason::LowDisk.index()], 2);
+            assert_eq!(ocr.0.load(Ordering::SeqCst), 1, "OCR was never called");
+            assert!(db.get_frame(1).await.unwrap().is_none());
+            assert!(!tmp.path().join("frames").exists(), "no WebP written");
         }
     }
 

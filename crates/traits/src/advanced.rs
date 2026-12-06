@@ -33,6 +33,7 @@ pub struct AdvancedConfig {
     pub reports: ReportsAdvanced,
     pub resume: ResumeAdvanced,
     pub sidecar: SidecarAdvanced,
+    pub storage: StorageAdvanced,
     pub text: TextAdvanced,
     pub throttle: ThrottleAdvanced,
 }
@@ -99,6 +100,9 @@ impl AdvancedConfig {
             .sidecar
             .device
             .and_then(|device| (!device.trim().is_empty()).then(|| device.trim().to_string()));
+
+        self.storage.max_frames_gb = clamp_u32(self.storage.max_frames_gb, 0, 10_000);
+        self.storage.min_free_gb = clamp_u32(self.storage.min_free_gb, 1, 1_000);
 
         self.text.chrome_protect_min_chars =
             clamp_u32(self.text.chrome_protect_min_chars, 1, 4_096);
@@ -358,6 +362,30 @@ impl Default for SidecarAdvanced {
             ngl: 99,
             recycle_enabled: true,
             recycle_rss_mb: 0,
+        }
+    }
+}
+
+/// `[storage]` - disk bounds for the frames folder and the data volume (`storage.*`, A166).
+/// The `UI` keys `storage.max_width` / `storage.retention_days` stay in [`crate::Settings`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../ui/src/bindings/")]
+#[serde(default)]
+pub struct StorageAdvanced {
+    /// `storage.max_frames_gb` - frames-folder cap in GiB; over it the hourly sweep degrades
+    /// the oldest screenshots to text until usage is at most 90 % of the cap. `0` = no cap.
+    /// Clamp 0..=10000.
+    pub max_frames_gb: u32,
+    /// `storage.min_free_gb` - below this much free space (GiB) on the data volume capture
+    /// stores nothing until free space is back at the threshold + 1 GiB. Clamp 1..=1000.
+    pub min_free_gb: u32,
+}
+
+impl Default for StorageAdvanced {
+    fn default() -> Self {
+        Self {
+            max_frames_gb: 100,
+            min_free_gb: 5,
         }
     }
 }

@@ -2506,9 +2506,40 @@ async fn retention_sweeper(store: Arc<SqliteStore>, kernel: Arc<Kernel>, data_di
             Ok(_) => {}
             Err(e) => tracing::warn!(error = %e, "retention sweep failed"),
         }
+        let advanced = kernel.advanced_config();
+        // Frames cap (`03 §8` `storage.max_frames_gb`, A166): one measurement per sweep, which
+        // is what `/v1/health` serves as `disk.frames_bytes`; over the cap the oldest
+        // screenshots degrade to text until usage is at most 90 % of it.
+        let cap_bytes =
+            u64::from(advanced.storage.max_frames_gb).saturating_mul(storage_sweep::GIB);
+        match storage_sweep::measure_and_cap(&store, &data_dir, cap_bytes).await {
+            Ok(out) => {
+                kernel
+                    .health_tracker()
+                    .record_frames_bytes(out.remaining, now_ms());
+                if out.degraded > 0 {
+                    tracing::info!(
+                        measured_bytes = out.measured,
+                        remaining_bytes = out.remaining,
+                        cap_bytes,
+                        degraded = out.degraded,
+                        "frames cap: oldest screenshots degraded to text"
+                    );
+                    // Keep "retention" in the message: useLiveEvents refreshes storage stats on it.
+                    kernel.emit_toast(
+                        ToastLevel::Info,
+                        format!(
+                            "Storage cap reached: retention expired the {} oldest screenshots (text kept)",
+                            out.degraded
+                        ),
+                    );
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "frames cap sweep failed"),
+        }
         // Done-job pruning (`03 §5`, A166): `jobs.done_retention_days` is file-only, read at
         // startup and served by the kernel for its lifetime.
-        let retention_days = kernel.advanced_config().jobs.done_retention_days;
+        let retention_days = advanced.jobs.done_retention_days;
         let started = std::time::Instant::now();
         match storage_sweep::prune_done_jobs(&store, retention_days, now_ms()).await {
             Ok(pruned) if pruned > 0 => tracing::info!(
@@ -2545,28 +2576,15 @@ async fn run_retention_once(
         .map_err(|e| e.to_string())?;
     let mut degraded = 0_u64;
     for frame in candidates {
-        if let Some(path) = safe_frame_path(data_dir, &frame.image_path) {
-            if let Err(e) = std::fs::remove_file(&path) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    // Leave image_purged=0 so a transient failure (AV/indexer sharing
-                    // violation) is retried next sweep instead of marking the row text-only
-                    // while its file lingers.
-                    tracing::warn!(path = %path.display(), error = %e, "retention could not delete frame image");
-                    continue;
-                }
-            }
+        // Delete the file, then collapse the per-word `text_spans` to per-line and mark
+        // `image_purged = 1` in one transaction (`07` #73a); a failure leaves the frame for
+        // the next sweep. Shared with the frames cap (`storage_sweep`, A166).
+        if storage_sweep::expire_screenshot(&store, data_dir, &frame)
+            .await
+            .is_some()
+        {
+            degraded += 1;
         }
-        // Degrade the frame in the DB atomically: collapse the now-permanent per-word
-        // `text_spans` to per-line AND mark `image_purged = 1` in one transaction (`07` #73a).
-        // Atomic so a transient failure never leaves the row flagged purged with its per-word rows
-        // stranded — the sweep only re-lists `image_purged = 0`, so on error we `continue` with the
-        // flag unset and the whole frame is retried next sweep (the file is already gone; the next
-        // `remove_file` tolerates NotFound). The FrameReconstruction stays intact (line-level).
-        if let Err(e) = store.degrade_frame_to_text(frame.frame_id).await {
-            tracing::error!(frame_id = frame.frame_id, error = %e, "retention could not degrade frame to text");
-            continue;
-        }
-        degraded += 1;
     }
     if degraded > 0 {
         // Keep "retention" in the message — useLiveEvents refreshes storage stats on it.

@@ -6,10 +6,11 @@ import type { OverlayAdvanced } from "./OverlayAdvanced";
 import type { ReportsAdvanced } from "./ReportsAdvanced";
 import type { ResumeAdvanced } from "./ResumeAdvanced";
 import type { SidecarAdvanced } from "./SidecarAdvanced";
+import type { StorageAdvanced } from "./StorageAdvanced";
 import type { TextAdvanced } from "./TextAdvanced";
 import type { ThrottleAdvanced } from "./ThrottleAdvanced";
 
 /**
  * Every `file-only` key from `03 §8`, typed and grouped by prefix.
  */
-export type AdvancedConfig = { capture: CaptureAdvanced, enrich: EnrichAdvanced, jobs: JobsAdvanced, overlay: OverlayAdvanced, reports: ReportsAdvanced, resume: ResumeAdvanced, sidecar: SidecarAdvanced, text: TextAdvanced, throttle: ThrottleAdvanced, };
+export type AdvancedConfig = { capture: CaptureAdvanced, enrich: EnrichAdvanced, jobs: JobsAdvanced, overlay: OverlayAdvanced, reports: ReportsAdvanced, resume: ResumeAdvanced, sidecar: SidecarAdvanced, storage: StorageAdvanced, text: TextAdvanced, throttle: ThrottleAdvanced, };

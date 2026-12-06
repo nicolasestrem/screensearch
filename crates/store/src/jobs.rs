@@ -551,7 +551,13 @@ mod prune_tests {
     const NOW: i64 = 1_800_000_000_000;
 
     /// Inserts one job row directly with an explicit state and `updated_at`.
-    async fn row(store: &SqliteStore, kind: &'static str, frame: Option<i64>, state: &'static str, updated_at: i64) {
+    async fn row(
+        store: &SqliteStore,
+        kind: &'static str,
+        frame: Option<i64>,
+        state: &'static str,
+        updated_at: i64,
+    ) {
         store
             .with_conn(move |conn| {
                 conn.execute(
@@ -606,9 +612,16 @@ mod prune_tests {
         let pruned = store.prune_done_jobs(NOW - 7 * DAY, 5_000).await.unwrap();
         assert_eq!(pruned, 6, "the five embed_text rows and the cluster row");
         let after = store.graph_backfill_status().await.unwrap();
-        assert_eq!(after, before, "cursor, done_extract and the pending counts are unchanged");
         assert_eq!(
-            count(&store, "SELECT COUNT(*) FROM jobs WHERE kind = 'graph_extract'").await,
+            after, before,
+            "cursor, done_extract and the pending counts are unchanged"
+        );
+        assert_eq!(
+            count(
+                &store,
+                "SELECT COUNT(*) FROM jobs WHERE kind = 'graph_extract'"
+            )
+            .await,
             6
         );
     }
@@ -659,10 +672,17 @@ mod prune_tests {
         row(&store, "embed_text", None, "done", NOW - 7 * DAY).await;
         let cutoff = NOW - 7 * DAY;
         assert_eq!(store.prune_done_jobs(cutoff, 7).await.unwrap(), 7);
-        assert_eq!(store.prune_done_jobs(cutoff, u32::MAX).await.unwrap(), 4_996);
+        assert_eq!(
+            store.prune_done_jobs(cutoff, u32::MAX).await.unwrap(),
+            4_996
+        );
         assert_eq!(store.prune_done_jobs(cutoff, u32::MAX).await.unwrap(), 0);
         assert_eq!(store.prune_done_jobs(cutoff, 0).await.unwrap(), 0);
-        assert_eq!(count(&store, "SELECT COUNT(*) FROM jobs").await, 1, "the boundary row");
+        assert_eq!(
+            count(&store, "SELECT COUNT(*) FROM jobs").await,
+            1,
+            "the boundary row"
+        );
     }
 
     #[tokio::test]

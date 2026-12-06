@@ -457,6 +457,10 @@ pub fn load_advanced_config_with_provenance(data_dir: &Path) -> AdvancedConfigLo
         recycle_enabled => "recycle_enabled",
         recycle_rss_mb => "recycle_rss_mb",
     });
+    let storage = advanced_section!(table, dirty, from_file, "storage", defaults.storage.clone(), {
+        max_frames_gb => "max_frames_gb",
+        min_free_gb => "min_free_gb",
+    });
     let text = advanced_section!(table, dirty, from_file, "text", defaults.text.clone(), {
         chrome_protect_min_chars => "chrome_protect_min_chars",
         chrome_region_buckets => "chrome_region_buckets",
@@ -494,6 +498,7 @@ pub fn load_advanced_config_with_provenance(data_dir: &Path) -> AdvancedConfigLo
         reports,
         resume,
         sidecar,
+        storage,
         text,
         throttle,
     }
