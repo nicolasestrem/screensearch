@@ -342,6 +342,8 @@ fn read_foreground(
             break;
         }
         nodes += 1;
+        // Reported per node, so a walk that returns early with an error still logs its count.
+        *walked_nodes = nodes;
 
         // ONE cross-process call fetches all of this node's properties (+ the `ValuePattern`)
         // into a cached copy; every property read below is then in-process. On a transient
@@ -445,7 +447,6 @@ fn read_foreground(
         }
     }
 
-    *walked_nodes = nodes;
     let elapsed_ms = start.elapsed().as_millis() as u64;
     tracing::debug!(nodes, spans = spans.len(), elapsed_ms, "uia walk complete");
     // NOTE: the rate-limited "hit its latency budget" warning now lives in `worker_main`,
