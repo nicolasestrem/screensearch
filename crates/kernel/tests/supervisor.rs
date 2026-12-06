@@ -556,10 +556,12 @@ async fn a_rebuilt_source_that_never_delivers_backs_off_inside_one_episode() {
         "the second stall of a source that never delivered is a failed attempt"
     );
     assert_eq!(k.health_status("v".into(), 0).capture.rebuilds_total, 2);
-    let errors = toasts(&mut events)
-        .into_iter()
-        .filter(|t| t.0 == ToastLevel::Error)
-        .count();
-    assert_eq!(errors, 1, "one error toast per episode");
+    let t = toasts(&mut events);
+    let errors = t.iter().filter(|t| t.0 == ToastLevel::Error).count();
+    let infos = t.iter().filter(|t| t.0 == ToastLevel::Info).count();
+    assert_eq!(errors, 1, "one error toast per episode: {t:?}");
+    // "Recovered" means the rebuilt source answered a cycle, so the second build (which
+    // answered `no_frame` and stalled again) announced recovery too (`03 §7k`).
+    assert_eq!(infos, 2, "one recovery toast per answered rebuild: {t:?}");
     k.stop_capture().await;
 }
