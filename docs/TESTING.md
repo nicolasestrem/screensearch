@@ -861,3 +861,59 @@ F3 G1–G6 shipped in v0.4.2 on automated tests plus the Windows CI and native t
    weeks, older weeks listed as missed).
 5. Only with an explicitly authorized test recipient, enable the weekly Telegram consent and
    inspect a live weekly digest. Automated rendering tests do not prove a message arrived.
+
+## 72-hour soak (`scripts/soak-check.mjs`, reliability arc 2026-12)
+
+A soak leaves the app running unattended for three days and checks, from the outside, that capture
+kept cycling, recovered after display and session events, and that nothing died, piled up or
+crashed. The checker reads only the authenticated `GET /v1/health` (`03 §7c`, `§7f.6`) and the app's
+log folder. It changes no product behaviour.
+
+**Which app.** Your choice: an installed release, or a dev build in an isolated profile
+(`docs/DEV_STATE_OVERRIDE.md`: an external config with its own `identifier` and `productName`,
+launched with `npm run dev -- --config <overlay>`). Either way, enable the API in Settings → API
+(note the port; use a different one from any other running copy) and copy a token.
+
+**Commands** (PowerShell; the token is read only from the environment and is never printed or
+written):
+
+```powershell
+$env:SCREENSEARCH_API_TOKEN = "<token>"
+node scripts/soak-check.mjs watch --url http://127.0.0.1:<port> --out soak.jsonl
+# in a second terminal, after each manual action below:
+node scripts/soak-check.mjs mark --out soak.jsonl "resolution change"
+# at the end (exit 0 = pass, 1 = fail):
+node scripts/soak-check.mjs report --out soak.jsonl --logs "<app data dir>/logs" --min-hours 72
+```
+
+`--url` has no default, so the checker can never point at an app by accident. `watch` samples every
+60 s; a gap of more than 3 minutes between samples (sleep, the script stopped) counts as "not
+observed": it is neither a failure nor coverage. `report` also takes `--min-free-gb` (default 5,
+the `storage.min_free_gb` default) and `--heartbeat` (default `capture heartbeat`).
+
+**Actions during the run**, each followed by `mark`: lock the screen for 10 minutes; sleep and
+resume; unplug and replug a monitor; change the resolution; connect and disconnect by RDP; press
+Win+Ctrl+Shift+B (graphics driver reset); leave the machine idle overnight; run a manual vision
+batch; let a scheduled daily report run.
+
+**What each check means when it fails**
+
+| Check | Fails when | Points to |
+|---|---|---|
+| Duration | observed time < `--min-hours` | the run was too short or the machine slept a lot |
+| Health reachable | more than 2 failed fetches in a row while observed | the app or its API listener is down or hung |
+| Snapshot fresh | `observed_at − snapshot_at` > 180 s | the 60 s heartbeat task stalled |
+| Capture alive | `capture.last_cycle_at` did not advance for 180 s while capturing (locked-only windows and `recovering` excused) | a capture stall the supervisor did not catch |
+| Recovery | capture not `running` with a new cycle within 60 s (plus one sample) of a `mark` or a `recovering` state | the supervisor's rebuild path |
+| No new dead jobs | `dead_jobs` rose above its first value | an enrichment job exhausted its retries; read the log around it |
+| Queue drains | a kind ends above 1000 pending, above twice its start, with a slope over +100/h | a backlog that never catches up |
+| Disk | `data_free_bytes` fell below `--min-free-gb` | storage bounds |
+| Log heartbeat | no `capture heartbeat` line for 180 s inside observed, capturing time | the heartbeat or the log writer |
+| No crash | a "previous run ended uncleanly" line with cause `same boot`, or a `panic.log` record, during the run | a crash: read `panic.log` |
+| Errors | any `ERROR` line (listed by fixed message and count, never fields) | the named subsystem |
+
+A pass means every row says PASS and the last line is `SOAK PASSED`. `last_frame_at` is not a
+check: a frame is stored only when the screen changes, so a quiet screen is legitimate.
+
+Tests: `node --test scripts/soak-check.test.mjs` (synthetic inputs, plus one run of `watch`
+against a local stub server proving the token is sent but never printed or written).
