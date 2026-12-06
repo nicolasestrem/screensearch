@@ -649,6 +649,84 @@ mod tests {
         );
     }
 
+    /// Hub suppression (`03 §7h.4`, `06` #163) at the store level: a hub entity seeds no
+    /// thread, yet its entity row and every `session_entities` link stay persisted.
+    #[tokio::test]
+    async fn a_hub_seeds_no_thread_but_keeps_its_links() {
+        let store = test_store().await;
+        // Twelve sessions all on github.com (the URL host is a `domain` entity in every one:
+        // df 12 > cap 10), six on repo alpha and six on repo beta.
+        let mut sessions = Vec::new();
+        for index in 0..12_i64 {
+            let started_at = index * 1_000_000;
+            let session =
+                insert_session(store.as_ref(), started_at, Some(started_at + 500_000)).await;
+            let repo = if index < 6 { "alpha" } else { "beta" };
+            let frame_id = insert_frame(
+                store.as_ref(),
+                started_at + 100_000,
+                &format!("https://github.com/acme/{repo}"),
+            )
+            .await;
+            assert_eq!(
+                store
+                    .assign_frames_session(&[frame_id], Some(session))
+                    .await
+                    .expect("assign frame"),
+                1
+            );
+            crate::graph_extract::extract_frame(store.as_ref(), frame_id)
+                .await
+                .expect("extract frame");
+            sessions.push(session);
+        }
+        run_pass(store.as_ref(), 100_000_000)
+            .await
+            .expect("cluster pass");
+
+        let input = store
+            .graph_cluster_input(100_000_000)
+            .await
+            .expect("cluster input");
+        let hub_links: Vec<_> = input
+            .links
+            .iter()
+            .filter(|link| link.canonical_name == "github.com")
+            .collect();
+        assert_eq!(hub_links.len(), 12, "every hub link is still persisted");
+        let hub_id = hub_links[0].entity_id;
+
+        let threads = store.graph_stored_threads().await.expect("threads");
+        assert_eq!(
+            threads.len(),
+            2,
+            "the hub no longer chains the groups: {threads:?}"
+        );
+        for thread in &threads {
+            assert!(
+                !thread
+                    .cluster_key
+                    .trim_start_matches(graph::clustering::CLUSTER_KEY_PREFIX)
+                    .split(',')
+                    .any(|id| id == hub_id.to_string()),
+                "the hub is in no cluster_key"
+            );
+            assert_ne!(thread.title, "github.com");
+        }
+        let mut memberships: Vec<BTreeSet<i64>> = threads
+            .iter()
+            .map(|thread| thread.sessions.iter().map(|m| m.session_id).collect())
+            .collect();
+        memberships.sort();
+        assert_eq!(
+            memberships,
+            vec![
+                sessions[..6].iter().copied().collect::<BTreeSet<i64>>(),
+                sessions[6..].iter().copied().collect::<BTreeSet<i64>>(),
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn sessions_without_a_shared_strong_entity_form_no_thread() {
         let store = test_store().await;

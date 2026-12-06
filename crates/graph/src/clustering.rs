@@ -48,6 +48,14 @@
 //! - `first_seen_at` is the earliest member `started_at`; `last_seen_at` is the latest member
 //!   end, with an open session (`ended_at` NULL) ending at the input's `now_ms`.
 //!
+//! - **Hub suppression (`03 §7h.4`, amended 2026-12, `06` #163).** An entity seeds edges only
+//!   while it is specific: its strong document frequency `df(e)` (distinct input sessions
+//!   holding a link to it at `>= SEED_CONFIDENCE_MIN`) must be at most
+//!   `max(HUB_DF_FLOOR, floor(HUB_DF_SHARE * N))`, `N` being the input sessions with at least
+//!   one strong link ([`hub_df_cap`]). A hub keeps its rows and links (the clusterer never
+//!   touches them); here it joins no sessions, names no thread and enters no `cluster_key`.
+//!   `df` is computed from the same input as the edges, so clustering stays deterministic.
+//!
 //! [`plan_threads`] is the entry point the job layer uses. Before clustering it removes every
 //! session that already belongs to an override-managed stored thread (`crate::overrides`): a
 //! managed thread keeps its persisted membership and is never re-clustered, so a merge or a
@@ -75,6 +83,22 @@ pub const FULL_WEIGHT_GAP_MS: i64 = 7 * DAY_MS;
 
 /// No edge at or beyond this gap (30 days, `03 §7h.4`).
 pub const MAX_GAP_MS: i64 = 30 * DAY_MS;
+
+/// Hub suppression floor: an entity in at most this many strong input sessions is never a
+/// hub, however small the input (`03 §7h.4`, `06` #163; a named constant, not a setting).
+pub const HUB_DF_FLOOR: usize = 10;
+
+/// Hub suppression share: above `floor(HUB_DF_SHARE * N)` strong input sessions (and above
+/// [`HUB_DF_FLOOR`]) an entity is a hub (`03 §7h.4`, `06` #163).
+pub const HUB_DF_SHARE: f64 = 0.5;
+
+/// The largest strong document frequency an entity may have and still seed edges, for `n`
+/// input sessions with at least one strong link: `max(HUB_DF_FLOOR, floor(HUB_DF_SHARE * n))`.
+pub fn hub_df_cap(n: usize) -> usize {
+    // `n` is a session count; the product is exact for any realistic count.
+    let share = (HUB_DF_SHARE * n as f64).floor() as usize;
+    HUB_DF_FLOOR.max(share)
+}
 
 /// Prefix of every clusterer-derived `threads.cluster_key` (`seed:<id>,<id>`).
 pub const CLUSTER_KEY_PREFIX: &str = "seed:";
@@ -231,7 +255,17 @@ impl UnionFind {
 /// The returned drafts are sorted by `cluster_key` so the output is stable. Sessions without
 /// a strong link are absent from every thread.
 pub fn cluster_sessions(input: &GraphClusterInput) -> Vec<ThreadDraft> {
-    let by_entity = seed_links(input);
+    let mut by_entity = seed_links(input);
+
+    // Hub suppression (`03 §7h.4`, `06` #163): `N` counts the input sessions with at least one
+    // strong link, `df` the distinct strong input sessions per entity. A hub is dropped from
+    // the seed map only; its rows and links stay persisted.
+    let strong_sessions: BTreeSet<i64> = by_entity
+        .values()
+        .flat_map(|sessions| sessions.keys().copied())
+        .collect();
+    let cap = hub_df_cap(strong_sessions.len());
+    by_entity.retain(|_, sessions| sessions.len() <= cap);
 
     // Sessions with at least one strong link are the only cluster candidates.
     let mut seed_sessions: BTreeSet<i64> = BTreeSet::new();
@@ -779,5 +813,164 @@ mod tests {
         assert_eq!(threads.len(), 1, "{threads:?}");
         assert_eq!(threads[0].first_seen_at, first_start.min(second_start));
         assert_eq!(threads[0].last_seen_at, now_ms.max(first_end));
+    }
+
+    // ---- Hub suppression (`03 §7h.4`, amended 2026-12, `06` #163) ----
+
+    const HUB: &str = r"C:/Users/x/AppData/Local/tool/tool.exe";
+
+    /// `count` sessions one hour apart (all inside the 7-day full-weight window), ids `1..=count`.
+    fn hourly_sessions(count: i64) -> Vec<GraphSessionInterval> {
+        (1..=count)
+            .map(|id| {
+                let start = BASE_MS + id * HOUR_MS;
+                session(id, start, Some(start + HOUR_MS / 2))
+            })
+            .collect()
+    }
+
+    fn last_seen(session_id: i64) -> i64 {
+        BASE_MS + session_id * HOUR_MS + HOUR_MS / 2
+    }
+
+    /// Every session also holds one private strong entity (`1000 + id`, df 1), so it counts in
+    /// `N` without joining anything by itself.
+    fn private_links(count: i64) -> Vec<GraphClusterLink> {
+        (1..=count)
+            .map(|id| link(id, 1000 + id, "private", 0.95, last_seen(id)))
+            .collect()
+    }
+
+    fn links_for(
+        entity_id: i64,
+        name: &str,
+        sessions: impl IntoIterator<Item = i64>,
+    ) -> Vec<GraphClusterLink> {
+        sessions
+            .into_iter()
+            .map(|id| link(id, entity_id, name, 0.95, last_seen(id)))
+            .collect()
+    }
+
+    fn key_ids(thread: &ThreadDraft) -> Vec<i64> {
+        thread
+            .cluster_key
+            .trim_start_matches(CLUSTER_KEY_PREFIX)
+            .split(['#', ','])
+            .take_while(|part| !part.is_empty())
+            .filter_map(|part| part.parse().ok())
+            .collect()
+    }
+
+    /// The star: 12 sessions all share hub 99, sessions 1-6 share repo 10, 7-12 share repo 11.
+    fn star_input() -> GraphClusterInput {
+        let mut links = links_for(99, HUB, 1..=12);
+        links.extend(links_for(10, ALPHA, 1..=6));
+        links.extend(links_for(11, BETA, 7..=12));
+        input(NOW_MS, hourly_sessions(12), links)
+    }
+
+    #[test]
+    fn cap_uses_the_floor_for_small_inputs() {
+        assert_eq!(HUB_DF_FLOOR, 10);
+        assert_eq!(HUB_DF_SHARE, 0.5);
+        assert_eq!(hub_df_cap(0), 10);
+        assert_eq!(hub_df_cap(12), 10);
+        assert_eq!(hub_df_cap(21), 10);
+        assert_eq!(hub_df_cap(22), 11);
+        assert_eq!(hub_df_cap(44), 22);
+        assert_eq!(hub_df_cap(45), 22);
+    }
+
+    #[test]
+    fn a_hub_star_with_two_disjoint_repo_groups_gives_two_threads_not_one() {
+        let threads = cluster_sessions(&star_input());
+        assert_eq!(threads.len(), 2, "{threads:?}");
+        assert_eq!(member_ids(&threads[0]), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(member_ids(&threads[1]), vec![7, 8, 9, 10, 11, 12]);
+        assert_eq!(threads[0].cluster_key, cluster_key(&[10]));
+        assert_eq!(threads[1].cluster_key, cluster_key(&[11]));
+        assert_eq!(threads[0].title, ALPHA);
+        assert_eq!(threads[1].title, BETA);
+    }
+
+    #[test]
+    fn the_hub_is_in_no_cluster_key_or_title() {
+        for thread in cluster_sessions(&star_input()) {
+            assert!(!key_ids(&thread).contains(&99), "{thread:?}");
+            assert_ne!(thread.title, HUB);
+        }
+    }
+
+    #[test]
+    fn without_the_cap_the_same_star_would_chain_into_one_thread() {
+        // Guard the fixture itself: drop the hub below the floor by removing two of its links
+        // (df 10 = cap), and it seeds again, chaining both groups into one thread.
+        let mut links = links_for(99, HUB, 1..=10);
+        links.extend(links_for(10, ALPHA, 1..=6));
+        links.extend(links_for(11, BETA, 7..=12));
+        let threads = cluster_sessions(&input(NOW_MS, hourly_sessions(12), links));
+        assert_eq!(threads.len(), 1, "{threads:?}");
+        assert!(key_ids(&threads[0]).contains(&99));
+    }
+
+    #[test]
+    fn an_entity_at_the_cap_still_seeds_and_one_above_does_not() {
+        // N = 12 strong sessions (each holds a private entity), so the cap is the floor, 10.
+        let mut at_cap = private_links(12);
+        at_cap.extend(links_for(50, ALPHA, 1..=10));
+        let threads = cluster_sessions(&input(NOW_MS, hourly_sessions(12), at_cap));
+        assert_eq!(threads.len(), 1, "{threads:?}");
+        assert_eq!(member_ids(&threads[0]), (1..=10).collect::<Vec<i64>>());
+        assert_eq!(threads[0].cluster_key, cluster_key(&[50]));
+
+        let mut above_cap = private_links(12);
+        above_cap.extend(links_for(50, ALPHA, 1..=11));
+        let threads = cluster_sessions(&input(NOW_MS, hourly_sessions(12), above_cap));
+        assert!(
+            threads.is_empty(),
+            "df = cap + 1 joins nothing: {threads:?}"
+        );
+    }
+
+    #[test]
+    fn df_counts_only_strong_links_and_only_input_sessions() {
+        // Entity 50 has 10 strong links to input sessions (df 10 = cap). Five weak (0.6) links
+        // to other input sessions and three strong links to sessions outside the input must
+        // not count toward df, or it would read as 15 or 13 and become a hub.
+        let mut links = links_for(50, ALPHA, 1..=10);
+        links.extend((11..=15).map(|id| link(id, 50, ALPHA, 0.6, last_seen(id))));
+        links.extend((900..=902).map(|id| link(id, 50, ALPHA, 0.95, last_seen(1))));
+        let threads = cluster_sessions(&input(NOW_MS, hourly_sessions(15), links));
+        assert_eq!(threads.len(), 1, "{threads:?}");
+        assert_eq!(member_ids(&threads[0]), (1..=10).collect::<Vec<i64>>());
+    }
+
+    #[test]
+    fn legitimate_repo_under_the_cap_still_seeds() {
+        // The production shape (Q5): N = 44, the executable hub in 31 sessions, the real
+        // project repo in 16. Cap = max(10, 22) = 22: the hub is cut, the project seeds.
+        const CONVEYOR: &str = "github.com/acme/conveyor";
+        let mut links = private_links(44);
+        links.extend(links_for(99, HUB, 1..=31));
+        links.extend(links_for(70, CONVEYOR, 1..=16));
+        let threads = cluster_sessions(&input(NOW_MS, hourly_sessions(44), links));
+        assert_eq!(threads.len(), 1, "{threads:?}");
+        assert_eq!(member_ids(&threads[0]), (1..=16).collect::<Vec<i64>>());
+        assert_eq!(threads[0].cluster_key, cluster_key(&[70]));
+        assert_eq!(threads[0].title, CONVEYOR);
+    }
+
+    #[test]
+    fn clustering_with_a_hub_present_is_deterministic_under_shuffle() {
+        let ordered = star_input();
+        let first = cluster_sessions(&ordered);
+        let mut shuffled = ordered.clone();
+        shuffled.sessions.reverse();
+        shuffled.links.reverse();
+        // A different, non-reversal permutation too.
+        shuffled.links.rotate_left(7);
+        assert_eq!(first, cluster_sessions(&shuffled));
+        assert_eq!(first, cluster_sessions(&ordered));
     }
 }

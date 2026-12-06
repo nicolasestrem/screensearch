@@ -1571,6 +1571,32 @@ useful with the model lane disabled.
 Dedup identity is `UNIQUE(kind, normalized_key)` where `normalized_key` is lowercase, trimmed and
 path/URL-normalized; aliases are unique per `(entity_id, alias)`.
 
+**Rule table (amended 2026-12, `06` #164).** The P5 rule table, previously recorded only in the
+P5 kickoff and `05`, is tracked here; the values are constants of `crates/graph`
+(`extraction::confidence`), pinned by a unit test:
+
+| Source | Rule | Kind | Confidence |
+|---|---|---|---|
+| browser URL | scheme plus host | `domain` | 0.95 |
+| browser URL | host only, no scheme | `domain` | 0.90 |
+| browser URL | path ending in a document extension | `document` | 0.85 |
+| browser URL | path of the form `/pull/<n>`, `/issues/<n>`, `/merge_requests/<n>` | `ref` | 0.95 |
+| any text | repository identity `<host>/<owner>/<repo>` | `repo` | 0.95 |
+| any text | absolute Windows path with a drive letter and an extension, except (b) | `file` | 0.95 |
+| window title | document name ending in a document extension | `document` | 0.90 |
+| IDE title | leading file segment (`file - workspace - editor`) | `file` | 0.90 |
+| IDE title | workspace segment | `repo` | 0.80 |
+| terminal cwd or prompt | absolute directory path, read as in (c) | `repo` | 0.80 |
+| any text | `ABC-123` style ticket key, except (a) | `ref` | 0.85 |
+| any text | `#123` with an adjacent issue/PR/ticket word, see (d) | `ref` | 0.60 |
+| any text | bare `#123` | `ref` | 0.60 |
+
+The rule table's exclusion lists are closed constants of `crates/graph`:
+(a) the `ABC-123` rule rejects the prefixes `NON_TICKET_PREFIXES = {UTF, UCS, SHA, MD, GMT, UTC, GPT, ISO, RFC}`;
+(b) the absolute-path `file` rule rejects `NON_ARTIFACT_EXTENSIONS = {exe, dll, sys, msi, lnk}`, because an executable is an application, not a work artifact;
+(c) the terminal working-directory rule takes the whole path span (the title segment before ` - <shell>`, `PS <path>>` up to `>`, `cwd: <path>` to end of line), never a whitespace token, so a path containing spaces is never cut short;
+(d) a text `#<n>` (qualified or bare) carries 0.60. A number with no repository scope can exist as an entity but never seeds a thread. URL `/pull/<n>` keeps 0.95.
+
 ### 7h.3 Linking rule
 
 A hit links to the session whose interval contains it: the hit's timestamp falls inside
@@ -1601,6 +1627,8 @@ thread whose membership would change is **rebuilt** (rows replaced), never hand-
 `threads.title` derives from the dominant seed entity's `canonical_name`; `session_count`,
 `first_seen_at` and `last_seen_at` derive from the member sessions. A session belongs to **at most
 one** thread (`thread_sessions.session_id` is `UNIQUE`); merge and split rewrite those rows.
+
+**Hub suppression (amended 2026-12, `06` #163).** An entity seeds cluster edges only while it is specific. Its strong document frequency `df(e)` is the number of distinct sessions in the clustering input holding a link to `e` at confidence ≥ 0.7. It must satisfy `df(e) ≤ max(HUB_DF_FLOOR, ⌊HUB_DF_SHARE × N⌋)`, where `N` is the number of input sessions with at least one strong link. `HUB_DF_FLOOR = 10` and `HUB_DF_SHARE = 0.5` are named constants of the clusterer, like 0.7, 7 d and 30 d (not settings, 0.4.5 D6). A hub keeps its entity row and its `session_entities` links: it still renders on sessions and still resolves in Ask (`§7i.1`). It does not join sessions, name a thread or enter a `cluster_key`. `df` is computed from the same input as the edges, so clustering stays deterministic for a given input and override set. An entity that becomes or stops being a hub between runs changes membership, and the affected threads are rebuilt (paragraph 2). Override-managed threads are unaffected (`§7h.5`).
 
 ### 7h.5 Override precedence
 
