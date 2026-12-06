@@ -46,7 +46,7 @@ pub enum JobKind {
 impl JobKind {
     /// Every kind in registry (declaration) order: the `GET /v1/health` queue lists one
     /// entry per kind in this order (`03 §7f.6`). Kept honest by [`Self::registry_index`].
-    pub const ALL: [JobKind; 8] = [
+    pub const ALL: [JobKind; 9] = [
         JobKind::EmbedText,
         JobKind::VisionTag,
         JobKind::GraphExtract,
@@ -55,6 +55,7 @@ impl JobKind {
         JobKind::GraphBackfill,
         JobKind::SessionEmbed,
         JobKind::InsightGenerate,
+        JobKind::SessionSummarize,
     ];
 
     /// Position in [`Self::ALL`]. An exhaustive match: a new variant fails to compile here
@@ -69,6 +70,7 @@ impl JobKind {
             JobKind::GraphBackfill => 5,
             JobKind::SessionEmbed => 6,
             JobKind::InsightGenerate => 7,
+            JobKind::SessionSummarize => 8,
         }
     }
 }
