@@ -14,7 +14,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -125,6 +125,10 @@ pub(crate) struct Shared {
     /// `embed_text` to `embed_text_floor`. Stays `0` when the throttle is off, so behavior
     /// is unchanged. Read on every claim — no pool restart on a change.
     pub throttle_level: Arc<AtomicU8>,
+    /// Unix ms until which `vision_tag` claims stay closed after a level-2 relief released the
+    /// model (`03 §5`, `06` #161), written by the governor. Read on every claim; it gates only
+    /// these background claims, never `embed_text` or the user-initiated Ask/report paths.
+    pub relief_cooldown_until_ms: Arc<AtomicI64>,
     /// Minimum concurrent `embed_text` jobs at level 2 (clamped `>= 1`), so text indexing
     /// never fully stalls under sustained pressure. Shared live with the governor, which
     /// rewrites it from settings each tick — so a floor edit hot-applies seamlessly, the
@@ -264,8 +268,15 @@ impl Drop for EmbedTextGuard {
 /// is attached and paused by the same throttle. `insight_generate` is additive the same way
 /// (`03 §7j.3`, 0.4.5 P8/D10) but needs **no** provider at all — a pass is pure store reads
 /// and arithmetic — so it stays claimable at level 0 whichever slots are attached.
-/// `embed_text` and `vision_tag` keep their exact previous conditions.
-fn claim_kinds(shared: &Shared, level: u8, allow_embed_text: bool) -> ([JobKind; 8], usize) {
+/// `embed_text` keeps its exact previous conditions. `vision_tag` additionally waits out the
+/// relief cooldown (`cooldown_active`, `03 §5`, `06` #161): after a level-2 relief released
+/// the model, reclaiming vision at once would reload it and repeat the cycle.
+fn claim_kinds(
+    shared: &Shared,
+    level: u8,
+    allow_embed_text: bool,
+    cooldown_active: bool,
+) -> ([JobKind; 8], usize) {
     let embedder_ready = shared
         .embedder
         .read()
@@ -278,8 +289,9 @@ fn claim_kinds(shared: &Shared, level: u8, allow_embed_text: bool) -> ([JobKind;
         kinds[len] = JobKind::EmbedText;
         len += 1;
     }
-    // vision_tag (sidecar) is paused once throttling engages (level >= 1).
-    if vision_ready && level == 0 {
+    // vision_tag (sidecar) is paused once throttling engages (level >= 1) and while the
+    // relief cooldown runs.
+    if vision_ready && level == 0 && !cooldown_active {
         kinds[len] = JobKind::VisionTag;
         len += 1;
     }
@@ -333,7 +345,8 @@ async fn worker_loop(shared: Arc<Shared>, mut stop: watch::Receiver<bool>) {
         let allow_embed_text = level < 2
             || shared.active_embed_text.load(Ordering::Relaxed)
                 < shared.embed_text_floor.load(Ordering::Relaxed);
-        let (kinds_arr, len) = claim_kinds(&shared, level, allow_embed_text);
+        let cooldown_active = now_ms() < shared.relief_cooldown_until_ms.load(Ordering::Relaxed);
+        let (kinds_arr, len) = claim_kinds(&shared, level, allow_embed_text, cooldown_active);
         let kinds = &kinds_arr[..len];
         let claimed = if kinds.is_empty() {
             None
@@ -708,6 +721,7 @@ mod tests {
             events,
             concurrency: 1,
             throttle_level: Arc::new(AtomicU8::new(0)),
+            relief_cooldown_until_ms: Arc::new(AtomicI64::new(0)),
             embed_text_floor: Arc::new(AtomicUsize::new(1)),
             active_embed_text: Arc::new(AtomicUsize::new(0)),
             graph_enabled: Arc::new(AtomicBool::new(false)),
@@ -755,11 +769,11 @@ mod tests {
         let shared = test_shared(test_store());
         // Insights (`03 §7j.3`) need no provider, so they are the one kind claimable on a
         // bare pool — the graph lane is still gated on its producer.
-        let (kinds, len) = claim_kinds(&shared, 0, true);
+        let (kinds, len) = claim_kinds(&shared, 0, true, false);
         assert_eq!(&kinds[..len], &[JobKind::InsightGenerate]);
 
         shared.graph_enabled.store(true, Ordering::Relaxed);
-        let (kinds, len) = claim_kinds(&shared, 0, true);
+        let (kinds, len) = claim_kinds(&shared, 0, true, false);
         assert_eq!(
             &kinds[..len],
             &[
@@ -773,7 +787,7 @@ mod tests {
         );
 
         shared.graph_ready.store(false, Ordering::Relaxed);
-        let (kinds, len) = claim_kinds(&shared, 0, true);
+        let (kinds, len) = claim_kinds(&shared, 0, true, false);
         assert_eq!(
             &kinds[..len],
             &[JobKind::InsightGenerate],
@@ -781,7 +795,7 @@ mod tests {
         );
         shared.graph_ready.store(true, Ordering::Relaxed);
 
-        let (_, len) = claim_kinds(&shared, 1, true);
+        let (_, len) = claim_kinds(&shared, 1, true, false);
         assert_eq!(len, 0, "the enrichment throttle pauses the graph lane");
     }
 
@@ -792,7 +806,7 @@ mod tests {
         *shared.vision.write().expect("vision slot lock") = Some(Arc::new(UnusedVision));
         shared.graph_enabled.store(true, Ordering::Relaxed);
 
-        let (kinds, len) = claim_kinds(&shared, 0, true);
+        let (kinds, len) = claim_kinds(&shared, 0, true, false);
         assert_eq!(
             &kinds[..len],
             &[
@@ -811,11 +825,124 @@ mod tests {
 
         // Level 1 drops vision and session vectors but keeps embed_text, exactly as before
         // the graph lane.
-        let (kinds, len) = claim_kinds(&shared, 1, true);
+        let (kinds, len) = claim_kinds(&shared, 1, true, false);
         assert_eq!(&kinds[..len], &[JobKind::EmbedText]);
         // Level 2 with the floor reached also drops embed_text.
-        let (_, len) = claim_kinds(&shared, 2, false);
+        let (_, len) = claim_kinds(&shared, 2, false, false);
         assert_eq!(len, 0);
+    }
+
+    #[test]
+    fn the_relief_cooldown_closes_only_the_vision_claim() {
+        let shared = test_shared(test_store());
+        *shared.embedder.write().expect("embedder slot lock") = Some(Arc::new(FixedEmbedder));
+        *shared.vision.write().expect("vision slot lock") = Some(Arc::new(UnusedVision));
+        let (kinds, len) = claim_kinds(&shared, 0, true, true);
+        assert!(
+            !kinds[..len].contains(&JobKind::VisionTag),
+            "vision waits out the cooldown: {:?}",
+            &kinds[..len]
+        );
+        assert!(
+            kinds[..len].contains(&JobKind::EmbedText),
+            "text indexing is never gated by the cooldown"
+        );
+        let (kinds, len) = claim_kinds(&shared, 0, true, false);
+        assert!(kinds[..len].contains(&JobKind::VisionTag));
+    }
+
+    /// Claim order on the real queue (`03 §5` ladder, `06` #161): a fresh frame's
+    /// `embed_text` (20) is claimed before an on-demand `vision_tag` (10), which is claimed
+    /// before background work (0), whatever the insertion order.
+    #[tokio::test]
+    async fn the_priority_ladder_orders_claims() {
+        let store = test_store();
+        for (kind, priority) in [
+            (JobKind::VisionTag, crate::PRIO_BACKGROUND),
+            (JobKind::VisionTag, crate::PRIO_VISION_ONDEMAND),
+            (JobKind::EmbedText, crate::PRIO_EMBED_TEXT),
+        ] {
+            store
+                .enqueue_job(NewJob {
+                    kind,
+                    // Claim order only: no frame is read, so no frame row is needed.
+                    frame_id: None,
+                    priority,
+                    max_attempts: 3,
+                    not_before: 0,
+                })
+                .await
+                .expect("enqueue");
+        }
+        let mut order = Vec::new();
+        while let Some(job) = store
+            .claim_jobs(&[JobKind::EmbedText, JobKind::VisionTag], 1, now_ms())
+            .await
+            .expect("claim")
+            .pop()
+        {
+            order.push((job.kind, job.priority));
+        }
+        assert_eq!(
+            order,
+            vec![
+                (JobKind::EmbedText, 20),
+                (JobKind::VisionTag, 10),
+                (JobKind::VisionTag, 0),
+            ]
+        );
+        const { assert!(crate::PRIO_EMBED_TEXT > crate::PRIO_VISION_ONDEMAND) };
+        const { assert!(crate::PRIO_VISION_ONDEMAND > crate::PRIO_BACKGROUND) };
+    }
+
+    /// Trap 16: `embed_text` rows enqueued before the upgrade keep priority 0. They queue
+    /// behind on-demand vision, but nothing strands them: once higher work drains they are
+    /// claimed like any other job (no data migration).
+    #[tokio::test]
+    async fn existing_priority_zero_embed_jobs_still_drain() {
+        let store = test_store();
+        let legacy = store
+            .enqueue_job(NewJob {
+                kind: JobKind::EmbedText,
+                frame_id: None,
+                priority: 0,
+                max_attempts: 3,
+                not_before: 0,
+            })
+            .await
+            .expect("enqueue legacy embed");
+        store
+            .enqueue_job(NewJob {
+                kind: JobKind::VisionTag,
+                frame_id: None,
+                priority: crate::PRIO_VISION_ONDEMAND,
+                max_attempts: 3,
+                not_before: 0,
+            })
+            .await
+            .expect("enqueue on-demand vision");
+        let kinds = [JobKind::EmbedText, JobKind::VisionTag];
+        let first = store
+            .claim_jobs(&kinds, 1, now_ms())
+            .await
+            .expect("claim")
+            .pop()
+            .expect("a job");
+        assert_eq!(
+            first.kind,
+            JobKind::VisionTag,
+            "on-demand vision outranks a legacy 0"
+        );
+        store.complete_job(first.id).await.expect("complete");
+        let second = store
+            .claim_jobs(&kinds, 1, now_ms())
+            .await
+            .expect("claim")
+            .pop()
+            .expect("the legacy embed job is still claimable");
+        assert_eq!(second.id, legacy);
+        store.complete_job(second.id).await.expect("complete");
+        assert_eq!(store.job_stats().await.expect("stats").pending, 0);
     }
 
     #[tokio::test]

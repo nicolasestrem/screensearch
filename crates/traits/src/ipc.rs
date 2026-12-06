@@ -1148,6 +1148,17 @@ pub struct PressureSample {
     /// Whether the memory reading is live; `false` → the throttle ignores the memory arm
     /// and the UI shows "memory not monitored" (mirrors `gpu_monitored`).
     pub mem_monitored: bool,
+    /// Busy % of ScreenSearch's own processes (the app and its current `llama-server`
+    /// child) over the same interval as `cpu_pct`, normalised to all logical CPUs so it is
+    /// directly comparable (`03 §5` self-load, `06` #161). The CPU arm compares
+    /// `cpu_pct - self_cpu_pct` (floored at 0). `None` when it could not be measured this
+    /// sample (the first sample, a process set that changed since the previous sample, or a
+    /// failed read): the arm then uses the machine figure, the conservative reading.
+    pub self_cpu_pct: Option<f32>,
+    /// Private (committed) bytes of the same own processes, MiB; `0` when unavailable.
+    /// Informational only: the memory arms stay whole-machine (`03 §5`).
+    #[ts(type = "number")]
+    pub self_private_mb: u64,
     /// When this sample was taken, unix epoch ms (the kernel clock unit, `03 §4`).
     #[ts(type = "number")]
     pub sampled_at: i64,

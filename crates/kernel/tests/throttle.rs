@@ -44,6 +44,8 @@ impl PressureProbe for FakePressureProbe {
             commit_charge_mb: 0,
             commit_limit_mb: 0,
             mem_monitored: false,
+            self_cpu_pct: None,
+            self_private_mb: 0,
             sampled_at: now_ms(),
         }
     }
@@ -419,37 +421,23 @@ async fn wait_relief(calls: &Arc<AtomicU32>, want: u32) -> bool {
     false
 }
 
-/// Level 2 is where the throttle stops merely pausing lanes and asks for the resident model's
-/// memory back. That request must be **edge-triggered**: once while the level is held (a long
-/// starvation window cannot become a kill/reload loop), and again only after a real recovery
-/// and a fresh escalation.
+/// Level 2 is where the throttle can ask for the resident model's memory back, and only the
+/// memory arm may ask (`03 §5`, `06` #161). The request is once per level-2 episode: a long
+/// starvation window cannot become a kill/reload loop, and only a real recovery and a fresh
+/// escalation may ask again.
 #[tokio::test]
-async fn level_two_relief_fires_once_per_escalation() {
+async fn level_two_relief_fires_once_per_memory_escalation() {
     let tmp = tempfile::tempdir().unwrap();
-    let data_dir = tmp.path().to_path_buf();
     let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().unwrap());
-    kernel::settings::save_settings(store.as_ref(), &throttle_settings(true))
-        .await
-        .unwrap();
-
-    let factory: CaptureFactory =
-        Arc::new(|_c, _rx| Ok(Box::new(NoCapture) as Box<dyn CaptureSource>));
-    let kernel = Kernel::new(
-        store.clone(),
-        Arc::new(NoOcr) as Arc<dyn OcrProvider>,
-        factory,
-        data_dir.join("frames"),
-        Readiness::default(),
-    );
-    kernel.set_advanced_config(throttle_advanced());
+    let kernel = throttled_kernel(&store, tmp.path()).await;
 
     let calls = Arc::new(AtomicU32::new(0));
     kernel.set_pressure_relief(Arc::new(CountingRelief {
         calls: calls.clone(),
     }));
-    let cpu = Arc::new(AtomicU32::new(99));
-    kernel.set_pressure_probe(Arc::new(FakePressureProbe {
-        cpu_pct: cpu.clone(),
+    let sample = Arc::new(std::sync::Mutex::new(memory_hot()));
+    kernel.set_pressure_probe(Arc::new(SwappableProbe {
+        sample: sample.clone(),
     }));
     kernel.reconfigure_throttle().await;
 
@@ -460,33 +448,214 @@ async fn level_two_relief_fires_once_per_escalation() {
     );
     assert!(
         wait_relief(&calls, 1).await,
-        "reaching level 2 did not ask for memory relief"
+        "reaching level 2 with the memory arm hot did not ask for memory relief"
     );
     // Hold the level for several sample intervals: the request must not repeat.
     tokio::time::sleep(Duration::from_millis(1_000)).await;
     assert_eq!(
         calls.load(Ordering::SeqCst),
         1,
-        "relief must fire on entering level 2, not on every sample"
+        "relief fires once per level-2 episode, not on every sample"
     );
 
-    // Recover fully, then escalate again: that is a new emergency, so it asks again.
-    cpu.store(5, Ordering::Relaxed);
+    // Recover fully, then escalate again: that is a new episode, so it asks again.
+    *sample.lock().unwrap() = calm_sample();
     assert!(
         wait_level(&kernel, |l| l == 0).await,
         "throttle did not release after pressure recovered"
     );
-    cpu.store(99, Ordering::Relaxed);
+    *sample.lock().unwrap() = memory_hot();
     assert!(
         wait_level(&kernel, |l| l >= 2).await,
         "throttle did not escalate again after a new pressure event"
     );
     assert!(
         wait_relief(&calls, 2).await,
-        "a second escalation must ask for relief again"
+        "a second memory escalation must ask for relief again"
     );
 
     kernel.stop_throttle().await;
+}
+
+/// CPU pressure alone reaches level 2 and floors `embed_text`, but never unloads the model:
+/// unloading frees memory, not compute. Driven through the real governor over an
+/// oscillation, counting releases: CPU-only episodes release nothing, and each memory episode
+/// releases exactly once.
+#[tokio::test]
+async fn relief_counts_over_an_oscillation_come_from_the_memory_arm_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let kernel = throttled_kernel(&store, tmp.path()).await;
+    let calls = Arc::new(AtomicU32::new(0));
+    kernel.set_pressure_relief(Arc::new(CountingRelief {
+        calls: calls.clone(),
+    }));
+    let sample = Arc::new(std::sync::Mutex::new(cpu_hot()));
+    kernel.set_pressure_probe(Arc::new(SwappableProbe {
+        sample: sample.clone(),
+    }));
+    kernel.reconfigure_throttle().await;
+
+    for _ in 0..2 {
+        *sample.lock().unwrap() = cpu_hot();
+        assert!(wait_level(&kernel, |l| l >= 2).await, "CPU reaches level 2");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        *sample.lock().unwrap() = calm_sample();
+        assert!(wait_level(&kernel, |l| l == 0).await, "recovered");
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "level 2 through CPU alone must not unload the model"
+    );
+
+    for episode in 1..=2u32 {
+        *sample.lock().unwrap() = memory_hot();
+        assert!(
+            wait_level(&kernel, |l| l >= 2).await,
+            "memory reaches level 2"
+        );
+        assert!(
+            wait_relief(&calls, episode).await,
+            "episode {episode} relieves"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        *sample.lock().unwrap() = calm_sample();
+        assert!(wait_level(&kernel, |l| l == 0).await, "recovered");
+    }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "one release per memory episode over the whole oscillation"
+    );
+    kernel.stop_throttle().await;
+}
+
+/// After a relief that released the model, background `vision_tag` stays unclaimable for the
+/// cooldown even once the level is back at 0, while `embed_text` keeps draining (`03 §5`,
+/// `06` #161). Without the cooldown the drain would reload the model at once and repeat the
+/// load → relief → reload cycle.
+#[tokio::test]
+async fn the_relief_cooldown_holds_vision_after_the_level_recovers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().to_path_buf();
+    let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let kernel = throttled_kernel(&store, &data_dir).await;
+    let calls = Arc::new(AtomicU32::new(0));
+    kernel.set_pressure_relief(Arc::new(CountingRelief {
+        calls: calls.clone(),
+    }));
+    let sample = Arc::new(std::sync::Mutex::new(memory_hot()));
+    kernel.set_pressure_probe(Arc::new(SwappableProbe {
+        sample: sample.clone(),
+    }));
+    kernel.reconfigure_throttle().await;
+    assert!(wait_relief(&calls, 1).await, "memory relief fired");
+    *sample.lock().unwrap() = calm_sample();
+    assert!(
+        wait_level(&kernel, |l| l == 0).await,
+        "recovered to level 0"
+    );
+
+    let text_fid = store.insert_frame(new_frame(1_000)).await.unwrap();
+    store
+        .insert_ocr(text_fid, ocr("real document text"))
+        .await
+        .unwrap();
+    store
+        .enqueue_job(job(JobKind::EmbedText, text_fid))
+        .await
+        .unwrap();
+    let vis_fid = store.insert_frame(new_frame(3_000)).await.unwrap();
+    write_jpeg(&data_dir, 3_000);
+    store
+        .enqueue_job(job(JobKind::VisionTag, vis_fid))
+        .await
+        .unwrap();
+    kernel.attach_embedder(Arc::new(OkEmbedder)).await;
+    kernel
+        .attach_inference(
+            Arc::new(FakeVision) as Arc<dyn VisionProvider>,
+            Arc::new(NoAnswer) as Arc<dyn AnswerProvider>,
+            None,
+            None,
+        )
+        .await;
+
+    assert!(
+        wait_done(&store, 1).await,
+        "embed_text drains during the cooldown"
+    );
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let stats = store.job_stats().await.unwrap();
+    assert_eq!(kernel.throttle_status().level, 0);
+    assert_eq!(
+        (stats.done, stats.vision_pending),
+        (1, 1),
+        "vision stays pending at level 0 while the cooldown runs: {stats:?}"
+    );
+    const { assert!(kernel::RELIEF_COOLDOWN_MS >= 600_000) };
+
+    kernel.stop_throttle().await;
+    kernel.stop_vision_scheduler().await;
+    kernel.stop_workers().await;
+}
+
+/// Builds a kernel with `throttle.enabled` persisted and the fast test timings.
+async fn throttled_kernel(store: &Arc<dyn Store>, data_dir: &std::path::Path) -> Kernel {
+    kernel::settings::save_settings(store.as_ref(), &throttle_settings(true))
+        .await
+        .unwrap();
+    let factory: CaptureFactory =
+        Arc::new(|_c, _rx| Ok(Box::new(NoCapture) as Box<dyn CaptureSource>));
+    let kernel = Kernel::new(
+        store.clone(),
+        Arc::new(NoOcr) as Arc<dyn OcrProvider>,
+        factory,
+        data_dir.join("frames"),
+        Readiness::default(),
+    );
+    kernel.set_advanced_config(throttle_advanced());
+    kernel
+}
+
+/// CPU cool, memory monitored and above the default 90 % enter threshold.
+fn memory_hot() -> PressureSample {
+    PressureSample {
+        cpu_pct: 5.0,
+        gpu_pct: None,
+        gpu_monitored: false,
+        mem_used_pct: 97.0,
+        commit_pct: 97.0,
+        avail_phys_mb: 256,
+        commit_charge_mb: 60_000,
+        commit_limit_mb: 62_000,
+        mem_monitored: true,
+        self_cpu_pct: Some(1.0),
+        self_private_mb: 4_000,
+        sampled_at: 0,
+    }
+}
+
+/// CPU pinned by other software (own load small), memory monitored and cool.
+fn cpu_hot() -> PressureSample {
+    PressureSample {
+        cpu_pct: 99.0,
+        self_cpu_pct: Some(2.0),
+        mem_used_pct: 40.0,
+        commit_pct: 40.0,
+        ..memory_hot()
+    }
+}
+
+/// Every arm monitored and cool.
+fn calm_sample() -> PressureSample {
+    PressureSample {
+        cpu_pct: 5.0,
+        mem_used_pct: 40.0,
+        commit_pct: 40.0,
+        ..memory_hot()
+    }
 }
 
 /// A probe whose whole sample the test replaces live, for the tests that care about more
@@ -590,6 +759,8 @@ async fn level_change_line_carries_the_sample_and_omits_unmonitored_arms() {
         commit_charge_mb: 0,
         commit_limit_mb: 0,
         mem_monitored: false,
+        self_cpu_pct: None,
+        self_private_mb: 0,
         sampled_at: 0,
     };
     // Recovery sample: every arm monitored and calm, with values exact in `f32`.
@@ -603,6 +774,8 @@ async fn level_change_line_carries_the_sample_and_omits_unmonitored_arms() {
         commit_charge_mb: 4_096,
         commit_limit_mb: 16_384,
         mem_monitored: true,
+        self_cpu_pct: Some(1.5),
+        self_private_mb: 2_048,
         sampled_at: 0,
     };
     let sample = Arc::new(std::sync::Mutex::new(high));
@@ -646,7 +819,12 @@ async fn level_change_line_carries_the_sample_and_omits_unmonitored_arms() {
     );
     assert_eq!(field(escalation, "gpu_monitored").as_deref(), Some("false"));
     assert_eq!(field(escalation, "mem_monitored").as_deref(), Some("false"));
-    for absent in ["gpu_pct", "mem_used_pct", "commit_pct"] {
+    assert_eq!(
+        field(escalation, "arms").as_deref(),
+        Some("\"cpu\""),
+        "the line names the arm that drove the change: {escalation:?}"
+    );
+    for absent in ["gpu_pct", "mem_used_pct", "commit_pct", "self_cpu_pct"] {
         assert_eq!(
             field(escalation, absent),
             None,
@@ -675,4 +853,11 @@ async fn level_change_line_carries_the_sample_and_omits_unmonitored_arms() {
     }
     assert_eq!(field(release, "gpu_monitored").as_deref(), Some("true"));
     assert_eq!(field(release, "mem_monitored").as_deref(), Some("true"));
+    assert_eq!(field(release, "arms").as_deref(), Some("\"none\""));
+    assert_eq!(
+        field(release, "self_cpu_pct"),
+        Some(format!("{:?}", f64::from(1.5_f32))),
+        "the own-load figure the CPU arm discounted is on the line"
+    );
+    assert_eq!(field(release, "self_private_mb").as_deref(), Some("2048"));
 }

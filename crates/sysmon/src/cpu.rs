@@ -31,6 +31,15 @@ pub(crate) fn busy_pct(prev: CpuTimes, now: CpuTimes) -> Option<f32> {
     Some((pct as f32).clamp(0.0, 100.0))
 }
 
+/// The machine's total CPU time (kernel + user, summed over every logical CPU) between two
+/// readings, in 100-ns ticks: the denominator the own-process busy % shares with
+/// [`busy_pct`], so the two figures are on one scale.
+pub(crate) fn total_delta(prev: CpuTimes, now: CpuTimes) -> u64 {
+    now.kernel
+        .saturating_sub(prev.kernel)
+        .saturating_add(now.user.saturating_sub(prev.user))
+}
+
 /// Reads the three system `FILETIME`s now, or `None` if the syscall fails. The only
 /// `unsafe` here is the well-formed out-pointer call, mirroring `capture/idle.rs`.
 #[cfg(windows)]

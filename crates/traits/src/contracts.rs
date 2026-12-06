@@ -1253,6 +1253,16 @@ pub trait PressureRelief: Send + Sync {
     async fn release_memory(&self) -> bool;
 }
 
+/// The process ids that count as ScreenSearch's own load for the throttle's self-load
+/// discount (`03 §5`, `06` #161): the app process plus the inference supervisor's
+/// **current** `llama-server` child. Implemented by the composition root, which owns both
+/// handles, and read by the `sysmon` probe on **every** sample: the sidecar is recycled
+/// every 100 to 120 vision frames, so a pid captured once would go stale.
+pub trait OwnProcessIds: Send + Sync {
+    /// The current own pids. Order is irrelevant; a missing sidecar is simply absent.
+    fn pids(&self) -> Vec<u32>;
+}
+
 /// Reads instantaneous system CPU/GPU/memory pressure for the enrichment throttle
 /// (`03 §5/§8`). Windows-native impl in `sysmon` (`GetSystemTimes`, PDH GPU-Engine
 /// counters, `GlobalMemoryStatusEx`, `GetPerformanceInfo`). The kernel forbids `unsafe`,

@@ -12,7 +12,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
@@ -635,6 +635,7 @@ pub use events::KernelEvent;
 pub use memory_schedule::{parse_week_label, week_label, window_local_dates};
 
 use capture_observations::{CaptureObservation, CaptureObservationBuffer};
+pub use throttle::RELIEF_COOLDOWN_MS;
 pub use worker_pool::process_job;
 
 /// Timeout for one `capture_now` demand end-to-end (the worker ack, then the kernel
@@ -648,9 +649,17 @@ const CAPTURE_NOW_TIMEOUT_MS: u64 = 5_000;
 /// (`03 §5`).
 pub type IdleSource = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
-/// On-demand vision jobs outrank the background embedding backlog so a user's explicit
-/// "tag this" is serviced first (`03 §5`).
-const VISION_ONDEMAND_PRIORITY: i64 = 10;
+/// Job priority ladder (`03 §5`, amended 2026-12, `06` #161). Priorities are named kernel
+/// constants, never settings; the queue claims `ORDER BY priority DESC, id`.
+///
+/// `embed_text` for a freshly captured frame comes first, so a new frame becomes searchable
+/// before any vision backlog, an explicit range request included, is serviced.
+pub const PRIO_EMBED_TEXT: i64 = 20;
+/// An on-demand `enqueue_vision` (single frame or range) outranks every background lane.
+pub const PRIO_VISION_ONDEMAND: i64 = 10;
+/// Timer/idle `vision_tag`, every `graph_*`, `session_embed`, `insight_generate` and
+/// `session_summarize`. Equal priorities claim in `id` order.
+pub const PRIO_BACKGROUND: i64 = 0;
 /// Upper bound on frames enqueued for one `enqueue_vision` range request.
 const VISION_RANGE_CAP: u32 = 1000;
 
@@ -772,6 +781,10 @@ pub struct Kernel {
     /// the worker pool so a level change reaches running workers without a pool restart.
     /// Stays `0` whenever the throttle is disabled.
     throttle_level: Arc<AtomicU8>,
+    /// Unix ms until which background `vision_tag` (and `session_summarize`) claims stay
+    /// closed after a level-2 relief released the model (`03 §5`, `06` #161). Written by the
+    /// governor, read by the worker pool on every claim; `0` = no cooldown.
+    relief_cooldown_until_ms: Arc<AtomicI64>,
     /// The level-2 `embed_text` concurrency floor (clamped `>= 1`), shared live with both
     /// the worker pool (which reads it) and the governor (which rewrites it from settings
     /// each tick) so a floor edit hot-applies seamlessly, like the thresholds/dwells.
@@ -880,6 +893,7 @@ impl Kernel {
             pressure_probe: RwLock::new(None),
             pressure_relief: Arc::new(RwLock::new(None)),
             throttle_level: Arc::new(AtomicU8::new(0)),
+            relief_cooldown_until_ms: Arc::new(AtomicI64::new(0)),
             // Min clamp; the real value is written from settings by `start_workers` and the
             // governor before it's ever consulted (only at level 2).
             throttle_embed_text_floor: Arc::new(AtomicUsize::new(1)),
@@ -1291,6 +1305,7 @@ impl Kernel {
             events: self.events.clone(),
             concurrency: advanced.enrich.worker_concurrency.max(1) as usize,
             throttle_level: self.throttle_level.clone(),
+            relief_cooldown_until_ms: self.relief_cooldown_until_ms.clone(),
             embed_text_floor: {
                 // Seed the shared floor from settings; the governor keeps it current per tick.
                 self.throttle_embed_text_floor.store(
@@ -1515,7 +1530,7 @@ impl Kernel {
             let job = NewJob {
                 kind: JobKind::VisionTag,
                 frame_id: Some(frame_id),
-                priority: VISION_ONDEMAND_PRIORITY,
+                priority: PRIO_VISION_ONDEMAND,
                 max_attempts: 3,
                 not_before: 0,
             };
@@ -1747,6 +1762,7 @@ impl Kernel {
                             status: self.throttle_status.clone(),
                             events: self.events.clone(),
                             relief: self.pressure_relief.clone(),
+                            relief_cooldown_until_ms: self.relief_cooldown_until_ms.clone(),
                         },
                     ));
                     tracing::info!("enrichment throttle governor started");
