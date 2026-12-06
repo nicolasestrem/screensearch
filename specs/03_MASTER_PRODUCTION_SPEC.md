@@ -1835,13 +1835,13 @@ Obsidian folder settings (`memory.*`, owned by those sections and not counted in
 | `capture.event_typing_pause_ms` | `—` | deleted | — | Removed 0.3.0 PR2 with the typing-pause trigger. |
 | `capture.interval_ms` | `3000` | UI | Capture | Timer capture cadence. |
 | `capture.monitors` | `[]` = all | UI | Capture | Monitor selection; empty means every monitor. |
-| `capture.uia_latency_budget_ms` | `150` | file-only | advanced.toml | Clamp 20..=2000; soft per-walk budget, a 2× hard timeout guards a wedged worker. |
+| `capture.uia_latency_budget_ms` | `150` | file-only | advanced.toml | Clamp 20..=2000; soft per-walk budget; the 2× hard timeout bounds the capture loop's wait; the target app's UI thread is bounded only by per-call COM timeouts and in-walk checkpoints. |
 | `capture.uia_max_nodes` | `4000` | file-only | advanced.toml | Clamp 100..=20000; hard cap on nodes visited per walk, replacing the former hardcoded constant. |
 | `capture.uia_max_textpattern_calls` | `64` | file-only | advanced.toml | Clamp 1..=4096; max live `TextPattern` visible-range reads per walk, the one uncacheable cross-process cost. |
 | `capture.uia_min_text_chars` | `16` | file-only | advanced.toml | Clamp 0..=10000; below this the read is a thin yield → OCR. |
 | `capture.uia_run_on_interactive` | `—` | deleted | — | Retired 0.3.2 PR5, inert since the 0.3.0 PR2 trigger trim removed its only firing triggers (`07` #83); no live consumer. |
 | `capture.uia_suppress_during_input_ms` | `500` | file-only | advanced.toml | Clamp 0..=10000; `Timer` frames within this window of the last keyboard/mouse input skip UIA → OCR, `0` disables. The window always applies now that the `uia_run_on_interactive` bypass retired with the knob. |
-| `capture.uia_text_enabled` | `true` | file-only | advanced.toml | Default ON; OCR carries any failure/timeout/thin-yield; hot-applies per frame. |
+| `capture.uia_text_enabled` | `true` | file-only | advanced.toml | Default ON; OCR carries any failure/timeout/thin-yield; read at startup (a change needs an app restart). |
 | `capture.uia_view_control_only` | `true` | file-only | advanced.toml | Default ON; control view collapses a Chromium page's per-text-run node explosion, off = raw view, far heavier. |
 | `enrich.embed_idle_ttl_secs` | `900` | file-only | advanced.toml | Clamp 0..=86400; idle seconds before the in-process fastembed model is released, reloading on the next embed. `0` = never unload. The holder loads on first embed (or eagerly at startup so a first search is not cold) and is swept every 30 s; `dim`/model-name metadata never load the model. 0.4.5 baseline: app private 1352 MiB with the model resident vs 119 MiB with `enrich.embed_text=false` (a different configuration). An isolated real-model harness verified the holder itself — 1228 MiB loaded → 26 MiB after the sweep → 1234 MiB reloaded, identical 768-dim vector — but the whole-app footprint and reload latency remain unmeasured. The default is minutes because a cold reload costs a visible pause. |
 | `enrich.embed_text` | `true` | file-only | advanced.toml | Text-embedding lane toggle. |
@@ -1933,7 +1933,10 @@ mutating configuration; a failed read must not silently persist a disabled prefe
 There is also an **internal marker** `app.tray_toast_done` (not part of the typed `Settings` struct;
 same pattern as `api.token`, `§7c`): set to `true` the first time the one-time close-to-tray toast is
 shown so it never repeats. It is written directly to the `settings` table and read at tray init; it
-never rides through `get_settings`/`set_settings` or the ts-rs bindings.
+never rides through `get_settings`/`set_settings` or the ts-rs bindings. The internal marker
+`uia.breaker_state` (UIA walk guard, below) follows the same pattern.
+
+**UIA walk guard (2026-12, `06` #165).** Every walk whose worker-measured wall time ≥ 1000 ms logs one unsampled `warn` with `app` (the frame's `app_hint`), `elapsed_ms`, `nodes`, `end` (`completed|error|cancelled`). Sampling stays only for sub-second over-budget walks and busy skips. Breaker escalation: the k-th opening for an app within a rolling 7 days lasts 30 min × 4^(k−1), capped at 7 days; 7 days without an opening drops one level. One walk ≥ 20 × `capture.uia_latency_budget_ms` (3 s at default) opens immediately. State persists in internal KV row `uia.breaker_state` (JSON `{app:{level,open_until_ms,last_opened_at}}`; not typed `Settings`, not ts-rs, pattern of `app.tray_toast_done`), loaded at start, written per transition; a corrupt row is dropped with `warn`. Thresholds remain named constants (`07` #92 amended).
 
 Capture honors `privacy.excluded_apps` (skip frame if foreground app matches) and
 `privacy.pause_on_lock`; the **self-exclude capture gate also covers the 0.3.0 overlay window** (D7 —

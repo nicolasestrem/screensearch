@@ -98,6 +98,10 @@ pub struct UiaTextProvider {
     /// this `Receiver` reports `Disconnected` the moment the "uia-mta" thread returns (COM
     /// released). Taken once by teardown's logger / the lifecycle test.
     exit_rx: Mutex<Option<mpsc::Receiver<()>>>,
+    /// App hints of walks that ran at least `ONE_STRIKE_BUDGET_MULTIPLE` × the budget, filled
+    /// by the worker when such a walk finally returns (the caller's hard timeout gave up on it
+    /// long before) and drained by [`Self::take_one_strike_apps`] (`03 §8` "UIA walk guard").
+    one_strikes: Arc<Mutex<Vec<String>>>,
 }
 
 /// A walk's outcome plus how it ended, for the per-app circuit breaker. The composite calls
@@ -125,12 +129,21 @@ impl UiaTextProvider {
         let worker_in_flight = in_flight.clone();
         let shutdown = Arc::new(AtomicBool::new(false));
         let worker_shutdown = shutdown.clone();
+        let one_strikes = Arc::new(Mutex::new(Vec::new()));
+        let worker_one_strikes = one_strikes.clone();
 
         std::thread::Builder::new()
             .name("uia-mta".to_string())
             .spawn(move || {
                 let _exit = exit_tx; // dropped on thread return → signals `exit_rx`
-                worker::worker_main(rx, ready_tx, budget, worker_in_flight, worker_shutdown);
+                worker::worker_main(
+                    rx,
+                    ready_tx,
+                    budget,
+                    worker_in_flight,
+                    worker_shutdown,
+                    worker_one_strikes,
+                );
             })
             .map_err(|e| anyhow::anyhow!("failed to spawn UIA MTA thread: {e}"))?;
 
@@ -143,6 +156,7 @@ impl UiaTextProvider {
                 shutdown,
                 current_cancel: Mutex::new(None),
                 exit_rx: Mutex::new(Some(exit_rx)),
+                one_strikes,
             }),
             Ok(Err(e)) => Err(e),
             Err(e) => Err(anyhow::anyhow!("UIA worker exited during init: {e}")),
@@ -191,6 +205,7 @@ impl UiaTextProvider {
                 target_rect: frame.target_rect,
                 monitor_index: frame.monitor_index,
                 foreground_hwnd: frame.foreground_hwnd,
+                app_hint: frame.app_hint.clone(),
                 cancel: cancel.clone(),
                 resp: resp_tx,
             })
@@ -251,6 +266,13 @@ impl UiaTextProvider {
         {
             cancel.store(true, Ordering::Release);
         }
+    }
+
+    /// Drains the app hints of walks that ran at least `ONE_STRIKE_BUDGET_MULTIPLE` × the
+    /// latency budget since the last call. The composite feeds each to
+    /// [`breaker::AppBreaker::record_one_strike`].
+    pub fn take_one_strike_apps(&self) -> Vec<String> {
+        std::mem::take(&mut *self.one_strikes.lock().expect("uia one-strike lock"))
     }
 
     /// Takes the one-shot worker-exit `Receiver` (see [`Self::exit_rx`]). Returns `None` after
