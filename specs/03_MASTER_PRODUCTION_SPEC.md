@@ -1055,7 +1055,7 @@ the unfrozen tail plus a **one-shot, resumable, throttle-aware historical pass**
 frames. Its raw checkpoint is `sessions.backfill_done_until` (not part of typed `Settings`); one
 approximately six-hour chunk runs per tick and extends to the next global `merge_gap` before it is
 committed, so chunk boundaries cannot split a session. Any pass failure logs and degrades to no
-sessions; capture/OCR never waits on it (D10). A scheduler iteration emits the typed-null
+sessions; capture/OCR never waits on it as a background **job**; their writes wait at most one bounded background write transaction (`BACKGROUND_WRITE_HOLD_MS`, `§4`; amended 2026-12-07) (D10). A scheduler iteration emits the typed-null
 `sessions_changed` event only after a successful awaited store pass, so mounted session queries can
 refetch committed rows; failures do not fabricate a change event, and the signal has no user-facing
 notification/toast semantics (`§7`).
@@ -1986,7 +1986,7 @@ Obsidian folder settings (`memory.*`, owned by those sections and not counted in
 | `storage.jpeg_quality` | `—` | deleted | — | Retired 0.3.2 PR5, provably inert since the lossless-WebP storage path (its own UI hint said it "has no effect today"); no live consumer. |
 | `storage.max_frames_gb` | `100` | file-only | advanced.toml | Clamp 0..=10000, `0` = no cap. The hourly sweep measures the frames directory once and degrades the oldest screenshots (retention path) until usage is ≤ 90 % of the cap. GiB units. That measurement is what `/v1/health` serves as `disk.frames_bytes` (`§7f.6`); `0` disables the degrading, not the measurement. |
 | `storage.max_width` | `1280` | UI | Data | Stored frame width cap; OCR runs on the full-res frame before this resize. |
-| `storage.min_free_gb` | `5` | file-only | advanced.toml | Clamp 1..=1000. Checked at every heartbeat. Below it, capture stores nothing (skip `low_disk`), `readiness.capture = error` "low disk space", one toast; the sweep degrades the oldest screenshots first. Resumes automatically at the threshold + 1 GiB. The heartbeat reads free space before its store read, so a wedged store cannot keep capture writing; an unmeasurable reading holds the current state. |
+| `storage.min_free_gb` | `5` | file-only | advanced.toml | Clamp 1..=1000. Checked at every heartbeat. Below it, capture stores nothing (skip `low_disk`), `readiness.capture = error` "low disk space", one toast; the sweep degrades the oldest screenshots first, until free space reaches the resume threshold (`storage.min_free_gb` + 1 GiB), then stops; text and OCR rows are kept. The pass runs with the hourly sweep and every 60 s while capture is paused, in batches of per-frame transactions (amended 2026-12-07, maintainer ruling). Resumes automatically at the threshold + 1 GiB. The heartbeat reads free space before its store read, so a wedged store cannot keep capture writing; an unmeasurable reading holds the current state. |
 | `storage.retention_days` | `30` | UI | Data | Days before a screenshot is deleted and its frame degrades to text (row, raw/content text, line spans, embeddings kept; `image_purged=1`); `0` keeps screenshots. Retention never deletes rows. |
 | `text.chrome_protect_min_chars` | `48` | file-only | advanced.toml | Lines longer than this are never suppressed for repeating. |
 | `text.chrome_region_buckets` | `8` | file-only | advanced.toml | Grid resolution for `region_bucket`. |
@@ -2141,7 +2141,7 @@ Shutdown stops enqueue, sets cancellation, joins the report worker before sideca
 preserves recoverable durable state. Existing model-pass cancellation remains cooperative;
 the worker may abort awaiting work within a bounded shutdown timeout, then the supervisor kills
 the sidecar. Never claim immediate in-flight report cancellation. Capture/OCR never waits on
-the schedule. Kernel/runtime implementation chooses the bounded timeout and tests it explicitly.
+the schedule as a background **job**; their writes wait at most one bounded background write transaction (`BACKGROUND_WRITE_HOLD_MS`, `§4`; amended 2026-12-07). Kernel/runtime implementation chooses the bounded timeout and tests it explicitly.
 
 ### Typed contracts (traits; generated IPC types)
 

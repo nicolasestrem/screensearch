@@ -65,6 +65,9 @@ const MIN_INSIGHTS_BUCKETS: u32 = 24;
 const MAX_INSIGHTS_BUCKETS: u32 = 720;
 const RETENTION_BATCH: u32 = 1000;
 const RETENTION_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// How often the storage sweeper checks for a low-disk pause between full sweeps (the
+/// heartbeat's cadence).
+const LOW_DISK_SWEEP_POLL: Duration = Duration::from_secs(60);
 const DAY_MS: i64 = 86_400_000;
 static NEXT_ASK_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -2494,8 +2497,63 @@ fn parse_sidecar_device_ids(output: &str) -> Vec<String> {
     out
 }
 
+/// Runs the full storage sweep hourly, and the low-disk degrade pass (`03 §8`
+/// `storage.min_free_gb`, maintainer ruling 2026-12-07) every [`LOW_DISK_SWEEP_POLL`] while
+/// the low-disk guard holds capture paused, so freeing space does not wait for the hour.
 async fn retention_sweeper(store: Arc<SqliteStore>, kernel: Arc<Kernel>, data_dir: PathBuf) {
+    let mut last_full: Option<std::time::Instant> = None;
     loop {
+        if last_full.is_some_and(|t| t.elapsed() < RETENTION_INTERVAL) {
+            if kernel.health_tracker().low_disk() {
+                run_low_disk_pass(&store, &kernel, &data_dir).await;
+            }
+            tokio::time::sleep(LOW_DISK_SWEEP_POLL).await;
+            continue;
+        }
+        last_full = Some(std::time::Instant::now());
+        run_full_sweep(&store, &kernel, &data_dir).await;
+        tokio::time::sleep(LOW_DISK_SWEEP_POLL).await;
+    }
+}
+
+/// The low-disk degrade pass: one free-space reading, then the oldest screenshots until free
+/// space reaches the resume threshold. Logs counts and byte totals only.
+async fn run_low_disk_pass(store: &Arc<SqliteStore>, kernel: &Arc<Kernel>, data_dir: &Path) {
+    use traits::DiskProbe as _;
+    let min_free_bytes =
+        u64::from(kernel.advanced_config().storage.min_free_gb).saturating_mul(storage_sweep::GIB);
+    let probe_dir = data_dir.to_path_buf();
+    let free =
+        tokio::task::spawn_blocking(move || disk_probe::Win32DiskProbe.free_bytes(&probe_dir))
+            .await
+            .unwrap_or(None);
+    let paused = kernel.health_tracker().low_disk();
+    match storage_sweep::low_disk_pass(store, data_dir, free, min_free_bytes, paused).await {
+        Ok(out) if out.degraded > 0 => {
+            tracing::info!(
+                need_bytes = out.need,
+                freed_bytes = out.freed,
+                degraded = out.degraded,
+                "low disk: oldest screenshots degraded to text"
+            );
+            // Keep "retention" in the message: useLiveEvents refreshes storage stats on it.
+            kernel.emit_toast(
+                ToastLevel::Info,
+                format!(
+                    "Low disk space: retention expired the {} oldest screenshots (text kept)",
+                    out.degraded
+                ),
+            );
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "low-disk degrade pass failed"),
+    }
+}
+
+/// One full storage sweep: retention, the frames cap, the low-disk pass, done-job pruning.
+async fn run_full_sweep(store: &Arc<SqliteStore>, kernel: &Arc<Kernel>, data_dir: &Path) {
+    let (store, kernel, data_dir) = (store.clone(), kernel.clone(), data_dir.to_path_buf());
+    {
         match run_retention_once(store.clone(), kernel.clone(), &data_dir).await {
             Ok(n) if n > 0 => {
                 tracing::info!(
@@ -2537,6 +2595,7 @@ async fn retention_sweeper(store: Arc<SqliteStore>, kernel: Arc<Kernel>, data_di
             }
             Err(e) => tracing::warn!(error = %e, "frames cap sweep failed"),
         }
+        run_low_disk_pass(&store, &kernel, &data_dir).await;
         // Done-job pruning (`03 §5`, A166): `jobs.done_retention_days` is file-only, read at
         // startup and served by the kernel for its lifetime.
         let retention_days = advanced.jobs.done_retention_days;
@@ -2550,7 +2609,6 @@ async fn retention_sweeper(store: Arc<SqliteStore>, kernel: Arc<Kernel>, data_di
             Ok(_) => {}
             Err(e) => tracing::warn!(error = %e, "done-job pruning failed"),
         }
-        tokio::time::sleep(RETENTION_INTERVAL).await;
     }
 }
 

@@ -246,8 +246,9 @@ impl CaptureHealthTracker {
         self.current.skipped[reason.index()].fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Whether capture is paused for low disk space (A166).
-    pub(crate) fn low_disk(&self) -> bool {
+    /// Whether capture is paused for low disk space (A166). The storage sweep reads it to run
+    /// its low-disk degrade pass (`03 §8` `storage.min_free_gb`).
+    pub fn low_disk(&self) -> bool {
         self.low_disk.load(Ordering::Relaxed)
     }
 

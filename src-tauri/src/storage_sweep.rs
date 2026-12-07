@@ -10,6 +10,10 @@
 //!   `storage.max_frames_gb` the oldest screenshots are degraded to text through the
 //!   retention path ([`expire_screenshot`]) until usage is at most 90 % of the cap. `0`
 //!   disables the cap, never the measurement.
+//! - **Low-disk degrade** ([`low_disk_pass`]): while the data volume is below
+//!   `storage.min_free_gb` (or still inside the guard's hysteresis band), the oldest screenshots
+//!   are degraded to text through the same path until free space reaches the resume threshold
+//!   (`storage.min_free_gb` + 1 GiB), then the pass stops (maintainer ruling 2026-12-07).
 //!
 //! Logs carry counts, byte totals and durations only.
 
@@ -96,6 +100,26 @@ pub(crate) async fn measure_and_cap(
         return Ok(outcome);
     }
     let target = u64::try_from(u128::from(cap_bytes) * 9 / 10).unwrap_or(u64::MAX);
+    let (freed, degraded) = degrade_oldest_until_freed(store, data_dir, measured - target).await?;
+    outcome.remaining = measured.saturating_sub(freed);
+    outcome.degraded = degraded;
+    Ok(outcome)
+}
+
+/// Degrades the oldest screenshots, batch by batch with [`PRUNE_PAUSE`] between batches,
+/// until the deleted files add up to at least `need` bytes (each file is sized before its
+/// delete). Returns `(freed bytes, frames degraded)`. Stops early when no candidate is left or
+/// a batch makes no progress (every delete failed), so it never spins. Each frame is its own
+/// short writer transaction; the rows and their text are kept.
+pub(crate) async fn degrade_oldest_until_freed(
+    store: &SqliteStore,
+    data_dir: &Path,
+    need: u64,
+) -> anyhow::Result<(u64, u64)> {
+    let (mut freed, mut degraded) = (0_u64, 0_u64);
+    if need == 0 {
+        return Ok((0, 0));
+    }
     'sweep: loop {
         let candidates = store
             .frames_with_image_older_than(i64::MAX, CAP_BATCH)
@@ -105,21 +129,64 @@ pub(crate) async fn measure_and_cap(
         }
         let mut progressed = false;
         for frame in &candidates {
-            if outcome.remaining <= target {
+            if freed >= need {
                 break 'sweep;
             }
-            if let Some(freed) = expire_screenshot(store, data_dir, frame).await {
-                outcome.remaining = outcome.remaining.saturating_sub(freed);
-                outcome.degraded += 1;
+            if let Some(bytes) = expire_screenshot(store, data_dir, frame).await {
+                freed = freed.saturating_add(bytes);
+                degraded += 1;
                 progressed = true;
             }
         }
-        if !progressed || outcome.remaining <= target {
+        if !progressed || freed >= need {
             break;
         }
         tokio::time::sleep(PRUNE_PAUSE).await;
     }
-    Ok(outcome)
+    Ok((freed, degraded))
+}
+
+/// Bytes the low-disk pass must free after a reading of `free` bytes: up to the resume
+/// threshold (`min_free_bytes` + [`kernel::LOW_DISK_RESUME_MARGIN_BYTES`]) when the volume is
+/// below `min_free_bytes` or the guard is still `paused` (hysteresis band); otherwise, or
+/// when free space is unknown, nothing.
+pub(crate) fn low_disk_need(free: Option<u64>, min_free_bytes: u64, paused: bool) -> u64 {
+    let Some(free) = free else {
+        return 0;
+    };
+    if !paused && free >= min_free_bytes {
+        return 0;
+    }
+    min_free_bytes
+        .saturating_add(kernel::LOW_DISK_RESUME_MARGIN_BYTES)
+        .saturating_sub(free)
+}
+
+/// What one low-disk pass needed and did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LowDiskOutcome {
+    /// Bytes short of the resume threshold at the reading.
+    pub need: u64,
+    pub freed: u64,
+    pub degraded: u64,
+}
+
+/// The low-disk degrade (`03 §8` `storage.min_free_gb`, maintainer ruling 2026-12-07): oldest
+/// screenshots first, until free space reaches the resume threshold, then stop.
+pub(crate) async fn low_disk_pass(
+    store: &SqliteStore,
+    data_dir: &Path,
+    free: Option<u64>,
+    min_free_bytes: u64,
+    paused: bool,
+) -> anyhow::Result<LowDiskOutcome> {
+    let need = low_disk_need(free, min_free_bytes, paused);
+    let (freed, degraded) = degrade_oldest_until_freed(store, data_dir, need).await?;
+    Ok(LowDiskOutcome {
+        need,
+        freed,
+        degraded,
+    })
 }
 
 /// Deletes every `done` job last updated more than `retention_days` before `now_ms`
@@ -146,7 +213,7 @@ pub(crate) async fn prune_done_jobs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use traits::{JobKind, NewFrame, NewJob};
+    use traits::{JobKind, NewFrame, NewJob, Store};
 
     /// Stores `n` frames one second apart, each with a `size`-byte screenshot under
     /// `<data_dir>/frames`, and returns their ids oldest first.
@@ -185,6 +252,89 @@ mod tests {
 
     async fn purged(store: &SqliteStore, id: i64) -> bool {
         store.get_frame(id).await.unwrap().unwrap().image_purged
+    }
+
+    const MIN_FREE: u64 = 5 * GIB;
+
+    /// Below the threshold the pass degrades the oldest screenshots until the freed bytes
+    /// bring free space to the resume threshold (+1 GiB), then stops; rows and text stay.
+    #[tokio::test]
+    async fn low_disk_pass_stops_at_the_resume_threshold_oldest_first_text_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open_in_memory().unwrap();
+        let ids = frames_with_files(&store, tmp.path(), 10, 100).await;
+        for id in &ids {
+            store
+                .insert_ocr(
+                    *id,
+                    traits::OcrResult {
+                        text: format!("proof {id}"),
+                        mean_confidence: 0.9,
+                        engine: "test".to_string(),
+                        spans: Vec::new(),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let resume = MIN_FREE + kernel::LOW_DISK_RESUME_MARGIN_BYTES;
+        // Below the threshold the target is the resume threshold, not the threshold.
+        assert_eq!(
+            low_disk_need(Some(MIN_FREE - 1), MIN_FREE, false),
+            kernel::LOW_DISK_RESUME_MARGIN_BYTES + 1
+        );
+        // A paused guard 250 bytes short of the resume threshold: three 100-byte files reach
+        // it, and the pass stops there.
+        let free = Some(resume - 250);
+        let out = low_disk_pass(&store, tmp.path(), free, MIN_FREE, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            LowDiskOutcome {
+                need: 250,
+                freed: 300,
+                degraded: 3
+            }
+        );
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(purged(&store, *id).await, i < 3, "oldest first: frame {i}");
+            let text = store.get_enrichment_input(*id).await.unwrap().unwrap();
+            assert_eq!(
+                text.ocr_text.as_deref(),
+                Some(format!("proof {id}").as_str()),
+                "text kept"
+            );
+        }
+    }
+
+    /// Nothing is degraded above the threshold, or with free space unknown; inside the
+    /// hysteresis band only a paused guard degrades.
+    #[tokio::test]
+    async fn low_disk_pass_degrades_nothing_above_the_threshold() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open_in_memory().unwrap();
+        let ids = frames_with_files(&store, tmp.path(), 3, 100).await;
+        let resume = MIN_FREE + kernel::LOW_DISK_RESUME_MARGIN_BYTES;
+        for (free, paused) in [
+            (Some(MIN_FREE), false),      // at the threshold, not paused
+            (Some(MIN_FREE + 10), false), // inside the band, not paused
+            (Some(resume), true),         // paused but already at the resume threshold
+            (Some(resume + GIB), true),
+            (None, true), // unmeasured
+        ] {
+            let out = low_disk_pass(&store, tmp.path(), free, MIN_FREE, paused)
+                .await
+                .unwrap();
+            assert_eq!(out.degraded, 0, "free={free:?} paused={paused}");
+        }
+        for id in ids {
+            assert!(!purged(&store, id).await);
+        }
+        assert_eq!(
+            low_disk_need(Some(MIN_FREE + 10), MIN_FREE, true),
+            resume - MIN_FREE - 10
+        );
     }
 
     /// Over the cap, the oldest screenshots go first until usage is at most 90 % of the cap;
