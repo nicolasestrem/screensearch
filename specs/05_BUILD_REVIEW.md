@@ -2164,3 +2164,727 @@ recovery-failure ERROR (no failure occurred); the requeue fix against a real pro
   ```
   Not re-run live: the change only widens the interrupt condition; the two shutdown paths were
   observed live above.
+
+### 2026-12-07 — Reliability arc part 2 (`docs/kickoffs/RELIABILITY-2026-12-PART2.md`)
+
+**Scope.** Branch `feat/reliability-arc-2`, cut from `main` `1ded12e` (the plan named `c2bb057`;
+the branch was cut after #188 merged), draft PR #189. Rows `06` #154–#168 were approved on
+2026-12-06 with every recommended option ("all approved"); the maintainer ruled on the open STOP
+items on 2026-12-07 (twelve rulings, all recommended options, named per unit below). The units
+were built on parallel worktree branches cut from `a4f113b` (U11 from the integration head
+`f5eeca5`) and merged into the arc branch by the coordinator; ruling follow-ups were cut from the
+integration head of the day. `schema_version` stays 15: no DDL, no new index, no pragma that
+rewrites the file (`PRAGMA query_only` on the reader is per connection). Every new persisted state
+is a KV row (`graph.rules_version`, `graph.rebuild_target_frame_id`, `uia.breaker_state`) or a
+field inside an existing JSON payload (`report_runs.payload.auto_retry`).
+
+**Merge fixes (coordinator).** `87683c6` drops an `AtomicU64` import the U3/U6 merge left unused;
+`87c6bb1` adds `SessionSummarize` to `JobKind::ALL` (the U3 health job registry, merge of U3 and
+U8); `f5eeca5` adds `auto_retry: None` to the `ReportRun` fixtures U3 introduced (merge of U3 and
+U2-retry); `b3761b1` classifies `uia.breaker_state` as deliberately dropped by `crates/rebuild`
+(merge of U10; the rebuild tool's `every_kv_key_constant_in_the_code_is_classified` test had failed
+on the merged tree); `5dbbf24` passes the running window as `handle_installed`'s second argument
+in the low-disk guard test (merge of U11 and the U3 ruling); `304a1ab` classifies
+`graph.rules_version` and `graph.rebuild_target_frame_id` as deliberately dropped by
+`crates/rebuild` (merge of U9.c).
+
+**Final gate.** The gate script (the CI sequence) on `feat/reliability-arc-2` `5d7f71a` (the final code; only these
+record files change after it), every step in the CI order:
+```
+$ npm ci [exit 0]  $ npm run lint [exit 0]  $ npm run build [exit 0]
+$ node scripts/check-quinn-security.mjs [exit 0]  $ node scripts/stage-mcp.mjs [exit 0]
+$ cargo fmt --all -- --check [exit 0]
+$ cargo clippy --locked --workspace --all-targets -- -D warnings [exit 0]
+$ cargo build --locked --workspace [exit 0]  $ cargo test --locked --workspace [exit 0]
+$ git diff --exit-code -- ui/src/bindings [exit 0]  $ cargo run --locked -p doctor [exit 0]
+ALL STEPS PASSED
+```
+Summed `test result:` lines: 1918 passed, 0 failed, 18 ignored (baseline 1686 / 0 / 17).
+
+#### Task 0 — baseline and approval record
+
+- Full gate on `main` `1ded12e`: `1686 passed, 0 failed, 17 ignored`, ALL STEPS PASSED.
+- `a4f113b` records the approval in `06` (Status of #156–#166 and #168, #154, #167; section intro;
+  A-block header; the three **confirm** defaults under the table) and adds the `03 §7j.3` sentence
+  for #154.
+- #167 closed as intended (the `0.0.0.0:43210` bind is the maintainer's choice); no code or spec
+  change.
+
+#### U3 — capture heartbeat and an observed `/v1/health` (`06` #158; `dcecb1e`, ruling `e84350e`)
+
+**What changed.**
+- `traits::health`: closed `CaptureSkipReason` (9 members: `locked, own_window, excluded_app,
+  unchanged, no_frame, capture_error, process_error, ocr_timeout, low_disk`) and
+  `CaptureHealthState` (`off|starting|running|recovering|error`); serde-only DTOs (no ts-rs, no
+  binding change); the cycle seam `CaptureCycleObserver` (`on_cycle`, `on_topology_change`); the
+  `DiskProbe` trait; `JobKind::ALL` / `registry_index()`.
+- `SqliteStore::health_store_read`: one connection call (open-state counts per kind, newest report
+  run, `db_bytes = page_count × page_size`).
+- Kernel `CaptureHealthTracker` (memory only): a 60 s heartbeat that rolls the counter window,
+  refreshes the snapshot (each refresh bounded by 30 s, never stacked, a failure keeps the previous
+  snapshot) and logs one `capture heartbeat` INFO line while capture intent is on.
+- Every capture skip path reports. `/v1/health` serves the observed document from the snapshot
+  (never a live store query); `disk_probe::Win32DiskProbe` uses `GetDiskFreeSpaceExW`.
+
+**Readings.**
+- **Trap 5 (heartbeat tick lifetime).** The tick runs for the kernel's whole life once started,
+  capture on or off: it always rolls the window and refreshes the snapshot. Only the INFO line
+  needs capture intent (test `snapshot_refreshes_while_capture_is_off`).
+- **Trap 4 (the 60 s `running` rule), ruled 2026-12-07.** The literal rule read `error` on a healthy
+  machine for any `capture.interval_ms` or event fallback above 60 s (both legal). Ruling:
+  `running` = a cycle within `max(60 s, 2 × effective capture interval)`; the effective interval is
+  `capture.event_fallback_interval_ms` in event mode (the fallback bounds the gap there) and
+  `capture.interval_ms` in timer mode. Pure `kernel::running_window_ms(&CaptureConfig)`; the
+  constant is renamed `RUNNING_WINDOW_FLOOR_MS`. `03 §7f.6` and `docs/API.md` carry the wording.
+- Gate-skipped cycles (lock, own window, excluded app) count as "the source answered a cycle";
+  otherwise every screen lock would read `error`.
+- `window_secs` uses a monotonic clock. `db_bytes` is the logical size and excludes the WAL
+  (documented in `docs/API.md`).
+- **Deviation:** `MonitorCycleOutcome::OwnWindow` was added for the per-monitor skip (U4); it was
+  not in the plan's interface list.
+
+**Tests.** Task 1 run: every `test result:` line `ok`, 0 failed (traits, store, capture, kernel,
+api, mcp, evalfixture, screensearch). Ruling: `a_long_capture_interval_widens_the_running_window`,
+`health_state_is_running_across_the_longest_default_cycle_gap` (rewritten over both modes),
+`state_rule_covers_every_member`.
+
+**Live proof (coordinator, isolated profile, `c6aa2c7`).** `npm run dev` with an isolated
+identifier and the API enabled on loopback in the isolated database only (fresh token, kept in
+scratch); the installed app and its database were not touched. First `/v1/health` fetch, 9 s after
+start (abridged):
+
+```text
+"capturing": true, "observed_at": 1796602086819, "snapshot_at": 1796602077439, "capture": {"state": "running", "last_frame_at": …, "last_cycle_at": …, "window": {"window_secs": 0, …9 skip reasons…}, "rebuilds_total": 0}, "queue": [one entry per kind…]
+```
+
+Heartbeat:
+
+```text
+2026-12-07T00:08:57.450016Z  INFO kernel::capture_health: capture heartbeat state="running" window_secs=60 grabbed=3 stored=3 locked=0 own_window=18 excluded_app=0 unchanged=15 no_frame=0 capture_error=0 process_error=0 ocr_timeout=0 low_disk=0 last_frame_age_secs=9
+2026-12-07T00:09:57.462227Z  INFO kernel::capture_health: capture heartbeat state="running" window_secs=60 grabbed=0 stored=0 locked=0 own_window=20 excluded_app=0 unchanged=20 no_frame=0 capture_error=0 process_error=0 ocr_timeout=0 low_disk=0 last_frame_age_secs=69
+```
+
+The U1 unclean-run line also appeared as designed after each force-killed #156 release run in
+the same profile:
+
+```text
+WARN screensearch_lib::crash_trace: previous run ended uncleanly: the process ended without a clean exit (crash, panic or forced kill) previous_pid=19572 previous_version=0.4.6 previous_started_at=2026-12-07T00:04:57Z cause="same boot"
+```
+
+#### U4 — capture supervisor (`06` #159; `c5cce5c`, rulings `55195fb`, `22c9f0d`, `1b2ab6b`)
+
+**What changed.**
+- `kernel::capture_supervisor`: rebuild on positive evidence — loop `SourceShutdown`, loop-task
+  panic (slot cleared first), display-topology change (hidden top-level `WS_POPUP` window on a
+  `display-topology` pump thread, `WM_DISPLAYCHANGE` debounced 2 s, plus
+  `GraphicsCaptureItem.Closed`) and, by ruling, the stall trigger with a liveness probe.
+- Backoff 2 s doubling to 300 s; readiness `error` / `recovering (attempt n)`; health
+  `recovering`; one error toast and one recovery toast per episode; a user stop cancels at any
+  point; `rebuilds_total` counted.
+- An explicit monitor selection plus a changed display set halts with an error naming counts and
+  indices only; re-selection restarts.
+- Own-window skip is per monitor (`plan_cycle`): intersecting monitors report `own_window`; frames
+  from the others carry null `app_hint`, `window_title`, `target_rect`, `foreground_hwnd`, so UIA
+  falls back to OCR for them (`crates/uia/src/worker.rs` bails when `target_rect` is `None`).
+- `capture_enabled` in observations is now controller intent (`03 §7f.6`); `Kernel::capture_intent()`
+  added; the tray toggle reads intent so it can stop a recovering or halted capture.
+- `03`: `§7f.2` append, new `§7k`, `§8` row, `§12` bullet; `UI_REFERENCE.md` (the "#91 stays out of
+  scope" clause replaced).
+
+**Readings.**
+- **Trap 6 (stall on a healthy static screen), ruled 2026-12-07.** On WGC a static screen yields
+  `no_frame` on every monitor while input is fresh, so the approved trigger 4 would have rebuilt a
+  healthy source every 300 s. Ruling: wire trigger 4 with a frame-pool liveness probe. The decision
+  lives in the source (only it owns the WGC worker and the lock/input reads): after the threshold,
+  on a cycle that reads every captured monitor, each empty monitor runs the existing
+  `grab_after_recreate` (about 0.5 s bounded wait), with the diff gate kept. **Answered** (any
+  `Frame`/`Unchanged`) resets the clock, no rebuild, one INFO line, not counted. **Silent** (every
+  monitor `no_frame`/`error`) requests a rebuild through `CaptureCycleObserver::on_stall`.
+  New key `capture.stall_rebuild_secs` (default 300; `0` disables; otherwise clamp 60..=3600);
+  `CaptureAdvanced.ts` regenerated. Pure logic moved to `traits::stall`.
+- **Trap 7 (stall accounting).** A frame or `unchanged` on any monitor resets the timer. Gated
+  cycles, cycles while locked or idle (input ≥ 60 s or unreadable), error-only cycles and an
+  all-`no_frame` cycle with an `own_window` monitor neither count nor reset.
+- **Episode rule for stalls.** `stall_rebuild_secs ≥ REBUILD_STABLE_AFTER`, so a stall starts a new
+  episode only if the lost source delivered a frame since it was built
+  (`delivered_since_install`); otherwise it is a failed attempt inside one episode (one toast).
+- Backoff resets only after a source stayed up `REBUILD_STABLE_AFTER` (60 s); a source that answers
+  once and dies keeps doubling (observed as a tight loop in the first version).
+- A topology rebuild that works at once sends no toast. `Closed` is not debounced, so a resolution
+  change that raises both signals may rebuild twice about 2 s apart (`07`).
+- A replug that restores the selection is not auto-detected (A159: the user re-selects).
+- **Deviation:** a failed first `start_capture` leaves intent off and returns the error, as before;
+  only a successful start begins supervision.
+- `03 §8` count sentence recounted by script: 26 UI, 53 `file-only`, 9 `deleted`, 88 total; now
+  "52 of the 53 `file-only` rows" (`1b2ab6b`); U11's four keys make it 56 of 57 on the integrated
+  tree.
+- "Recovered" means the rebuilt source answered a cycle (A159), so a rebuilt source that answers
+  `no_frame` and stalls again also sends "Capture recovered" (asserted in `22c9f0d`).
+
+**Tests.** Task 2 run: all `ok`, 0 failed. Ruling run (`records`): `traits` 191 passed, capture 30
+passed / 1 ignored, kernel lib 294 passed, kernel `supervisor` 12 passed, `settings` 35 passed,
+screensearch lib 229 passed; clippy and fmt clean; bindings clean after the regenerated
+`CaptureAdvanced.ts`. New: `traits::stall::tests` (7), kernel `tests/supervisor.rs` (12 after the
+ruling), capture `topology::tests` (3), `own_window_skips_only_intersecting_monitors`,
+`other_monitor_frames_have_null_labels`, `advanced_stall_rebuild_secs_clamps_and_zero_disables`.
+
+#### Windows session end (`06` #168; `9934347`)
+
+**What changed.** `src-tauri/src/session_end.rs`: a hidden `WS_EX_TOOLWINDOW` window on its own
+`session-end` thread answers `WM_QUERYENDSESSION` yes; a confirmed `WM_ENDSESSION` (including
+Restart Manager `ENDSESSION_CLOSEAPP`) runs the existing `graceful_shutdown` under
+`SESSION_END_BUDGET_MS = 4000` inside the handler, clears the run marker only if it completed,
+always flushes the log, then ends the process. A Telegram send in flight holds a shutdown block
+reason ("Sending a report to Telegram"; no content). `03 §7d` "Session end" paragraph inserted.
+
+**Readings.**
+- tao already turns a true `WM_ENDSESSION` on the main window into `RunEvent::Exit` without posting
+  `WM_QUIT`, so the two handlers do not race; the `RunEvent::Exit` arm is unchanged.
+- The handler calls `process::exit(0)` itself: the Restart Manager does not end the process, and
+  `AppHandle::exit` would re-enter the unbounded quit path and clear the marker after a timed-out
+  shutdown (**trap 10**: the marker stays when the budget runs out).
+- `ShutdownBlockReasonCreate/Destroy` are thread-affine, so the send guard posts
+  `WM_APP_SEND_STATE` and the window thread makes the calls. The block reason was implemented, not
+  skipped.
+- **Budget not measured.** By static count `graceful_shutdown` can exceed 4 s in the worst case
+  (memory worker stop up to 5 s, an open Ask SSE drain up to about 3 s, sidecar kill confirmation,
+  run sequentially). The budget was not raised; the handler logs `elapsed_ms`.
+
+**Tests.** screensearch lib 206 passed at `2f9a35f` (the session-end unit tests included); clippy
+clean.
+
+#### U5 — PARTIAL means real loss; report passes survive blanks (`06` #160; `f301568`, `2b00308`)
+
+**What changed.**
+- Planner and engine: a single-period window ignores `weekly_top_k`; thinning to the pass budget
+  (`MAX_REPORT_PASSES` 64, floor 3 frames per period) is sampling, never truncation; planner and
+  packer reserve the same prompt cost (`report_pass_reserve`); one retry per pass on blank text or a
+  missed first token; a reduce pass never yields an empty node; a blank final pass is
+  `GENERATION_FAILED` "no usable text", daily and weekly.
+- `truncated` now means real loss only: the relevance path's search cap, the pass ceiling, a blank
+  pass, unsummarized sampled frames and, for weekly, evidence no longer retained.
+- New `file-only` keys `reports.reply_budget` (2048, 256..=8192; replaces `REPORT_REPLY_BUDGET`
+  for daily, weekly, Recall and session recap), `reports.first_token_timeout_secs` (120, 10..=600),
+  `reports.run_deadline_secs` (3600, 600..=21600); `ReportsAdvanced.ts` regenerated.
+- `coverage_rule: 2` in the run's config snapshot and in note frontmatter; every OK and PARTIAL note
+  states its sampled and summarized counts.
+- Banner copy (**confirm** default): `**Partial coverage:** {causes}.` with causes from "{n} of {m}
+  sampled frames could not be summarized", "the pass limit was reached", "a summary pass returned
+  no text", "some recorded evidence is no longer retained", "some planned evidence could not be
+  summarized".
+- One `report pass streamed` (inference, counts only), one `report pass finished` (engine) and one
+  `report generation pass summary` (run) line per pass/run.
+
+**Reasoning measurement (Task 4 Step 1, coordinator).** llama.cpp build 12629, Quality answer
+model (Qwen3-4B-Thinking), one report-shaped request per variant, 2048-token reply unless stated:
+
+```text
+switch                                   reasoning_pieces  content_pieces  finish   wall_s
+none                                     2048              0               length   22.7
+chat_template_kwargs.enable_thinking=false 2048            0               length   17.4
+reasoning_effort=minimal                 2048              0               length   17.6
+reasoning_budget=0                       2048              0               length   17.6
+thinking_budget_tokens=0                 2048              0               length   17.8
+none, max_tokens=4096                    4096              0               length   37.3
+server --reasoning-budget 1024           1023              77–90           stop     9.4–9.6
+server --reasoning off                   2028–4096         0–18            length   17.7–38.9
+assistant prefill "</think>"             0                 360–435         stop     3.7–4.6   (think tag leaks into content)
+assistant prefill "<think></think>"      0                 470–2048        stop/length 6.5–20.1 (empty block: model keeps reasoning in content)
+assistant prefill closed, non-empty think block  0         65–70           stop     0.6–0.8
+```
+
+**Readings and deviations.**
+- **T1 fallback result (deviation from the plan's wording, ruled 2026-12-07).** Every per-request
+  switch is ignored and a 4096-token budget is spent entirely on reasoning, so neither T1 branch
+  works on this build. Report passes instead append one assistant message holding a closed,
+  non-empty think block (`REPORT_REASONING_OFF_PREFILL`) when the loaded template contains
+  `<think>` (`GET /props` `chat_template`, read once per sidecar spawn; a failed probe answers
+  false and sends nothing). Ask, graph normalization and session summaries never get it; no
+  server-wide reasoning flag (Ask shares the sidecar). `reports.reply_budget` stays 2048. `03 §8b`
+  records the mechanism and the measurement.
+- **A160 wording amended to match the code (ruled 2026-12-07).** The first-data bound waits for the
+  first SSE piece; response headers alone do not count (llama-server sends them before processing
+  the prompt). The run deadline drops the generation (`timeout_at`) through a signal distinct from
+  shutdown cancellation, so the run settles FAILED with a deadline message and is never requeued.
+  `03 §8b` and the `§8` row were amended in `7848ed4`.
+- **Traps 1 and 2.** `run_deadline_is_failed_not_requeued`, `shutdown_during_a_deadline_still_requeues`
+  (shutdown wins), `deadline_flag_is_cleared_at_the_next_claim`.
+- A final pass that misses its first token twice ends as "no usable text", not a timeout message.
+- Re-delivered legacy runs get the coverage-counts line (note bytes change; no frontmatter stamp);
+  a run enqueued before the upgrade and generated after carries no `coverage_rule` (`07`).
+- The deadline applies to daily and weekly runs, not Recall.
+- Tests were written alongside the code, not strictly test-first.
+
+**Tests.** Task 5 final run at `191a462` covers U5: traits 181, inference lib 135 passed / 2
+ignored, kernel lib 256, screensearch lib 213, all 0 failed; clippy clean on traits, store,
+kernel, api, screensearch, inference.
+
+#### U2-retry — bounded automatic retry of failed scheduled reports (`06` #157; `70db548`, `191a462`)
+
+**What changed.**
+- `ReportRun.auto_retry: Option<ReportAutoRetry { attempts, next_attempt_at }>` inside the run
+  payload (`#[ts(optional)]`; `ReportRun.ts` and new `ReportAutoRetry.ts`). No DDL.
+- `src-tauri/src/memory_retry.rs`: `AUTO_RETRY_MAX = 2`, delays +15 min and +2 h, retried codes
+  `GENERATION_FAILED` and `STORE_ERROR`, catch-up caps 7 daily / 4 weekly. FAILED and the pending
+  retry are written in one `update_report_run`. The worker fires due retries after the schedule
+  passes and before claiming, so a requeued run is claimed in the same pass. A disabled or replaced
+  owning schedule cancels the retry at due time. Manual Retry clears `next_attempt_at` and keeps
+  `attempts`; regenerate cancels the base retry after the revision is enqueued.
+- `prune_report_runs` keeps runs with a pending retry; `record_failed_weeks` skips them; a FAILED
+  scheduled week is missed only when terminal (`03 §8e`, `docs/API.md`).
+- API/MCP projections are unchanged (`failed_run_with_pending_retry_projects_unchanged`).
+
+**Readings.**
+- **Catch-up cap (confirm).** A retry fires only while its window is among the 7 (daily) or 4
+  (weekly) most recent windows up to the schedule cursor; window distance is DST-rounded.
+- Ownership is checked at due time only; a cancelled retry never revives.
+- A FAILED attempt with a pending retry still records skip receipts (as manual retry does); a later
+  success creates linked attempts.
+- Runs that failed before the upgrade carry no `auto_retry` and are not retried automatically.
+- R5 deferred as approved; PR #140 case (d) stays open.
+- Retry timing follows the wall clock.
+- No UI line shows a pending retry (`07`).
+- Tests were written after the implementation; a manual mutation check (prune clause, weekly skip,
+  disabled-schedule cancel) made the named tests fail, then was reverted.
+
+**Tests.** traits 181, store lib 110, kernel lib 256, api 24/8/58 (+1 ignored), screensearch lib
+213, inference lib 135 (+2 ignored), all 0 failed.
+
+#### U6 — vision budget, priority ladder, self-load-aware throttle (`06` #161; `7bf10aa`)
+
+**What changed.**
+- Defaults `enrich.vision_idle_enabled = true`, `enrich.vision_batch_size = 200`.
+- Priority ladder as kernel constants: `PRIO_EMBED_TEXT = 20` > `PRIO_VISION_ONDEMAND = 10` >
+  `PRIO_BACKGROUND = 0` (capture's `embed_text` enqueue is a one-line change).
+- Self-load: `PressureSample` gains `self_cpu_pct: Option<f32>` and `self_private_mb`
+  (`PressureSample.ts`). `sysmon` reads the app pid and the supervisor's current `llama-server` pid
+  on every sample through the new `traits::OwnProcessIds` seam (implemented in `src-tauri`);
+  `ModelSupervisor::current_pid` is an atomic set at spawn and cleared on every teardown path. The
+  CPU arm compares external busy % (machine minus own, floored at 0) on enter and exit; GPU and
+  memory arms are unchanged.
+- Relief only from the memory arm, at most once per level-2 episode (on the transition, or when
+  memory turns hot while level 2 holds); a relief that released a model starts
+  `RELIEF_COOLDOWN_MS = 600_000`, during which `vision_tag` (and `session_summarize`) are not
+  claimable.
+- The level-change line names the hot arms and carries `external_cpu_pct`, `self_cpu_pct`,
+  `self_private_mb`; the relief line names its trigger and `cooldown_ms`.
+
+**Readings.**
+- Own CPU % = Δ(process kernel+user) / Δ(system kernel+user from `GetSystemTimes`), already
+  normalised to all logical CPUs. `None` on the first sample, on any change of the (pid, creation
+  time) set, an unreadable pid, or a zero system delta; `None` means "use the machine figure".
+- **Trap 17.** The sidecar pid is read on every sample (it is recycled every 100–120 frames);
+  `own_cpu_is_none_on_the_first_sample_and_after_a_pid_change`.
+- **Trap 16.** Existing priority-0 `embed_text` rows still drain
+  (`existing_priority_zero_embed_jobs_still_drain`). The refilter re-embed in `store/records.rs`
+  stays at 0 (the store cannot see the kernel constant; it is a background rebuild).
+- The episode counts as relieved once relief is attempted; the cooldown starts only if
+  `release_memory()` returned `true`.
+- **U6.f.** Pinned `advanced.toml` values are left alone, but `rewrite_advanced_config` serialises
+  the full config on any dirty load, so profiles rewritten before this change pin 20 / `false`
+  (`07`).
+
+**Tests.** sysmon 23, inference lib 127 (+2 ignored), traits 180 + 4, rebuild settings 6 (`03 §8`
+table parses); kernel lib 264 and kernel `throttle` 6 at the U8 run below; clippy clean.
+
+**Live proof (coordinator, same isolated run as U3).** With the new defaults the idle drain ran:
+42 `vision analyze timing` lines (`complete_ms` about 880–950 on 1280×536 requests).
+
+#### U8 — idle background summaries for frozen sessions (`06` #162; `d4c20d6`)
+
+**What changed.**
+- `JobKind::SessionSummarize` (`session_summarize`, appended last; `JobKind.ts`); `03 §4` lists nine
+  kinds.
+- A kernel producer (30 s tick) enqueues one job for frozen sessions whose `title`, `summary` or
+  `summary_model` is NULL, newest `ended_at` first, `SUMMARY_BATCH = 4`, only with an answer
+  provider, idle ≥ `SUMMARY_IDLE_MS = 300_000`, level 0, no `vision_tag` pending or running and no
+  relief cooldown.
+- The job runs the in-app generator unchanged. Terminal failures (typed `SessionSummaryTerminal`,
+  same messages: not found, no content, rejected twice, disappeared) join a per-run skip set;
+  other failures retry. A written summary emits only `sessions_changed`.
+- Store query `session_summary_candidates` (no DDL, no index).
+
+**Readings and deviations.**
+- **Claim design (deviation, accepted 2026-12-07).** A summary is claimed only in a second claim
+  step, under a pool claim lock, when nothing else is claimable; only that step reads the
+  `vision_tag` pending/running count (it scans every pending row, so it is not read on every
+  claim). `vision_tag` is not claimed while a summary runs; one summary at a time; the cooldown
+  holds both. `claim_kinds` stays eight wide. `03 §5` (priority ladder) and `§7e` were amended in
+  `7848ed4`.
+- **Trap 18 (insight re-arm), observed.** `summary_backlog_and_insight_rearm`: the insights pass
+  spends its idle episode before the summaries land; `upstream_busy` does not count summaries, so
+  six further idle ticks enqueue no pass; the next idle episode refreshes (`07`).
+- No re-enqueue loop on partly cached rows: the candidate query is the complement of the
+  generator's cache-hit branch.
+- A persistent non-terminal failure is retried by the queue (3 attempts) and re-enqueued on a later
+  idle tick; it is not skipped.
+
+**Tests.** `cargo test -p traits -p store -p kernel -p screensearch`: kernel lib 264, kernel
+integration (ask 18, enrichment 9, insights 6, pipeline 17, sessions_intel 4, settings 33, setup 10,
+throttle 6), screensearch lib 191, store lib 107 (+ integration suites), traits 180, all 0 failed;
+clippy clean; UI lint and build pass.
+
+#### U9 — hub suppression, extraction fixes, rules-versioned rebuild (`06` #163, #164; `826252b`, `3098166`)
+
+**What changed.**
+- `graph::clustering`: `HUB_DF_SHARE = 0.5`, `HUB_DF_FLOOR = 10`, `hub_df_cap(n)`; an entity with
+  strong document frequency above the cap seeds no thread (it keeps its rows and links).
+- `graph::extraction`: `NON_TICKET_PREFIXES` (UTF, UCS, SHA, MD, GMT, UTC, GPT, ISO, RFC; matched
+  against the whole letter prefix), `NON_ARTIFACT_EXTENSIONS` (exe, dll, sys, msi, lnk;
+  case-insensitive, absolute-path rule only), terminal working-directory spans (title before the
+  last ` - `, `PS …>` and `cwd:` in content text), `#n` at 0.60.
+- **U9.c, ruled 2026-12-07 (as D recommended):** `GRAPH_RULES_VERSION = 2`. On a version bump, in
+  one transaction before the graph claim gate opens: delete all `session_entities`, heuristic
+  aliases, heuristic entities with no remaining alias, and **every** `graph_extract` row (the cursor
+  is `MAX(frame_id)` over all states, so done rows must go for re-extraction to happen); write the
+  old cursor to `graph.rebuild_target_frame_id` and the version row. Clustering pauses until
+  re-extraction reaches the target; then graph-derived insights are marked stale and the target row
+  is deleted. Model- and user-written entities and aliases, threads, members and overrides are not
+  deleted.
+- `03 §7h.2` (rule table and exclusions; trap 15: `03` is now the tracked source), `§7h.4` (hub
+  paragraph), `§7h.6` (rebuild), `§8` internal-marker paragraph (both KV rows).
+
+**Readings.**
+- `df` counts links ≥ 0.7 to sessions in the clustering input, after override-managed sessions are
+  removed.
+- **Terminal title (confirm).** A title with no ` - ` is read whole as the directory.
+- A clusterer-managed thread replaced by the re-plan loses a rename that named it (existing cascade
+  behaviour, stated in `§7h.6`; **confirm**).
+- **Fixture bullet not met (accepted deviation).** Both fixtures still form one thread (single
+  linkage over mid-frequency entities; the fixtures' `domain` entities chain sessions that
+  production never produces, because production frames carry no `browser_url`). Constants were not
+  tuned. U9 was judged on the real database instead.
+
+**Real-DB re-run (coordinator, 2026-12-07)** on a read-only backup-API copy (the installed app kept
+running; its database was never opened for writing), tree `2d1f092`,
+`ssv2c-evalfixture graph --db <copy>` twice:
+
+```text
+INFO kernel::graph_rebuild: graph rules rebuild: derived rows deleted; history will be re-extracted from_version=1 to_version=2 links_deleted=1226 heuristic_aliases_deleted=0 heuristic_entities_deleted=825 extract_jobs_deleted=3895
+INFO kernel::graph_rebuild: graph rules rebuild complete: threads re-planned over the re-extracted graph insights_marked_stale=33
+INFO kernel::graph_cluster: graph backfill complete entities=683 entity_aliases=0 session_entities=1019 threads=2 thread_sessions=39
+graph backfill elapsed: 68.0s
+```
+
+Run 2: identical counts, no rebuild line, 0.0 s.
+
+| | before | after |
+|---|---|---|
+| entities / aliases / session_entities | 825 / 0 / 1226 | 683 / 0 / 1019 |
+| threads (sessions per thread) | 1 (44) | 2 (37, 2) |
+| top strong df | a tool `.exe` path 33, `UTF-8` 23, a repo 16, `SHA-256` 13 | real repos first (top 16); no `.exe`, `UTF-8`, `SHA-256`, `GMT-5`, `GPT-6x`, `C:/Program` |
+| "bad rows" query | 40+ | 0 |
+| `graph.%` markers | none | `graph.rules_version = 2` |
+
+Hub suppression and the exclusions work on real data and the rebuild is idempotent. One thread
+still holds 37 of 39 sessions: single-linkage chaining, not hubs (`07`).
+
+**Tests.** graph 80, harness 146 (+ integration suites), evalfixture 17 (+ integration), store lib
+116, kernel lib 302, all 0 failed; a mutation check on the clustering pause failed
+`clustering_waits_…` as intended. An old-rules fixture rebuilt to exactly the fresh-rules counts
+(`entities=242 entity_aliases=11 session_entities=1358 threads=1 thread_sessions=217`), the second
+run deleting nothing. PR review follow-up (`ddcc1f7`, below) adds the dead-target case.
+
+#### U10 — UIA walk guard (`06` #165; `2f9a35f`, `8030ef5`)
+
+**What changed.** `crates/uia/src/breaker.rs`: 3 consecutive bad walks open the breaker; cooldown
+30 min × 4^(k−1), capped at 7 days; one level dropped per 7 quiet days; a walk ≥ 20 × the latency
+budget opens it at once (one-strike); every walk ≥ 1 s logs one unsampled WARN with app, elapsed
+time, node count, end label and budget. State persists in the KV row `uia.breaker_state` (loaded at
+startup, written on each transition). `03 §8`: `capture.uia_text_enabled` is "read at startup"
+(**confirm** default), the latency-budget row describes what the timeout bounds, and the A165 guard
+paragraph is added. `capture.uia_text_enabled` stays `true`.
+
+**Readings.**
+- **Decay saturation (confirm).** Decay is measured from the opening time, so the 7 days of a
+  level-6 opening count as quiet time and the level saturates at 6; the cooldown is the same either
+  way (capped).
+- The one-strike cannot ride the reply path (the composite's hard timeout returns first); the
+  worker reports the app hint and the composite applies it on the next UIA frame.
+- Apps that never opened are not persisted; a corrupt row is dropped with WARN and deleted; load
+  caps times against a clock rollback.
+- `crates/rebuild` drops `uia.breaker_state` deliberately (merge fix `b3761b1`).
+
+**Tests.** uia 38 passed / 4 ignored, screensearch lib 206; the breaker tests went red once on two
+test-side assumptions, which were corrected; the code was not changed to fit them.
+
+#### U11 — storage bounds (`06` #166; `401f96b`, `e4f0fc4`, `2d12baa`, `970141f`, `83d3502`, `5a7f9c1`; rulings `2981901`)
+
+**What changed.**
+- **Retention row and WebP (10b).** The `03 §8` `storage.retention_days` row carries the A166 text;
+  `03 §4` names the frame file as lossless WebP. The stored DDL comment in `schema.rs` still says
+  JPEG, left alone so the stored DDL does not drift (`p3_schema_parity` strips comments).
+- **OCR timeout (10c).** New `file-only` key `capture.ocr_timeout_ms` (15000, 1000..=120000).
+  `WinRtOcr::recognize` waits with `recv_timeout`; on timeout it warns, respawns the STA worker once
+  per generation (the old thread is abandoned) and returns `OcrTimedOut`. The kernel adds an outer
+  backstop (OCR budget + 2 × UIA budget + 1 s) and classifies a timeout as skip `ocr_timeout`.
+- **Done-job pruning (10d).** `jobs.done_retention_days` (7, 1..=365). The hourly sweep deletes done
+  rows older than that in batches of at most 5,000 with a 50 ms pause. **Every** `graph_extract` row
+  is exempt (trap 11): the backfill cursor and `done_extract` / `ClusterProgress` read them. This is
+  stricter than A166's single-row exemption and leaves those rows unbounded (`07`).
+- **Low disk and frames cap (10e).** `storage.min_free_gb` (5, 1..=1000) and `storage.max_frames_gb`
+  (100, 0..=10000, `0` = no cap). The heartbeat probes free space before, and independently of, the
+  store read, so the guard sees every tick even with a wedged store. Capture pauses when free space
+  is below `min_free_gb` and resumes at `min_free_gb` + 1 GiB (hysteresis); while paused each
+  grabbed frame is skipped as `low_disk` before OCR or encode; one WARN and one toast on entry;
+  readiness reads "low disk space" while intent is on; `capture_now` refuses at once with "low disk
+  space". The hourly sweep measures `frames/` once, serves it as `disk.frames_bytes`, and over the
+  cap degrades the oldest screenshots to text until usage is at most 90 % of the cap.
+- **Low-disk degrade pass (ruling 9, `2981901`).** While free space is below `min_free_gb`, or the
+  guard is still paused in its hysteresis band, the sweep degrades the oldest screenshots through
+  the retention path until free space reaches `min_free_gb` + 1 GiB, then stops; rows and text are
+  kept; 500 per batch with 50 ms pauses, one short writer transaction per frame; unknown free space
+  degrades nothing. `retention_sweeper` wakes every 60 s: full sweep hourly, the low-disk pass in
+  between whenever the guard is paused. The `§8` row carries the stopping rule.
+- **Reader connection (10f).** File stores open a second, `query_only` connection with the same
+  pragmas (sqlite-vec registered process-wide). Search (FTS, KNN, hydrate), `frame_page`,
+  `stored_coverage`, `report_page`, `report_detail`, `timeline_buckets`, `job_stats` and
+  `health_store_read` use it; everything else stays on the writer. In-memory stores keep one
+  connection (trap 12).
+- **One capture transaction and bounded writes (10g).** `Store::insert_captured_frame` allocates the
+  frame id, inserts the frame and the filtered OCR, and enqueues `embed_text` in one IMMEDIATE
+  transaction; on failure the kernel deletes the WebP it wrote. The demanded frame id is handed to
+  `capture_now` after the commit. `BACKGROUND_WRITE_HOLD_MS = 250`. `03 §4` gains the
+  "Connections" and "Bounded background writes" paragraphs; `§5` and `§7h.7` use the bounded-wait
+  wording, and by ruling 10 (`2981901`) so do `§7e` and `§8c`.
+- Bindings: `AdvancedConfig.ts`, `CaptureAdvanced.ts`, new `JobsAdvanced.ts`, `StorageAdvanced.ts`.
+
+**Readings and deviations.**
+- **Thread-plan hold time (ruling 11: no code change).** The thread plan is still one writer
+  transaction (atomic to readers, proven through the reader by
+  `staged_thread_plan_is_never_visible_half_applied`), not staged. Release build, file database:
+
+  | Writer transaction | p50 | p99 | max |
+  |---|---|---|---|
+  | Thread plan, 20,000 sessions | 87.7 ms | 97.1 ms | 97.1 ms |
+  | Capture behind it, n=200 | 73.8 ms | 82.6 ms | 84.3 ms |
+  | Thread plan, 60,000 sessions | 307.8 ms | 313.7 ms | 313.7 ms |
+  | Capture behind it, n=200 | 305.8 ms | 391.7 ms | 394.7 ms |
+  | Done-job prune batch, 5,000 rows | 5.2 ms | | |
+  | Capture transaction, idle writer | 0.5 ms | 1.2 ms | 2.7 ms |
+
+  About 5 µs per session, crossing 250 ms near 45,000–50,000 sessions. The maintainer's database
+  has 46 sessions, so the bound is met at current scale; recorded in `07`.
+- `capture_waits_at_most_one_bounded_background_write` (5,000-membership plan in a loop): capture
+  waited at most 34.2 / 37.0 / 31.4 ms in three debug runs (bound 250 + 250 margin).
+- Other background writers (graph extraction, link replacement, normalization, insights, session
+  vectors, retention, the U9.c rebuild) are sized per unit or batch; not measured.
+- A failed capture transaction now leaves no frame, so `capture_now` gets no id and saves no mark
+  (`§7b` "inserts nothing"). There is no kernel-level test that the WebP is deleted on that path;
+  atomicity is tested in the store (`capture_transaction_is_all_or_nothing`).
+- A low-disk episode that starts with capture intent off pauses without a toast or readiness change.
+- `disk.frames_bytes` is the post-sweep figure (measured minus what the cap pass freed).
+- `06` #33: the retention part is resolved by the new row; `max_width` stays open (A166 decision c).
+- The `§8` count sentence reads "56 of the 57 `file-only` rows" on the integrated tree
+  (`ddcc1f7`), which matches a recount of the table (92 rows, 57 `file-only`, 56 of them naming
+  `advanced.toml`).
+- Integration hazard named by E: during a low-disk pause `grabbed` rises while `stored` stays 0.
+  The stall clock lives in the capture source, which still delivers frames during a pause (the
+  low-disk skip happens in the kernel loop after the frame arrives), so by design a pause does not
+  read as a stall. Not covered by a test on the integrated tree.
+
+**Tests.** At `5a7f9c1`: traits 186 (+4), ocr 2 (+1 ignored), store lib 126 (+1 ignored) plus
+integration suites, kernel lib 302 plus integration suites, api 24 / 8 / 62 (+1 ignored),
+screensearch lib 232, all 0 failed; fmt and clippy clean; bindings regenerate unchanged; UI lint
+and build pass. Ruling follow-up at `7548e41` (includes #156): kernel lib 306, screensearch lib
+237, store lib 131 (+1 ignored), all 0 failed; `cargo clippy --workspace --all-targets -- -D
+warnings` clean. New tests include `pruning_leaves_backfill_status_unchanged`,
+`low_disk_stores_nothing_and_counts_each_frame`, `add_mark_capture_now_fails_honestly_on_low_disk`,
+`reader_completes_while_a_writer_transaction_is_held` (mutation-checked),
+`reader_has_sqlite_vec_registered`, `low_disk_pass_stops_at_the_resume_threshold_oldest_first_text_kept`,
+`low_disk_pass_degrades_nothing_above_the_threshold`.
+
+#### #154, #156, #167
+
+- **#154.** The `03 §7j.3` sentence is added (`a4f113b`); the per-episode behaviour already shipped
+  in #184.
+- **#156 (release symbols), verify first.** Integration tree at the D2+A2 merge,
+  `cargo build --locked --release -p screensearch` with an isolated identifier and
+  `--config profile.release.debug-assertions=true` (debug panic compiled in):
+
+  | variant | build time | screensearch.exe | screensearch.pdb |
+  |---|---|---|---|
+  | A: today (`strip = true`) | 5m 17s | 59,222,528 B | 25,276,416 B (produced, not shipped) |
+  | B: proposed (`debug = "line-tables-only"`, `strip = "debuginfo"`) | 5m 32s | 59,215,360 B | 112,422,912 B |
+
+  Panic test (`SCREENSEARCH_DEBUG_PANIC_AFTER_SECS=15`, isolated profile, each process stopped by
+  its own pid):
+
+  | case | frames with `file:line` | crate frames named | first frame |
+  |---|---|---|---|
+  | A, PDB beside exe | 11 | yes | `std::backtrace_rs::backtrace::win64::trace` |
+  | A, exe alone | 1 (the panic location line only) | no | `onig_get_start_by_callout_args` (wrong: nearest export) |
+  | B, PDB beside exe | 20 | yes (8 lines) | `std::backtrace_rs::backtrace::win64::trace` |
+  | B, exe alone | 1 | no | `onig_get_start_by_callout_args` |
+
+  On MSVC names come only from the PDB beside the exe, so the proposed profile changes nothing for
+  an installed app. **Ruling 12:** release profile **unchanged**; publish the PDB and symbolicate
+  offline (`7548e41`). `crash_trace.rs` reads the exe's CodeView record from the file (safe reads;
+  only the PDB file name is kept) and the load base from `GetModuleHandleW(NULL)`; a startup line
+  `module identity for offline symbolication` and every panic (ERROR line and `panic.log` `module:`
+  line) carry `exe=<name> base=0x<hex> pdb=<name> id=<GUID+age>`. `release.yml` collects
+  `screensearch.pdb` (failing if absent) and attaches it to the release; no workflow was run.
+  `docs/TESTING.md` "Symbolicating a release panic" and `03 §9` describe it. Tests:
+  `codeview_is_read_from_the_debug_directory_and_keyed_like_a_symbol_store` (synthetic PE32+),
+  `malformed_or_pdb_less_images_yield_no_codeview`,
+  `the_running_executable_has_a_base_and_a_pdb_identity` (real MSVC test binary). Not checked: the
+  id read from a real `strip = true` release exe against `llvm-pdbutil dump --summary`.
+- **#167.** Closed, intended; no change.
+- **Side effect.** The #156 release runs used the same isolated identifier and downloaded the
+  Default vision model (Qwen3-VL 4B, 3.3 GB) into that isolated profile through the app's own
+  downloader. The installed profile was not touched.
+
+#### U7 — sidecar host-memory growth: measured, and `--cache-ram 0` for vision (`06` #15; `7848ed4`)
+
+**Method.** The installed sidecar (`llama-server --version`: build 12629) copied to scratch and run
+from there with the installed vision Quality model (Qwen3-VL 8B Q4_K_M + F16 mmproj, read-only), on
+a 16 GB discrete GPU through Vulkan, `--ctx-size 8192 -ngl 99`, while the installed app ran
+(its own sidecar was never sampled or touched). A driver script starts one server, tracks only the
+pid it spawned, sends sequential vision requests shaped like `crates/inference/src/vision.rs`
+(same prompt, JSON-schema response, `max_tokens` 512, JPEG data URL), samples `PrivateUsage`
+after every request and every 10 s, and fits a least-squares slope. Images: 120 synthetic
+1280×720 JPEGs (no screen content), same order for every variant. A safety stop ends a run once
+private bytes grow 6 GiB over the post-load value.
+
+```text
+baseline     reqs= 33 fails=0 start=7.58GiB end=13.64GiB slope=180.9MB/req slope_after10=164.0MB/req mean_s=1.66
+cache_ram_0  reqs=120 fails=0 start=7.58GiB end=8.88GiB slope=1.0MB/req slope_after10=-1.1MB/req mean_s=1.62
+parallel_2   reqs= 32 fails=0 start=7.57GiB end=13.62GiB slope=168.6MB/req slope_after10=152.2MB/req mean_s=1.56
+ngl_0        reqs= 36 fails=0 start=3.33GiB end=9.35GiB slope=170.2MB/req slope_after10=150.6MB/req mean_s=16.59
+```
+
+**Reading.** The growth is llama-server's host-RAM prompt cache (`--cache-ram`, default 8192 MiB),
+not an unbounded leak: with `--cache-ram 0` the slope is flat at the same speed; `--parallel 2` and
+CPU-only do not change it. Vision requests are independent screenshots, so the cache is never
+reused. **Ruled 2026-12-07:** the vision lane launches with `--cache-ram 0` when `--help` lists the
+flag (capability-probed like `--flash-attn`); the answer lane keeps the default; the recycle valve
+stays as the backstop. `03 §6` "Prompt cache" paragraph added.
+
+**Live proof (coordinator, isolated profile, `c6aa2c7`).**
+
+```text
+INFO inference::flags: probed llama-server flag capabilities caps=SidecarCaps { ctx_size: true, cache_type_k: true, cache_type_v: true, flash_attn_kind: EnumOnOffAuto, cache_ram: true }
+W srv init: --cache-idle-slots requires --cache-ram, disabling
+```
+
+The isolated vision sidecar completed 21 requests with 0 "making room for prompt cache entry"
+lines; the installed app's sidecar log (older build, default flags) shows such lines
+(`size = 390.181 MiB`).
+
+**Skipped and why.** The newest llama.cpp release, the fixed fallback `b11739` and the CUDA build
+were not measured: their downloads were refused in this session. Per-process dedicated GPU memory
+was not sampled. The recycle cadence over hundreds of frames was not observed.
+
+#### U12 — soak checker (`7f0d3a9`, `07d4cf2`)
+
+`scripts/soak-check.mjs` (Node 22, no dependencies): `watch` samples `GET /v1/health` every 60 s
+into JSONL (`--url` required, token only from `SCREENSEARCH_API_TOKEN`, never printed or written,
+`redirect: "error"`, 10 s timeout); `mark` records a manual action; `report` prints a pass/fail
+table over duration, reachability, snapshot freshness, capture cycling, recovery within 60 s, dead
+jobs, queue growth, free disk, the log heartbeat, crashes and ERROR lines. Gaps over 3 minutes are
+"not observed", never failure or coverage. `scripts/soak-check.test.mjs` (`node --test`).
+`docs/TESTING.md` "72-hour soak" gives the procedure and action checklist.
+
+**Short proof (isolated profile, 2026-12-07).** `node --test scripts/soak-check.test.mjs`:
+```
+✔ url_is_required (70.1817ms)
+ℹ tests 11
+ℹ suites 0
+ℹ pass 11
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 626.2247
+```
+`watch` sampled the isolated app's API every 60 s for 46 minutes; `report --min-hours 0.5`:
+```
+PASS  Duration          0.77 h observed (need 0.5 h)
+PASS  Health reachable  longest run of failed fetches: 0 (max 2); 0 failed of 47
+PASS  Snapshot fresh    0 sample(s) with a snapshot older than 180 s
+PASS  Capture alive     0 stall(s): last_cycle_at did not advance for over 180 s while capturing
+PASS  Recovery          0 mark(s) checked; capture running again within 60 s each
+PASS  No new dead jobs  dead jobs at start 0, maximum 0
+PASS  Queue drains      embed_text -0.0/h (0→0); vision_tag -0.3/h (0→0); graph_extract -0.3/h (0→0); graph_normalize +0.0/h (0→0); graph_cluster -0.2/h (1→0); graph_backfill -0.4/h (0→0); session_embed +0.0/h (0→0); insight_generate +0.0/h (0→0); session_summarize +0.0/h (0→0)
+PASS  Disk              free 338.0 GB at start, minimum 336.4 GB, end 346.1 GB
+PASS  Log heartbeat     0 gap(s) over 180 s; 46 heartbeat line(s) found
+PASS  No crash          0 unclean same-boot restart(s), 0 panic record(s) during the run
+PASS  Errors            no ERROR lines
+
+SOAK PASSED
+[exit 0]
+```
+Failure proof: `mark "stop the app (fail proof)"`, then the dev app (only the process this session
+started) was stopped and the watcher left running for four more samples:
+```
+PASS  Duration          0.93 h observed (need 0.5 h)
+FAIL  Health reachable  longest run of failed fetches: 4 (max 2); 4 failed of 57
+PASS  Snapshot fresh    0 sample(s) with a snapshot older than 180 s
+PASS  Capture alive     0 stall(s): last_cycle_at did not advance for over 180 s while capturing
+PASS  Recovery          1 mark(s) checked; capture running again within 60 s each
+PASS  No new dead jobs  dead jobs at start 0, maximum 0
+PASS  Queue drains      embed_text +0.1/h (0→0); vision_tag -0.2/h (0→0); graph_extract -0.2/h (0→0); graph_normalize +0.0/h (0→0); graph_cluster -0.1/h (1→0); graph_backfill -0.3/h (0→0); session_embed +0.0/h (0→0); insight_generate +0.0/h (0→0); session_summarize +0.0/h (0→0)
+PASS  Disk              free 338.0 GB at start, minimum 336.4 GB, end 346.1 GB
+PASS  Log heartbeat     0 gap(s) over 180 s; 53 heartbeat line(s) found
+PASS  No crash          0 unclean same-boot restart(s), 0 panic record(s) during the run
+PASS  Errors            no ERROR lines
+
+SOAK FAILED (1 check(s))
+[exit 1]
+```
+The red check is the right one. Two readings: the mark was written just before the stop, so the
+next sample still saw capture running and Recovery passed; and the heartbeat check counts only
+observed, capturing spans, so the down time is reported once, by Health reachable.
+
+#### PR #189 review follow-up
+
+- **Claude review:** asked for a test of a rebuild whose target frame's re-extraction is
+  permanently dead. `ddcc1f7` adds store test
+  `a_dead_target_frame_still_moves_the_cursor_to_the_target_with_nothing_pending` and kernel test
+  `a_target_frame_whose_re_extraction_died_ends_the_pause`: a dead `graph_extract` row counts
+  toward the cursor (`MAX(frame_id)` over all states) and is not pending, so the clustering pause
+  ends. Test-only change.
+- **Codex review** on `c6aa2c7`: no findings.
+- **CodeQL** `rust/cleartext-storage-database` (two high alerts on `c6aa2c7`, `crates/store/src/graph.rs`):
+  #27 at the `execute_batch` of test fixture `seed_rebuild_fixture` (three `{session_id}`
+  interpolations into the SQL text) and #28 at `conn.prepare(sql)` in test helper `ids`, fed by a
+  `format!` SELECT with `{session_id}` in `rules_rebuild_deletes_only_extractor_rows_and_keeps_model_user_and_thread_rows`.
+  Both are the rule's name heuristic: `session_id` is an `i64` session row id in an in-memory test
+  database (`other_session` in the same statement is not flagged), and no token, chat id or
+  credential is stored by this PR. Production writes the same column through bound `params![]`,
+  which the rule does not flag, so the tests now bind it too: the fixture inserts
+  `session_entities` and `thread_sessions` rows with `?n` parameters and the membership check
+  uses `?1`. Whether the alerts close is read on the next CodeQL analysis of the PR head.
+- **CI on `c6aa2c7`** failed at `rebuild` `every_kv_key_constant_in_the_code_is_classified`
+  (`graph.rules_version`, `graph.rebuild_target_frame_id`), fixed by `304a1ab`. Cargo stops at the
+  first failing test binary, so that run never reached store, src-tauri, uia, sysmon, sessions,
+  traits, textfilter or the doc-tests. An audit of the tests CI had not run (refuted by an
+  independent check unless the code supported it) kept one real risk:
+  `low_disk_pause_applies_while_the_store_is_wedged` ran the blocking-pool disk probe under a
+  50 ms real-time bound; the bound is now 2 s (only the first refresh waits it out).
+
+#### Not verified live
+
+Verified live in the isolated profile (above): U3 health document and heartbeat, the U1
+unclean-run line, U7 `--cache-ram 0` in the app, the U6 vision idle drain; U9 on a copy of the
+real database. Not verified live:
+
+- Session end (#168): sign-out, restart and Restart Manager close; the 4 s budget and
+  `elapsed_ms`; the Telegram block reason on the shutdown screen.
+- U4 capture recovery: display attach/detach and resolution change (one or two rebuilds),
+  explicit-selection halt, unplug/replug, RDP, graphics driver reset, sleep and resume, per-monitor
+  own-window skip on two displays; the trap 6 stall probe on a static screen (answered,
+  idle/locked, disabled) and a real silent probe (needs a wedged WGC session).
+- U5 / U2-retry: the reasoning prefill on both answer tiers inside the app (reasoning pieces per
+  pass) and the `/props` `chat_template` shape; a dense ~2,000-frame day; the run deadline firing;
+  the +15 min automatic retry after a sidecar kill, exhaustion, Telegram on a retried success.
+- Default answer tier reasoning (Ministral): not measured, download blocked.
+- U8: background summaries filling on an idle profile, no vision/summary overlap.
+- U10: a real slow walk, a breaker trip and its persistence across a restart; the maintainer's
+  two-day UIA-off trial and 48 h slow-walk comparison.
+- U11: low-disk pause, degrade and resume on a small VHD; the frames cap; the OCR timeout and
+  worker respawn; the one-time prune of the done backlog; the reader under a re-cluster.
+- #156: the PDB id logged by a real `strip = true` release exe against
+  `llvm-pdbutil dump --summary`.
+- U7: newer and CUDA builds; the recycle cadence over hundreds of frames.
+- U12: the 72-hour soak (maintainer run).

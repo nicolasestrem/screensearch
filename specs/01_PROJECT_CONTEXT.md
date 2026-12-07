@@ -162,7 +162,8 @@ for self-contained contracts and source-inspected inventory.
 
 - **0.4.6 does not close:** `06` #116 (no turn bound for an Ask turn whose provider never answers)
   and `07` #91 (no topology-change behaviour for a monitor unplug), both blocked on maintainer
-  decisions and recorded in `07_KNOWN_GAPS.md`.
+  decisions and recorded in `07_KNOWN_GAPS.md`. `07` #91 has since been answered (`03 §7k`) and is
+  implemented on the open reliability-arc PR #189 (below), not yet on `main`.
 
 - **0.4.6 changes no persisted format or reach:** schema stays **15** with no migration, the closed
   26-key Settings set of `03 §8` gains no key (`get_settings_defaults` answers the 25 rows that
@@ -180,9 +181,14 @@ for self-contained contracts and source-inspected inventory.
   live in `05`–`08`. Gate A (`v0.4.3`) and Gate B (`v0.4.4`) were never tagged: the arc shipped as
   v0.4.5 without them, and the questions they would have settled are named in `07`.
 
-- **Next arc: none approved.** 0.4.5 was the last named arc (`02 §5k`); nothing is defined past
-  it in `02` or `04`, so any next arc needs the maintainer's approval before work starts
-  (`04 §5`).
+- **Reliability arc (2026-12, in review):** the maintainer approved `06` #154–#168 on 2026-12-06.
+  U0, U1 and U2 are on `main` (#184, #185, #187). The rest (`docs/kickoffs/RELIABILITY-2026-12-PART2.md`:
+  U3–U12, Windows session end, release symbols) is implemented on `feat/reliability-arc-2`, **open
+  PR #189, not merged**, with the maintainer's 2026-12-07 rulings recorded in `05`/`06`. It keeps
+  schema **15** (new state in KV rows or an existing JSON payload) and adds only `file-only`
+  `advanced.toml` keys (no Settings UI key). Once merged, a release would also publish
+  `screensearch.pdb` as an asset (`06` #156). Merging needs the maintainer's separate approval.
+  0.4.5 remains the last named arc in `02 §5k`; nothing past it is defined in `02` or `04`.
 
 - Pre-cleanup §8 status history (the per-phase v0.4.5 narratives and earlier current-state text,
   moved 2026-11-09): `specs/archive/01_STATUS_HISTORY.md`.

@@ -9,6 +9,101 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed: capture recovers by itself
+
+- **Capture restarts on its own when it stops working.** This covers a lost capture source, an
+  internal failure, a display being attached, detached or reconfigured, and a capture that keeps
+  running but delivers nothing. While it retries, the status reads "recovering (attempt n)". You
+  get one notification when capture stops and one when it is back.
+- **If you chose specific monitors and the set of displays changes**, capture stops and asks you
+  to choose again, so it never records the wrong screen.
+- **The app's own window is skipped only on the monitor it is on.** Other monitors keep being
+  captured.
+- **The tray Start/Stop entry follows what you asked for**, so you can stop a capture that is
+  recovering.
+
+### Added: an honest health report
+
+- The local API's `/v1/health` now reports what capture is actually doing: whether it is running,
+  when it last took a frame, why it skipped cycles, how many times it recovered, queue and
+  dead-job counts, and free disk space. A short status line is written to the log every minute.
+
+### Fixed: signing out or restarting Windows closes the app cleanly
+
+- Signing out, restarting or shutting down Windows now runs the same clean shutdown as quitting,
+  within a few seconds, so a normal sign-out no longer leaves an "ended uncleanly" note at the
+  next start. If a report is being sent to
+  Telegram at that moment, Windows shows that the app is finishing it.
+
+### Fixed: memory reports
+
+- **"Partial" now means something was actually lost**, and the note says what: frames that could
+  not be summarized, the pass limit, a pass that returned no text, or evidence no longer kept.
+  Sampling a busy day is no longer called partial. Every note states how many frames were sampled
+  and summarized.
+- **Reports finish more often.** A summary pass that returns nothing, or never starts answering,
+  is tried once more. Thinking answer models no longer spend the whole reply on reasoning in
+  report passes.
+- **A report can no longer run for hours.** A daily or weekly report that has not finished within
+  an hour (adjustable) fails with a clear message.
+- **Failed scheduled reports retry automatically**, up to twice (after 15 minutes, then after 2
+  hours), when the failure was in generation or saving. A scheduled week is counted as missed only
+  after its retries are used up.
+- Three new advanced settings in `advanced.toml`: the reply budget per report pass, how long a
+  pass may wait for its first output, and the report time limit.
+
+### Changed: background work
+
+- **Screenshots are described in the background by default**, 200 at a time while you are away.
+  Profiles that already saved the old values in `advanced.toml` keep them until you change them.
+- **New text becomes searchable before any screenshot backlog is processed**, including a range
+  you asked to describe.
+- **The slowdown under load ignores ScreenSearch's own work.** It reacts only to other programs
+  using the CPU. Memory pressure frees the models at most once per episode and then waits
+  10 minutes before background description resumes.
+- **Past sessions get a title and summary in the background** while the computer is idle, a few at
+  a time, after screenshot descriptions are done.
+- **The vision model's memory no longer grows with every screenshot.** Its prompt cache, which it
+  never reused, is turned off.
+
+### Fixed: threads and entities
+
+- **Common terms no longer glue unrelated sessions into one thread.** An entity that appears in
+  most sessions no longer starts a thread. Character sets, hash names, time zones, model names and
+  program files are no longer read as tickets or project files, and terminal working folders are
+  recognised.
+- **Existing history is re-read once with the new rules** after the update. Threads you created or
+  edited by hand are kept; a rename of an automatic thread is lost if the re-read replaces that
+  thread.
+
+### Fixed: slow text reading from apps
+
+- An app whose accessibility text is slow to read is paused for longer each time it misbehaves,
+  up to a week, and the pause is kept across restarts. Every slow read is noted in the log.
+
+### Added: storage stays within bounds
+
+- **Screenshots are capped at 100 GB by default.** Above the cap, the oldest screenshots are
+  removed and their text is kept, as retention already does. A notification tells you when this
+  happens. Set the cap with `storage.max_frames_gb` in `advanced.toml` (`0` turns it off).
+- **Capture pauses when the disk is nearly full.** Below 5 GB of free space (`storage.min_free_gb`),
+  ScreenSearch stops storing new screenshots, tells you once, and shows "low disk space" as the
+  capture status. It also removes the oldest screenshots, keeping their text, until 1 GB more than
+  that is free. Capture then resumes by itself. "Capture now" refuses with a clear message while
+  paused.
+- **A text recognition call that hangs no longer stalls capture.** After 15 seconds
+  (`capture.ocr_timeout_ms`) the frame is dropped and the recognizer is restarted.
+- **Finished background jobs are cleaned up after 7 days** (`jobs.done_retention_days`), so the
+  database no longer keeps most old job records forever.
+- **Search, history and the health report stay responsive while background work writes**, and
+  capture waits for background writes for only a short, bounded time.
+
+### Added: crash reports can be read after the fact
+
+- Each crash record and the startup log now identify the exact build, and each release publishes
+  its debug symbols, so a crash report from an installed app can be turned into readable function
+  names. The installer does not grow.
+
 ### Added: crash tracing
 
 - A panic is logged at ERROR with its location and a backtrace, and also written straight to
