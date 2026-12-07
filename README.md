@@ -22,7 +22,7 @@ tokens/history to network observers. Inference stays on-device.
 
 Active source repository: [github.com/nicolasestrem/screensearch](https://github.com/nicolasestrem/screensearch).
 
-> **Status - v0.4.5 shipped (2026-11-07).** The full app is live: capture → OCR/UIA text →
+> **Status - v0.4.7 (2026-12-07), a reliability release on top of v0.4.5.** The full app is live: capture → OCR/UIA text →
 > deferred enrichment → **hybrid search**, a supervised out-of-process **llama.cpp inference
 > sidecar** (Job-Object-bound) for vision tagging and grounded streaming answers, and a shell
 > whose rail is **Deck, Ask, Work, Recall, Insights, Settings** on one token set with four
@@ -34,13 +34,23 @@ Active source repository: [github.com/nicolasestrem/screensearch](https://github
 > becomes daily and weekly **memory reports** that agents can read. **Authenticode
 > code-signing** is the one remaining packaging follow-up - until then the NSIS installer is
 > unsigned and SmartScreen warns ("More info →
-> Run anyway"). **v0.4.5 requires a fresh database**: there is no migration chain, and a database
-> at any other schema version is refused with a message that names the dev-only `ssv2c-rebuild`
+> Run anyway"). The database is **schema 15** since v0.4.5, so 0.4.5 → 0.4.7 updates in place; there
+> is no migration chain, and a database at any other schema version is refused with a message that names the dev-only `ssv2c-rebuild`
 > tool. Full release history is in
 > [`CHANGELOG.md`](./CHANGELOG.md) / [`CHANGELOG-ARCHIVE.md`](./CHANGELOG-ARCHIVE.md); the
 > design lives in [`specs/`](./specs) and the as-built architecture in
 > [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md). A standalone, clean-slate project - it
 > shares no code or data with any prior version.
+
+## New in v0.4.7 - reliability
+
+v0.4.7 updates a 0.4.5 install in place (schema 15, no migration) and also carries the never-tagged
+0.4.6 fixes, including the 0.4.5 startup crash. Capture recovers by itself after a lost source,
+a display change or a silent stall; `/v1/health` reports what capture is really doing; memory
+reports say exactly what was lost, finish more often and retry on their own; screenshots stay under
+a 100 GB cap and capture pauses before the disk fills; crashes and unclean exits leave a readable
+trace, with `screensearch.pdb` published per release; and signing out of Windows closes the app
+cleanly. Details: [release notes](docs/release-notes/v0.4.7.md) and [`CHANGELOG.md`](./CHANGELOG.md).
 
 ## New in v0.4.5 - work graph, Ask v2, insights and the Logbook design
 
