@@ -2626,7 +2626,11 @@ transitions, and model load/evict are logged at info. No screen content or OCR t
   to `logs/panic.log` (truncated before a write once over 1 MiB), because the file writer is
   non-blocking and a panic can end the process before it drains. A panic on the main thread also
   drains the writer. The previous hook then runs unchanged. Release builds strip symbols, so a
-  release backtrace shows addresses only (`06` #156).
+  release backtrace shows addresses only (`06` #156). Each record therefore also carries a
+  `module:` line with the exe name, its load address and its PDB name plus symbol-store id (the
+  CodeView GUID + age read from the exe's debug directory), also logged once at startup. Each
+  GitHub release publishes the matching `screensearch.pdb` for offline symbolication
+  (`docs/TESTING.md`; amended 2026-12-07, maintainer ruling on #156).
 - **Run marker.** Startup writes `run.marker` beside the database (pid, version, start time, boot
   time; no user content). The clean-exit path removes it: quit after `graceful_shutdown`, and the
   update install (re-armed if the install fails). A marker found at startup is logged at `warn`

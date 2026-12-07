@@ -5,7 +5,10 @@
 //! is a small pure-or-filesystem helper with its own tests; `lib.rs` only wires them in.
 //!
 //! - **Panic hook.** A panic anywhere logs one `ERROR` line with the payload, location, thread
-//!   and a forced backtrace, and appends the same record synchronously to `logs/panic.log`. The
+//!   and a forced backtrace, and appends the same record synchronously to `logs/panic.log`.
+//!   The record also names the main module's load address and the PDB it was linked with
+//!   ([`ModuleIdentity`]), so a release backtrace (addresses only) can be symbolicated offline
+//!   against the `screensearch.pdb` published with the release (`06` #156). The
 //!   tracing file writer is non-blocking, so the synchronous copy is what survives when the panic
 //!   ends the process before the writer thread drains. Then the previous hook runs (unchanged
 //!   stderr output and unwinding).
@@ -83,6 +86,9 @@ pub(crate) fn install_panic_hook(log_dir: &Path) {
     if let Ok(mut slot) = PANIC_LOG_DIR.lock() {
         *slot = Some(log_dir.to_path_buf());
     }
+    // Read once at startup (a few header reads of our own exe), never inside the hook.
+    let identity = ModuleIdentity::current();
+    tracing::info!(module = %identity.describe(), "module identity for offline symbolication");
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let payload = panic_payload(info.payload());
@@ -93,10 +99,12 @@ pub(crate) fn install_panic_hook(log_dir: &Path) {
         let thread = std::thread::current();
         let thread_name = thread.name().unwrap_or("unnamed").to_string();
         let backtrace = std::backtrace::Backtrace::force_capture();
+        let module = identity.describe();
         tracing::error!(
             thread = %thread_name,
             location = %location,
             payload = %payload,
+            module = %module,
             backtrace = %backtrace,
             "panic"
         );
@@ -107,6 +115,7 @@ pub(crate) fn install_panic_hook(log_dir: &Path) {
                 &thread_name,
                 &location,
                 &payload,
+                &module,
                 &backtrace.to_string(),
             );
             if let Err(e) = append_bounded(&dir.join(PANIC_LOG), &record, PANIC_LOG_MAX_BYTES) {
@@ -140,6 +149,7 @@ fn panic_record(
     thread: &str,
     location: &str,
     payload: &str,
+    module: &str,
     backtrace: &str,
 ) -> String {
     let mut out = String::new();
@@ -150,8 +160,184 @@ fn panic_record(
         env!("CARGO_PKG_VERSION")
     );
     let _ = writeln!(out, "payload: {payload}");
+    let _ = writeln!(out, "module: {module}");
     let _ = writeln!(out, "backtrace:\n{backtrace}");
     out
+}
+
+/// The CodeView record of a PE image: what a debugger or symbol store matches a PDB by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CodeView {
+    /// The PDB signature GUID, in the PE's little-endian layout.
+    pub guid: [u8; 16],
+    pub age: u32,
+    /// The PDB file name only (the build machine's directory is dropped).
+    pub pdb_name: String,
+}
+
+impl CodeView {
+    /// The symbol-store key: GUID as `%08X%04X%04X` + 8 bytes `%02X`, then the age in hex
+    /// (the `<pdb>/<id>/<pdb>` directory name `symchk` / `symstore` use).
+    pub fn symbol_id(&self) -> String {
+        let g = &self.guid;
+        let d1 = u32::from_le_bytes([g[0], g[1], g[2], g[3]]);
+        let d2 = u16::from_le_bytes([g[4], g[5]]);
+        let d3 = u16::from_le_bytes([g[6], g[7]]);
+        let mut id = format!("{d1:08X}{d2:04X}{d3:04X}");
+        for b in &g[8..] {
+            let _ = write!(id, "{b:02X}");
+        }
+        let _ = write!(id, "{:X}", self.age);
+        id
+    }
+}
+
+fn le_u16(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
+}
+
+fn le_u32(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
+}
+
+/// Largest PE header block read (DOS header, NT headers and the section table).
+const PE_HEADER_READ: usize = 8192;
+/// Upper bound on debug-directory and CodeView reads.
+const PE_DEBUG_READ_MAX: usize = 4096;
+const IMAGE_DEBUG_TYPE_CODEVIEW: u32 = 2;
+
+/// Finds the CodeView (`RSDS`) record of a PE file. `read_at(offset, len)` returns up to
+/// `len` bytes from that file offset. Pure apart from `read_at`; `None` on anything malformed
+/// or when the image has no CodeView entry (built without a PDB).
+pub(crate) fn codeview_from_pe(
+    read_at: impl Fn(u64, usize) -> Option<Vec<u8>>,
+) -> Option<CodeView> {
+    let head = read_at(0, PE_HEADER_READ)?;
+    if head.get(0..2)? != b"MZ" {
+        return None;
+    }
+    let pe = usize::try_from(le_u32(&head, 0x3C)?).ok()?;
+    if head.get(pe..pe + 4)? != b"PE\0\0" {
+        return None;
+    }
+    let coff = pe + 4;
+    let sections = usize::from(le_u16(&head, coff + 2)?);
+    let opt_size = usize::from(le_u16(&head, coff + 16)?);
+    let opt = coff + 20;
+    let (count_at, dirs_at) = match le_u16(&head, opt)? {
+        0x20b => (opt + 108, opt + 112), // PE32+
+        0x10b => (opt + 92, opt + 96),   // PE32
+        _ => return None,
+    };
+    if le_u32(&head, count_at)? <= 6 {
+        return None;
+    }
+    let debug_rva = le_u32(&head, dirs_at + 6 * 8)?;
+    let debug_size = usize::try_from(le_u32(&head, dirs_at + 6 * 8 + 4)?).ok()?;
+    if debug_rva == 0 || debug_size == 0 {
+        return None;
+    }
+    // RVA → file offset through the section table.
+    let table = opt + opt_size;
+    let debug_off = (0..sections).find_map(|i| {
+        let sec = table + i * 40;
+        let virtual_size = le_u32(&head, sec + 8)?;
+        let va = le_u32(&head, sec + 12)?;
+        let raw_size = le_u32(&head, sec + 16)?;
+        let raw_ptr = le_u32(&head, sec + 20)?;
+        let span = virtual_size.max(raw_size);
+        (debug_rva >= va && debug_rva - va < span)
+            .then(|| u64::from(raw_ptr) + u64::from(debug_rva - va))
+    })?;
+    let entries = read_at(debug_off, debug_size.min(PE_DEBUG_READ_MAX))?;
+    entries.chunks_exact(28).find_map(|entry| {
+        if le_u32(entry, 12)? != IMAGE_DEBUG_TYPE_CODEVIEW {
+            return None;
+        }
+        let size = usize::try_from(le_u32(entry, 16)?).ok()?;
+        let ptr = le_u32(entry, 24)?;
+        let cv = read_at(u64::from(ptr), size.min(PE_DEBUG_READ_MAX))?;
+        if cv.get(0..4)? != b"RSDS" {
+            return None;
+        }
+        let guid: [u8; 16] = cv.get(4..20)?.try_into().ok()?;
+        let age = le_u32(&cv, 20)?;
+        let path = cv.get(24..)?;
+        let path = &path[..path.iter().position(|&b| b == 0).unwrap_or(path.len())];
+        let path = String::from_utf8_lossy(path);
+        let pdb_name = path.rsplit(['\\', '/']).next().unwrap_or("").to_string();
+        Some(CodeView {
+            guid,
+            age,
+            pdb_name,
+        })
+    })
+}
+
+/// Reads up to `len` bytes at `offset` of the file at `path`.
+fn read_file_at(path: &Path, offset: u64, len: usize) -> Option<Vec<u8>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut buf = Vec::with_capacity(len);
+    file.take(len as u64).read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// What a panic record needs to symbolicate a release backtrace offline: where the main
+/// module was loaded (backtrace address − base = RVA) and which PDB matches it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ModuleIdentity {
+    pub exe_name: String,
+    pub base: Option<usize>,
+    pub codeview: Option<CodeView>,
+}
+
+impl ModuleIdentity {
+    /// The running executable's identity: its load address and its CodeView record, read
+    /// from the exe file on disk.
+    pub fn current() -> Self {
+        let exe = std::env::current_exe().ok();
+        let exe_name = exe
+            .as_deref()
+            .and_then(Path::file_name)
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "unknown".to_string());
+        let codeview = exe
+            .as_deref()
+            .and_then(|p| codeview_from_pe(|off, len| read_file_at(p, off, len)));
+        Self {
+            exe_name,
+            base: main_module_base(),
+            codeview,
+        }
+    }
+
+    /// One line: `exe=<name> base=0x<hex> pdb=<name> id=<symbol id>` (`?` where unknown).
+    pub fn describe(&self) -> String {
+        let base = self
+            .base
+            .map(|b| format!("{b:#x}"))
+            .unwrap_or_else(|| "?".to_string());
+        let (pdb, id) = match &self.codeview {
+            Some(cv) => (cv.pdb_name.clone(), cv.symbol_id()),
+            None => ("?".to_string(), "?".to_string()),
+        };
+        format!("exe={} base={base} pdb={pdb} id={id}", self.exe_name)
+    }
+}
+
+#[cfg(windows)]
+fn main_module_base() -> Option<usize> {
+    // SAFETY: GetModuleHandleW(NULL) returns the calling process's own module handle without
+    // taking a reference; it has no preconditions. The handle is the image's load address.
+    let module = unsafe { windows::Win32::System::LibraryLoader::GetModuleHandleW(None) }.ok()?;
+    Some(module.0 as usize)
+}
+
+#[cfg(not(windows))]
+fn main_module_base() -> Option<usize> {
+    None
 }
 
 /// Appends `text` to `path`, first truncating the file if it already exceeds `max_bytes`.
@@ -423,10 +609,120 @@ mod tests {
     #[test]
     fn panic_record_carries_location_payload_and_backtrace() {
         let at = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(BOOT).unwrap();
-        let rec = panic_record(at, "worker", "src/x.rs:1:2", "boom", "0: frame");
+        let rec = panic_record(
+            at,
+            "worker",
+            "src/x.rs:1:2",
+            "boom",
+            "exe=a.exe base=0x7ff600000000 pdb=a.pdb id=0011",
+            "0: frame",
+        );
         assert!(rec.contains("PANIC thread=worker location=src/x.rs:1:2"));
         assert!(rec.contains("payload: boom"));
+        assert!(rec.contains("\nmodule: exe=a.exe base=0x7ff600000000 pdb=a.pdb id=0011\n"));
         assert!(rec.contains("backtrace:\n0: frame"));
+    }
+
+    /// A minimal PE32+ image: one `.rdata` section holding a debug directory with one CodeView
+    /// entry, laid out like the linker does (`RSDS`, GUID, age, NUL-terminated PDB path).
+    fn synthetic_pe(guid: [u8; 16], age: u32, pdb_path: &str) -> Vec<u8> {
+        let mut img = vec![0_u8; 0x600];
+        img[0..2].copy_from_slice(b"MZ");
+        let pe = 0x80_usize;
+        img[0x3C..0x40].copy_from_slice(&(pe as u32).to_le_bytes());
+        img[pe..pe + 4].copy_from_slice(b"PE\0\0");
+        let coff = pe + 4;
+        img[coff + 2..coff + 4].copy_from_slice(&1_u16.to_le_bytes()); // one section
+        img[coff + 16..coff + 18].copy_from_slice(&240_u16.to_le_bytes()); // PE32+ opt size
+        let opt = coff + 20;
+        img[opt..opt + 2].copy_from_slice(&0x20b_u16.to_le_bytes());
+        img[opt + 108..opt + 112].copy_from_slice(&16_u32.to_le_bytes());
+        let debug_dir = opt + 112 + 6 * 8;
+        let (sec_va, sec_raw) = (0x2000_u32, 0x400_u32);
+        let debug_rva = sec_va + 0x10;
+        img[debug_dir..debug_dir + 4].copy_from_slice(&debug_rva.to_le_bytes());
+        img[debug_dir + 4..debug_dir + 8].copy_from_slice(&28_u32.to_le_bytes());
+        let sec = opt + 240;
+        img[sec..sec + 6].copy_from_slice(b".rdata");
+        img[sec + 8..sec + 12].copy_from_slice(&0x200_u32.to_le_bytes()); // virtual size
+        img[sec + 12..sec + 16].copy_from_slice(&sec_va.to_le_bytes());
+        img[sec + 16..sec + 20].copy_from_slice(&0x200_u32.to_le_bytes()); // raw size
+        img[sec + 20..sec + 24].copy_from_slice(&sec_raw.to_le_bytes());
+        let entry = (sec_raw + 0x10) as usize;
+        let cv_off = sec_raw + 0x40;
+        let cv_len = 24 + pdb_path.len() + 1;
+        img[entry + 12..entry + 16].copy_from_slice(&2_u32.to_le_bytes()); // CODEVIEW
+        img[entry + 16..entry + 20].copy_from_slice(&(cv_len as u32).to_le_bytes());
+        img[entry + 24..entry + 28].copy_from_slice(&cv_off.to_le_bytes());
+        let cv = cv_off as usize;
+        img[cv..cv + 4].copy_from_slice(b"RSDS");
+        img[cv + 4..cv + 20].copy_from_slice(&guid);
+        img[cv + 20..cv + 24].copy_from_slice(&age.to_le_bytes());
+        img[cv + 24..cv + 24 + pdb_path.len()].copy_from_slice(pdb_path.as_bytes());
+        img
+    }
+
+    fn slice_reader(img: &[u8]) -> impl Fn(u64, usize) -> Option<Vec<u8>> + '_ {
+        move |off, len| {
+            let off = usize::try_from(off).ok()?;
+            let end = off.saturating_add(len).min(img.len());
+            img.get(off..end).map(<[u8]>::to_vec)
+        }
+    }
+
+    #[test]
+    fn codeview_is_read_from_the_debug_directory_and_keyed_like_a_symbol_store() {
+        let guid = [
+            0x78, 0x56, 0x34, 0x12, 0xBC, 0x9A, 0xF0, 0xDE, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
+            0x07, 0x08,
+        ];
+        let img = synthetic_pe(guid, 3, r"D:\a\build\target\release\deps\screensearch.pdb");
+        let cv = codeview_from_pe(slice_reader(&img)).expect("codeview");
+        assert_eq!(cv.pdb_name, "screensearch.pdb", "directory dropped");
+        assert_eq!(cv.age, 3);
+        assert_eq!(cv.symbol_id(), "123456789ABCDEF001020304050607083");
+        let identity = ModuleIdentity {
+            exe_name: "screensearch.exe".to_string(),
+            base: Some(0x7ff6_1234_0000),
+            codeview: Some(cv),
+        };
+        assert_eq!(
+            identity.describe(),
+            "exe=screensearch.exe base=0x7ff612340000 pdb=screensearch.pdb id=123456789ABCDEF001020304050607083"
+        );
+    }
+
+    #[test]
+    fn malformed_or_pdb_less_images_yield_no_codeview() {
+        assert_eq!(codeview_from_pe(slice_reader(b"not a pe")), None);
+        let mut img = synthetic_pe([0; 16], 1, "x.pdb");
+        img[0x80] = b'X'; // broken PE signature
+        assert_eq!(codeview_from_pe(slice_reader(&img)), None);
+        let unknown = ModuleIdentity {
+            exe_name: "x.exe".to_string(),
+            base: None,
+            codeview: None,
+        };
+        assert_eq!(unknown.describe(), "exe=x.exe base=? pdb=? id=?");
+    }
+
+    /// The running test binary (MSVC, linked with a PDB) has a readable CodeView record and a
+    /// load address.
+    #[cfg(windows)]
+    #[test]
+    fn the_running_executable_has_a_base_and_a_pdb_identity() {
+        let identity = ModuleIdentity::current();
+        assert!(identity.base.is_some_and(|b| b != 0));
+        let cv = identity
+            .codeview
+            .expect("test binaries are linked with a PDB");
+        assert!(cv.pdb_name.ends_with(".pdb"), "{}", cv.pdb_name);
+        // 32 hex digits of GUID, then the age in hex.
+        let id = cv.symbol_id();
+        assert!(
+            id.len() > 32 && id.chars().all(|c| c.is_ascii_hexdigit()),
+            "{id}"
+        );
     }
 
     #[test]

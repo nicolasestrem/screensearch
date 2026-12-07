@@ -917,3 +917,26 @@ check: a frame is stored only when the screen changes, so a quiet screen is legi
 
 Tests: `node --test scripts/soak-check.test.mjs` (synthetic inputs, plus one run of `watch`
 against a local stub server proving the token is sent but never printed or written).
+
+## Symbolicating a release panic (offline, `06` #156)
+
+Release builds ship without symbols, so a `panic.log` backtrace from an installed copy shows
+addresses only. Each release publishes the matching `screensearch.pdb` as a release asset, and
+every panic record carries a `module:` line, also logged once at startup as
+`module identity for offline symbolication`:
+
+```
+module: exe=screensearch.exe base=0x7ff6a1b20000 pdb=screensearch.pdb id=<32 hex GUID><age hex>
+```
+
+1. Download `screensearch.pdb` from the GitHub release whose version matches the record's
+   `version=`. A PDB matches only if its GUID+age equals `id`. Check with
+   `dbh.exe` or `llvm-pdbutil dump --summary screensearch.pdb`.
+2. For each backtrace address, `RVA = address − base`.
+3. Resolve each RVA with the PDB, either way:
+   - `llvm-symbolizer --obj=screensearch.exe --relative-address 0x<RVA>`, with the PDB beside
+     the exe;
+   - or put the exe and PDB in one folder, run the same version, and attach WinDbg.
+
+   Shortcut: copy `screensearch.pdb` next to the installed exe (the record's `exe=`) and reproduce
+   the panic. The next `panic.log` record then has function names.
