@@ -124,8 +124,8 @@ for self-contained contracts and source-inspected inventory.
 ## 8. Status
 
 - **All context items decided.** License is **MIT**. Nothing outstanding.
-- **Current state (2026-12-07):** latest published release **v0.4.5** (tag `v0.4.5`, 2026-11-07),
-  auto-update live since v0.3.2. DB **schema 15** (`crates/store/src/schema.rs:19`), created from one
+- **Current state (2026-12-07):** latest published release **v0.4.7** (tag `v0.4.7` on `15b1461`,
+  2026-12-07), auto-update live since v0.3.2. DB **schema 15** (`crates/store/src/schema.rs:19`), created from one
   baseline (`03 §4`, 0.4.5 D2) with no migration chain: a database at any other version is refused
   untouched, and the dev-only `ssv2c-rebuild` tool carries a v13 history into the new file
   read-only, keeping the old file as `*.v13.bak` (0.4.5 D3). **Audience is a single user** (0.4.5
@@ -134,13 +134,13 @@ for self-contained contracts and source-inspected inventory.
   Code-signing is the lone packaging follow-up (`03 §11b`). The app is a Rust workspace of
   **18 module crates** plus `src-tauri` (the Tauri composition root) and a React/TS UI.
 
-- **v0.4.7 prepared, not tagged (2026-12-07):** the maintainer chose to release the reliability arc
-  as **0.4.7**. Every version declaration reads `0.4.7` (`package.json`, `ui/package.json`, the
-  workspace `Cargo.toml`, the two npm lock roots, `Cargo.lock`, `src-tauri/tauri.conf.json`) and
-  `docs/release-notes/v0.4.7.md` exists, on `release/v0.4.7`. The arc itself is on `main` (PR #189,
-  squash-merged as `ae91850`). The tag `v0.4.7` is cut on the merge commit of the release PR after
-  the maintainer merges it; until then v0.4.5
-  stays the latest release. **0.4.6 was never tagged**: its stabilisation fixes (the 0.4.5 launch
+- **v0.4.7 released (2026-12-07):** the maintainer chose to release the reliability arc as
+  **0.4.7**. The arc merged as PR #189 (`ae91850`) and the version bump, release notes
+  (`docs/release-notes/v0.4.7.md`) and archive sweep as PR #190 (`15b1461`); the maintainer tagged
+  `v0.4.7` on `15b1461`. Release run 47744771232 succeeded and published a non-draft release with
+  `ScreenSearch_0.4.7_x64-setup.exe`, its `.sig`, `latest.json` (version `0.4.7`) and
+  `screensearch.pdb`. An updater delivery from an installed 0.4.5 has not been observed yet.
+  **0.4.6 was never tagged**: its stabilisation fixes (the 0.4.5 launch
   panic, the memory-pressure relief) first ship in 0.4.7, together with reliability units U0–U2
   (#184, #185, #187) and the rest of the arc (U3–U12, Windows session end, release symbols;
   `06` #154–#168). The 05–08 logs and the `[0.4.5]` CHANGELOG section were archived on this sweep.

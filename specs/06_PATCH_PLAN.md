@@ -1,6 +1,6 @@
 # 06 - Patch Plan
 
-v0.4.7 (tagged on the merge of the release PR) carries the 0.4.6 stabilisation run (never tagged on its own), the memory-pressure relief
+v0.4.7 (tag `v0.4.7` on `15b1461`, published 2026-12-07) carries the 0.4.6 stabilisation run (never tagged on its own), the memory-pressure relief
 (#175), the dev-only `evalfixture` work (#179, #180) and the 2026-12 reliability arc (U0 #184, U1
 #185, U2 #187, part 2 PR #189). Every row they closed (#42, #150–#168) and the approved amendment
 texts A157–A166 are archived at `specs/archive/06_PATCH_PLAN.v0.4.7.md`; the v0.4.5 arc is at
