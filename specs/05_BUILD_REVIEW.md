@@ -78,7 +78,7 @@ test results summed: passed=1918 failed=0 ignored=18
   - Real check (covers the settings-toggle path too: both go through `set_autostart`): release
     build with the `identifier`/`productName` overlay (`ProductName : ScreenSearch DevLaunch`),
     isolated profile with `app.run_at_startup` unset (off). Seeded `Run\ScreenSearch DevLaunch
-    REG_SZ C:ogus\screensearch.exe` and `StartupApproved\Run\ScreenSearch DevLaunch REG_BINARY
+    REG_SZ C:\bogus\screensearch.exe` and `StartupApproved\Run\ScreenSearch DevLaunch REG_BINARY
     030000001122334455667701` (Task Manager-disabled, so `is_enabled` is false). One boot:
     `cleared after ~1s`, `reg query ... /v "ScreenSearch DevLaunch"` -> `ERROR: The system was unable
     to find the specified registry key or value.`; isolated log `autostart lines: 0` (no reconcile
