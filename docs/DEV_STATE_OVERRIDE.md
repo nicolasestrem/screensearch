@@ -108,10 +108,11 @@ uses the installed app's profile. For startup checks, create an external Tauri c
 }
 ```
 
-Both fields are required: `identifier` separates Roaming data, local WebView2 data and the
-single-instance lock; `productName` separates the Windows autostart Run value. Without the
-second field, a fresh profile's startup reconciliation can delete the installed `ScreenSearch`
-Run value. Before the first launch, create only the isolated profile's `advanced.toml` with
+`identifier` separates Roaming data, local WebView2 data and the single-instance lock.
+`productName` used to be required too, to separate the autostart Run value; it no longer
+matters for that, because dev builds never touch the Windows
+launch-at-login Run value (`03 §7d`), so neither a plain `npm run dev` nor an isolated profile
+can point it at `target\debug` or delete the installed `ScreenSearch` entry. Before the first launch, create only the isolated profile's `advanced.toml` with
 `[enrich]`, `embed_text = false` and `vision_idle_enabled = false`, so startup does not load models.
 
 ```powershell

@@ -57,3 +57,24 @@ test results summed: passed=1918 failed=0 ignored=18
   moved to v0.4.7 (screensearch-website PR #52), and screensearch.app serves the 0.4.7 installer.
 - Not done: an observed updater delivery from an installed 0.4.5 to 0.4.7.
 
+
+### 2026-12-07 - Launch-at-login hijacked by a dev build (`06` #170)
+
+- Symptom (maintainer screenshot): after v0.4.7, logon opened a console log window and a WebView
+  on "localhost refused to connect". `HKCU\...\Run\ScreenSearch` was
+  `E:\GitHub\screensearch\target\debug\screensearch.exe`; the installed copy was the local
+  `ScreenSearch_0.4.6_x64-setup.exe` test build (FileVersion 0.4.6). The v0.4.7 asset is correct:
+  run 47744771232 logged `Built application at: D:\a\...\target\release\screensearch.exe`, and the
+  `screensearch.exe` extracted from the published installer reads `Subsystem: 2 (2=GUI,3=console)`,
+  `FileVersion 0.4.7`.
+- Fix: `autostart_op` (dev builds leave the registration; release + on always re-enables).
+- Gates on the branch: `cargo fmt --all -- --check` -> `FMT_OK`; `cargo clippy --workspace
+  --all-targets -- -D warnings` -> `Finished`; `cargo test --workspace` -> `passed=1919 failed=0`
+  (incl. `tests::autostart_op_decision_table ... ok`); `git diff --exit-code -- ui/src/bindings` ->
+  clean.
+- Real checks: `npm run dev` with the setting on logged `INFO screensearch_lib: dev build:
+  launch-at-login left to the installed app desired=true`, Run value unchanged (installed path).
+  With the Run value set to `target\debug\screensearch.exe`, the branch release build
+  (`npx tauri build --no-bundle`) rewrote it on boot to
+  `E:\GitHub\screensearch\target\release\screensearch.exe`; the value was then restored to the
+  installed path.

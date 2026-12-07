@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **A development build can no longer take over "Run at startup".** Launching a debug build on a
+  machine where the setting was on rewrote the Windows startup entry to `target\debug`, so the next
+  logon opened a console window and a WebView stuck on "localhost refused to connect". Dev builds now
+  never touch the startup entry, and at boot an installed release re-points the entry at itself, so
+  a machine already in that state repairs itself on the next launch.
+
 ## [0.4.7] - 2026-12-07
 
 ### Fixed: capture recovers by itself

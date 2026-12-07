@@ -2828,36 +2828,66 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Enables/disables launch-at-login via `tauri-plugin-autostart` (0.3.2 PR3, `03 §7d`).
-/// Returns the plugin error as a string so `set_settings`' register-before-persist path can
-/// abort the save on failure.
-fn set_autostart(app: &tauri::AppHandle, enabled: bool) -> Result<(), String> {
+/// What to do with the OS launch-at-login registration (`03 §7d`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutostartOp {
+    Enable,
+    Disable,
+    Leave,
+}
+
+/// Decides the launch-at-login operation for the desired setting.
+///
+/// - **Dev builds never touch it.** A debug build shares the installed app's Run-value name
+///   (`productName`) and persisted settings, so registering it would point Windows logon at
+///   `target\debug` (a console window plus a `devUrl` with no Vite server), and a dev profile
+///   with the setting off would delete the installed app's entry.
+/// - **Release, desired on → always enable.** `enable` writes the *running* exe's path, and the
+///   plugin's `is_enabled` only checks that the value exists, not where it points; re-enabling
+///   is idempotent and re-points an entry left behind by another copy of the app.
+/// - **Release, desired off → disable**, unless the probe says nothing is registered.
+fn autostart_op(dev_build: bool, desired: bool, registered: Option<bool>) -> AutostartOp {
+    if dev_build {
+        return AutostartOp::Leave;
+    }
+    match (desired, registered) {
+        (true, _) => AutostartOp::Enable,
+        (false, Some(false)) => AutostartOp::Leave,
+        (false, _) => AutostartOp::Disable,
+    }
+}
+
+/// Applies launch-at-login via `tauri-plugin-autostart` (0.3.2 PR3, `03 §7d`) per
+/// [`autostart_op`]. Returns the plugin error as a string so `set_settings`'
+/// register-before-persist path can abort the save on failure.
+fn set_autostart(app: &tauri::AppHandle, desired: bool) -> Result<(), String> {
     let manager = app.autolaunch();
-    if enabled {
-        manager.enable().map_err(|e| e.to_string())
-    } else {
-        manager.disable().map_err(|e| e.to_string())
+    let registered = manager
+        .is_enabled()
+        .inspect_err(|e| tracing::warn!(error = %e, "autostart state probe failed"))
+        .ok();
+    match autostart_op(cfg!(debug_assertions), desired, registered) {
+        AutostartOp::Enable => manager.enable().map_err(|e| e.to_string()),
+        AutostartOp::Disable => manager.disable().map_err(|e| e.to_string()),
+        AutostartOp::Leave => {
+            if cfg!(debug_assertions) {
+                tracing::info!(
+                    desired,
+                    "dev build: launch-at-login left to the installed app"
+                );
+            }
+            Ok(())
+        }
     }
 }
 
 /// Reconciles the OS launch-at-login registration to the persisted `app.run_at_startup` at
-/// boot (best-effort — a mismatch is corrected, any failure is logged, capture is
-/// unaffected). Covers drift from a manual change or a prior save whose registration failed.
+/// boot (best-effort — any failure is logged, capture is unaffected). Covers drift from a
+/// manual change, a prior save whose registration failed, or an entry pointing at another
+/// copy of the app.
 fn reconcile_autostart(app: &tauri::AppHandle, desired: bool) {
-    let manager = app.autolaunch();
-    match manager.is_enabled() {
-        Ok(current) if current == desired => {}
-        Ok(_) => {
-            let result = if desired {
-                manager.enable()
-            } else {
-                manager.disable()
-            };
-            if let Err(e) = result {
-                tracing::warn!(error = %e, desired, "autostart reconcile failed");
-            }
-        }
-        Err(e) => tracing::warn!(error = %e, "autostart state probe failed"),
+    if let Err(e) = set_autostart(app, desired) {
+        tracing::warn!(error = %e, desired, "autostart reconcile failed");
     }
 }
 
@@ -3465,6 +3495,25 @@ fn init_tracing(log_dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Launch-at-login decision table: dev builds never touch the registration; a release
+    /// that wants it on always (re)enables, which re-points an entry left by another copy
+    /// (e.g. a debug build's `target\debug` path).
+    #[test]
+    fn autostart_op_decision_table() {
+        use AutostartOp::{Disable, Enable, Leave};
+        for desired in [false, true] {
+            for registered in [None, Some(false), Some(true)] {
+                assert_eq!(autostart_op(true, desired, registered), Leave);
+            }
+        }
+        assert_eq!(autostart_op(false, true, Some(true)), Enable);
+        assert_eq!(autostart_op(false, true, Some(false)), Enable);
+        assert_eq!(autostart_op(false, true, None), Enable);
+        assert_eq!(autostart_op(false, false, Some(true)), Disable);
+        assert_eq!(autostart_op(false, false, None), Disable);
+        assert_eq!(autostart_op(false, false, Some(false)), Leave);
+    }
 
     /// Wiring proof: opening the store at a real path creates the DB file on disk
     /// and reports `db = Ready` (headless P1 guarantee, still valid in P2).

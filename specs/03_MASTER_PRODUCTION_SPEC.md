@@ -1007,7 +1007,10 @@ vanishing, would never be seen. Informational, never repeated (persisted via the
 marker, `§8`), never a nag. With the setting off, window close quits (clean shutdown, below).
 
 **Run at startup (D3).** `app.run_at_startup` (default **false**, `§8`) registers/unregisters
-launch-at-login — an explicit user choice, never a silent default.
+launch-at-login — an explicit user choice, never a silent default. Only release builds touch the OS
+registration: a dev (`debug_assertions`) build shares the installed app's Run value and settings, so
+it never registers or unregisters. At boot a release build with the setting on re-enables, which
+re-points the entry at the running exe (the plugin's `is_enabled` checks presence, not path).
 
 **Single instance (codifying shipped behavior).** `tauri-plugin-single-instance`
 (`src-tauri/src/lib.rs`): a second launch spawns no second app; the callback calls `window.show()` →
