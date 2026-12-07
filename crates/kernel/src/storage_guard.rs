@@ -148,7 +148,12 @@ mod tests {
     fn guard() -> (LowDiskGuard, broadcast::Receiver<KernelEvent>) {
         let (events, rx) = broadcast::channel(16);
         let tracker = Arc::new(CaptureHealthTracker::new());
-        tracker.handle_installed(1);
+        // The window production passes for a default configuration (capture supervisor).
+        let window = crate::capture_health::running_window_ms(&crate::settings::capture_config(
+            &traits::Settings::default(),
+            &AdvancedConfig::default(),
+        ));
+        tracker.handle_installed(1, window);
         let readiness = Readiness {
             capture: ComponentReadiness {
                 status: ComponentStatus::Ready,
