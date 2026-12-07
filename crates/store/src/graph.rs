@@ -3653,6 +3653,48 @@ mod tests {
         );
     }
 
+    /// The pause target is `MAX(frame_id)` over every `graph_extract` row, dead ones included
+    /// (the fixture's highest row is dead). If re-extraction of that frame dies again, the new
+    /// dead row still moves the cursor to the target and counts as not pending, so the kernel's
+    /// clustering pause ends instead of waiting forever (`03 §7h.6`).
+    #[tokio::test]
+    async fn a_dead_target_frame_still_moves_the_cursor_to_the_target_with_nothing_pending() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        seed_rebuild_fixture(&store).await;
+        let counts = store.graph_rules_rebuild(2).await.unwrap().unwrap();
+        let target = counts
+            .target_frame_id
+            .expect("the fixture had extract rows");
+
+        let after_delete = store.graph_backfill_status().await.unwrap();
+        assert_eq!(after_delete.cursor, None, "every extract row is gone");
+
+        // Re-extraction: the older frame succeeds, the target frame's job dies again.
+        let older: i64 = with_raw(&store, |conn| {
+            conn.query_row(
+                "SELECT MIN(id) FROM frames WHERE id < ?1",
+                [target],
+                |row| row.get(0),
+            )
+            .unwrap()
+        });
+        with_raw(&store, |conn| {
+            conn.execute_batch(&format!(
+                "INSERT INTO jobs (kind, frame_id, state) VALUES
+                   ('graph_extract', {older}, 'done'),
+                   ('graph_extract', {target}, 'dead');"
+            ))
+            .unwrap();
+        });
+        let status = store.graph_backfill_status().await.unwrap();
+        assert_eq!(
+            status.cursor,
+            Some(target),
+            "a dead row still counts for the cursor"
+        );
+        assert_eq!(status.pending_extract, 0, "a dead row is not pending");
+    }
+
     #[tokio::test]
     async fn rules_rebuild_runs_once_per_version() {
         let store = SqliteStore::open_in_memory().unwrap();

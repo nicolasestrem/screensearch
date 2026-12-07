@@ -124,6 +124,16 @@ mod tests {
         assert!(!clustering_paused(&status(None, None, 0), 400));
     }
 
+    #[test]
+    fn a_target_frame_whose_re_extraction_died_ends_the_pause() {
+        // The store counts a dead `graph_extract` row toward the cursor and not as pending
+        // (store test `a_dead_target_frame_still_moves_the_cursor_to_the_target_with_nothing_pending`),
+        // so a target whose job dies again leaves the cursor at the target with nothing
+        // pending: the pause ends, with or without newer frames above it.
+        assert!(!clustering_paused(&status(Some(400), Some(400), 0), 400));
+        assert!(!clustering_paused(&status(Some(400), Some(900), 0), 400));
+    }
+
     // ---- End to end over the production pieces (store, queue, extraction, clustering) ----
 
     use std::sync::Arc;
