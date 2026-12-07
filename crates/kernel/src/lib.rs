@@ -1238,6 +1238,11 @@ impl Kernel {
                 None => anyhow::bail!("capture is off"),
             }
         };
+        // Low disk (A166): the loop stores nothing, so say so instead of timing out (`03 §7b`:
+        // a capture_now that inserts nothing surfaces the reason, never a silent no-op).
+        if self.health.low_disk() {
+            anyhow::bail!("low disk space");
+        }
 
         // Register the frame-id return slot before issuing the demand so the loop can fire
         // it the instant the demanded frame is inserted.

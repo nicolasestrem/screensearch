@@ -959,6 +959,52 @@ async fn add_mark_capture_now_fails_when_capture_off() {
     );
 }
 
+/// Below `storage.min_free_gb` (A166) a `capture_now` mark fails at once with the reason and
+/// inserts nothing (`03 §7b`), instead of waiting out the capture timeout.
+#[tokio::test]
+async fn add_mark_capture_now_fails_honestly_on_low_disk() {
+    struct FullDisk;
+    impl traits::DiskProbe for FullDisk {
+        fn free_bytes(&self, _: &std::path::Path) -> Option<u64> {
+            Some(0)
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let store: Arc<dyn Store> = db.clone();
+    let ocr: Arc<dyn OcrProvider> = Arc::new(FakeOcr);
+    let factory: CaptureFactory = Arc::new(|_cfg, rx| {
+        Ok(Box::new(DemandCapture {
+            rx,
+            next_at: 7_000,
+            deny: None,
+        }) as Box<dyn CaptureSource>)
+    });
+    let kernel = Kernel::new(
+        store.clone(),
+        ocr,
+        factory,
+        tmp.path().join("frames"),
+        Readiness::default(),
+    );
+    kernel.start_capture().await.unwrap();
+    kernel.start_health_heartbeat(Some(Arc::new(FullDisk)));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while kernel.readiness().capture.detail.as_deref() != Some(kernel::LOW_DISK_DETAIL) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the heartbeat's first reading pauses capture");
+
+    let started = std::time::Instant::now();
+    let err = kernel.add_mark(None, true, None).await.unwrap_err();
+    assert!(err.to_string().contains("low disk space"), "got: {err}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    assert!(store.list_marks().await.unwrap().is_empty(), "no mark");
+    kernel.stop_capture().await;
+}
+
 /// A privacy-gate / device denial from the capture source propagates its reason and
 /// inserts **nothing** (no orphan mark).
 #[tokio::test]

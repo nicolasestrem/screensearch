@@ -343,3 +343,63 @@ async fn staged_thread_plan_is_never_visible_half_applied() {
         versions_seen.len()
     );
 }
+
+/// Margin over [`BACKGROUND_WRITE_HOLD_MS`] for the asserted writer-versus-writer bound:
+/// debug build, shared CI machine and scheduler noise.
+const WAIT_MARGIN_MS: u64 = 250;
+
+/// A166 §5 writer versus writer, asserted: while a thread plan with thousands of memberships
+/// is re-applied in a loop, each capture transaction waits at most one bounded background
+/// write (`BACKGROUND_WRITE_HOLD_MS` + [`WAIT_MARGIN_MS`]). p50/p99/max are printed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capture_waits_at_most_one_bounded_background_write() {
+    let sessions = 5_000;
+    let per = 10;
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open_path(&dir.path().join("w.db")).unwrap();
+    seed_sessions(&store, sessions);
+    store
+        .graph_apply_thread_plan(&plan(sessions / per, per, 0))
+        .await
+        .unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let bg = {
+        let store = store.clone();
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            let mut salt = 1;
+            while !stop.load(Ordering::Relaxed) {
+                store
+                    .graph_apply_thread_plan(&plan(sessions / per, per, salt))
+                    .await
+                    .unwrap();
+                salt += 1;
+            }
+            salt
+        })
+    };
+    let mut waits = Vec::new();
+    for i in 0..60 {
+        let t = Instant::now();
+        store
+            .insert_captured_frame(new_frame(i), ocr(), filter_ctx(), Some(embed_job()))
+            .await
+            .unwrap();
+        waits.push(t.elapsed());
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+    stop.store(true, Ordering::Relaxed);
+    let applied = bg.await.unwrap();
+    assert!(
+        applied > 2,
+        "the background plan ran during the measurement"
+    );
+    let max = summary(
+        &format!("capture wait behind a {sessions}-membership plan ({applied} applies)"),
+        waits,
+    );
+    assert!(
+        max <= Duration::from_millis(BACKGROUND_WRITE_HOLD_MS + WAIT_MARGIN_MS),
+        "capture waited {max:?}"
+    );
+}

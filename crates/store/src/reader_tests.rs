@@ -150,6 +150,19 @@ async fn query_only_rejects_writes() {
     assert!(store.get_setting("reader.probe").await.unwrap().is_none());
 }
 
+/// The reader has sqlite-vec registered (the auto-extension), so the KNN arm can run on it.
+#[tokio::test]
+async fn reader_has_sqlite_vec_registered() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open_path(&dir.path().join("t.db")).unwrap();
+    assert!(store.reader.is_some());
+    let version: String = store
+        .with_reader(|c| Ok(c.query_row("SELECT vec_version()", [], |r| r.get(0))?))
+        .await
+        .unwrap();
+    assert!(!version.is_empty());
+}
+
 /// An in-memory store has no second connection: its reads go to its one connection and see
 /// its own writes.
 #[tokio::test]
