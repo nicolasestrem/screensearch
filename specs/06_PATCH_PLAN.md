@@ -1,6 +1,7 @@
 # 06 - Patch Plan
 
-v0.4.7 (tag `v0.4.7` on `15b1461`, published 2026-12-07) carries the 0.4.6 stabilisation run (never tagged on its own), the memory-pressure relief
+v0.4.8 (tag `v0.4.8`) closes row #170 (launch-at-login, PR #192), archived at
+`specs/archive/06_PATCH_PLAN.v0.4.8.md`. v0.4.7 carries the 0.4.6 stabilisation run (never tagged on its own), the memory-pressure relief
 (#175), the dev-only `evalfixture` work (#179, #180) and the 2026-12 reliability arc (U0 #184, U1
 #185, U2 #187, part 2 PR #189). Every row they closed (#42, #150–#168) and the approved amendment
 texts A157–A166 are archived at `specs/archive/06_PATCH_PLAN.v0.4.7.md`; the v0.4.5 arc is at
@@ -29,9 +30,8 @@ start below.
 
 ## Added by the 2026-12-06 reliability arc (`docs/kickoffs/RELIABILITY-2026-12.md`)
 
-Rows #154–#168 ship in v0.4.7 (archived with their A-blocks). Row #169 stays open.
+Rows #154–#168 ship in v0.4.7 (archived with their A-blocks) and row #170 in v0.4.8. Row #169 stays open.
 
 | # | Priority | Issue | Source (spec §, file:line) | Fix | Status |
 |---|---|---|---|---|---|
 | 169 | P3 | **U7: pin the llama.cpp build.** The sidecar is not pinned: `crates/inference/src/download.rs` takes the newest release asset, with `b11739` as the fixed fallback, so a measured behaviour (the build-9842 growth in #15, the prompt-cache growth on 12629) holds only for the build it was measured on. | `06` #15, `07` #72; `crates/inference/src/download.rs`; `05` 2026-12-07 U7 | Decisions, recommended option first: (1) pin: stay on newest-with-fallback; the growth on 12629 is a cache setting, fixed by `--cache-ram 0`, so a pin is not needed for it; revisit the pin separately. (2) flag: `--cache-ram 0` on the vision lane, capability-probed, no measured speed cost; the answer lane keeps the default. (3) how a pin would be updated later: a constant in `download.rs` reviewed per release, versus newest-with-fallback as today; no recommendation until (1) changes. (4) CUDA build: not measured; a second download path (NVIDIA-only asset) is new scope under the Rust-only ML runtime rules; no recommendation. | open — maintainer decision on the pin (1, 3, 4); not implemented. The flag (2) was decided 2026-12-07 and is implemented on `feat/reliability-arc-2`, PR #189 (`7848ed4`). |
-| 170 | P2 | **A dev build hijacked the Windows launch-at-login entry.** After the v0.4.7 release, logon launched `target\debug\screensearch.exe` (console window + `devUrl` with no Vite server: "localhost refused to connect"). A debug build shares the installed app's Run value name and persisted `app.run_at_startup`, so `enable()` wrote the debug exe's path; `reconcile_autostart` trusted `is_enabled()`, which checks presence, not path, so the installed release never repaired it. The release asset itself was correct (run 47744771232: `Built application at: ...\target\release\screensearch.exe`). | `03 §7d`; `src-tauri/src/lib.rs` `set_autostart` / `reconcile_autostart`; `auto-launch` 0.5.0 `windows.rs` `is_enabled` | Pure `autostart_op(dev_build, desired, registered)`: dev builds `Leave`; release + desired on always `Enable` (re-points to the running exe); release + off `Disable` when the probe says registered, else `ClearIfPresent` (best-effort delete, since `is_enabled` is false for a Task Manager-disabled entry; PR #192 review). Table test `autostart_op_decision_table`. | Fixed on `fix/autostart-dev-build-hijack` (PR open, awaiting review) |

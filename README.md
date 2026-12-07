@@ -22,7 +22,7 @@ tokens/history to network observers. Inference stays on-device.
 
 Active source repository: [github.com/nicolasestrem/screensearch](https://github.com/nicolasestrem/screensearch).
 
-> **Status - v0.4.7 (2026-12-07), a reliability release on top of v0.4.5.** The full app is live: capture → OCR/UIA text →
+> **Status - v0.4.8 (2026-12-07), a fix release on top of the v0.4.7 reliability release.** The full app is live: capture → OCR/UIA text →
 > deferred enrichment → **hybrid search**, a supervised out-of-process **llama.cpp inference
 > sidecar** (Job-Object-bound) for vision tagging and grounded streaming answers, and a shell
 > whose rail is **Deck, Ask, Work, Recall, Insights, Settings** on one token set with four
@@ -34,13 +34,19 @@ Active source repository: [github.com/nicolasestrem/screensearch](https://github
 > becomes daily and weekly **memory reports** that agents can read. **Authenticode
 > code-signing** is the one remaining packaging follow-up - until then the NSIS installer is
 > unsigned and SmartScreen warns ("More info →
-> Run anyway"). The database is **schema 15** since v0.4.5, so 0.4.5 → 0.4.7 updates in place; there
+> Run anyway"). The database is **schema 15** since v0.4.5, so 0.4.5 and 0.4.7 update to 0.4.8 in place; there
 > is no migration chain, and a database at any other schema version is refused with a message that names the dev-only `ssv2c-rebuild`
 > tool. Full release history is in
 > [`CHANGELOG.md`](./CHANGELOG.md) / [`CHANGELOG-ARCHIVE.md`](./CHANGELOG-ARCHIVE.md); the
 > design lives in [`specs/`](./specs) and the as-built architecture in
 > [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md). A standalone, clean-slate project - it
 > shares no code or data with any prior version.
+
+## New in v0.4.8 - launch at startup
+
+v0.4.8 fixes the Windows "Run at startup" entry: a development build can no longer point it at
+itself, and the installed app re-points the entry at itself on launch, so a machine left in that
+state repairs itself. Schema 15, no migration. Details: [release notes](docs/release-notes/v0.4.8.md).
 
 ## New in v0.4.7 - reliability
 
