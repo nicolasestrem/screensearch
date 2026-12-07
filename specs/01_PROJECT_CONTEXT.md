@@ -134,6 +134,13 @@ for self-contained contracts and source-inspected inventory.
   Code-signing is the lone packaging follow-up (`03 §11b`). The app is a Rust workspace of
   **18 module crates** plus `src-tauri` (the Tauri composition root) and a React/TS UI.
 
+- **v0.4.8 (2026-12-07), a fix release:** dev builds never touch the Windows launch-at-login
+  entry, and a release build re-points it at itself on launch (`06` #170, PR #192, `262a8bf`; `03 §7d`).
+  The version bump, release notes (`docs/release-notes/v0.4.8.md`) and the 05–08 sweep
+  (`specs/archive/*.v0.4.8.md`, plus the `[0.4.7]`/`[0.4.6]` CHANGELOG sections) go through the
+  release PR; the tag `v0.4.8` goes on that PR's merge commit. Schema stays **15**, no migration, no
+  new setting or network destination.
+
 - **v0.4.7 released (2026-12-07):** the maintainer chose to release the reliability arc as
   **0.4.7**. The arc merged as PR #189 (`ae91850`) and the version bump, release notes
   (`docs/release-notes/v0.4.7.md`) and archive sweep as PR #190 (`15b1461`); the maintainer tagged

@@ -161,7 +161,7 @@ only `version`, `uptime_secs` and `capturing` keeps working.
 
 ```json
 {
-  "version": "0.4.7",
+  "version": "0.4.8",
   "uptime_secs": 3600,
   "capturing": true,
   "observed_at": 1765000000000,
