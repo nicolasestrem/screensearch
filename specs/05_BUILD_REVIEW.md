@@ -2854,7 +2854,13 @@ observed, capturing spans, so the down time is reported once, by Health reachabl
   credential is stored by this PR. Production writes the same column through bound `params![]`,
   which the rule does not flag, so the tests now bind it too: the fixture inserts
   `session_entities` and `thread_sessions` rows with `?n` parameters and the membership check
-  uses `?1`. Whether the alerts close is read on the next CodeQL analysis of the PR head.
+  uses `?1`. The CodeQL analysis of `ce43272` no longer reports #27 or #28.
+- **CodeQL** `rust/hard-coded-cryptographic-value` (five critical alerts, #29-#33, first analysed
+  on `ce43272` because `crates/store/src/write_hold_tests.rs` arrived with U11): the rule read the
+  local `salt` (literal 1 or 100) as a cryptographic salt. It is a revision counter that changes
+  thread titles so each re-apply of the plan rewrites rows; no cryptography is involved. The
+  counter is renamed `revision`, which is what it is. `cargo test -p store`: 273 passed, 0 failed,
+  3 ignored; fmt and clippy clean.
 - **CI on `c6aa2c7`** failed at `rebuild` `every_kv_key_constant_in_the_code_is_classified`
   (`graph.rules_version`, `graph.rebuild_target_frame_id`), fixed by `304a1ab`. Cargo stops at the
   first failing test binary, so that run never reached store, src-tauri, uia, sysmon, sessions,

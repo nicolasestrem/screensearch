@@ -835,7 +835,8 @@ re-extraction is permanently dead; `ddcc1f7` adds a store and a kernel test show
 pause ends. The Codex review of `c6aa2c7` had no findings. CodeQL's two "cleartext storage of
 sensitive information" alerts in `crates/store/src/graph.rs` matched the name `session_id` (an
 integer session row id) spliced into test SQL text; the tests now bind it as a parameter, as
-production does. The failed CI run on `c6aa2c7` (rebuild key classification, fixed by `304a1ab`)
+production does. Five "hard-coded cryptographic value" alerts in the U11 write-hold tests read a
+plan revision counter named `salt` as a salt; it is renamed `revision`. The failed CI run on `c6aa2c7` (rebuild key classification, fixed by `304a1ab`)
 never reached most test binaries; the one CI-timing risk found among them, a 50 ms real-time bound
 around the low-disk probe in a kernel test, is now 2 s.
 

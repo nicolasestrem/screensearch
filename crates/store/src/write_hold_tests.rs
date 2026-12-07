@@ -134,13 +134,13 @@ fn seed_sessions(store: &SqliteStore, n: i64) {
         .unwrap();
 }
 
-/// `threads` threads of `per` sessions each; `salt` changes titles so a re-apply rewrites.
-fn plan(threads: i64, per: i64, salt: u32) -> ThreadPlan {
+/// `threads` threads of `per` sessions each; `revision` changes titles so a re-apply rewrites.
+fn plan(threads: i64, per: i64, revision: u32) -> ThreadPlan {
     ThreadPlan {
         threads: (0..threads)
             .map(|t| ThreadDraft {
                 cluster_key: format!("k{t}"),
-                title: format!("thread {t} v{salt}"),
+                title: format!("thread {t} v{revision}"),
                 first_seen_at: t * per * 1000,
                 last_seen_at: (t + 1) * per * 1000,
                 sessions: (1..=per)
@@ -192,10 +192,10 @@ async fn measure_background_write_holds_against_capture() {
 
     // Hold time of the thread plan alone.
     let mut holds = Vec::new();
-    for salt in 0..10 {
+    for revision in 0..10 {
         let t = Instant::now();
         store
-            .graph_apply_thread_plan(&plan(sessions / per, per, salt))
+            .graph_apply_thread_plan(&plan(sessions / per, per, revision))
             .await
             .unwrap();
         holds.push(t.elapsed());
@@ -242,13 +242,13 @@ async fn measure_background_write_holds_against_capture() {
         let store = store.clone();
         let stop = stop.clone();
         tokio::spawn(async move {
-            let mut salt = 100;
+            let mut revision = 100;
             while !stop.load(Ordering::Relaxed) {
                 store
-                    .graph_apply_thread_plan(&plan(sessions / per, per, salt))
+                    .graph_apply_thread_plan(&plan(sessions / per, per, revision))
                     .await
                     .unwrap();
-                salt += 1;
+                revision += 1;
             }
         })
     };
@@ -299,15 +299,15 @@ async fn staged_thread_plan_is_never_visible_half_applied() {
         let store = store.clone();
         let stop = stop.clone();
         tokio::spawn(async move {
-            let mut salt = 1;
+            let mut revision = 1;
             while !stop.load(Ordering::Relaxed) {
                 store
-                    .graph_apply_thread_plan(&plan(sessions / per, per, salt))
+                    .graph_apply_thread_plan(&plan(sessions / per, per, revision))
                     .await
                     .unwrap();
-                salt += 1;
+                revision += 1;
             }
-            salt
+            revision
         })
     };
     let mut versions_seen = std::collections::HashSet::new();
@@ -367,15 +367,15 @@ async fn capture_waits_at_most_one_bounded_background_write() {
         let store = store.clone();
         let stop = stop.clone();
         tokio::spawn(async move {
-            let mut salt = 1;
+            let mut revision = 1;
             while !stop.load(Ordering::Relaxed) {
                 store
-                    .graph_apply_thread_plan(&plan(sessions / per, per, salt))
+                    .graph_apply_thread_plan(&plan(sessions / per, per, revision))
                     .await
                     .unwrap();
-                salt += 1;
+                revision += 1;
             }
-            salt
+            revision
         })
     };
     let mut waits = Vec::new();
