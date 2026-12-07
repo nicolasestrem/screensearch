@@ -320,7 +320,7 @@ impl SqliteStore {
              ORDER BY rank
              LIMIT ?4"
         );
-        self.with_conn(move |conn| {
+        self.with_reader(move |conn| {
             let mut values: Vec<Value> = vec![
                 Value::Text(match_q),
                 Value::Integer(start),
@@ -370,7 +370,7 @@ impl SqliteStore {
         // A full `[i64::MIN, i64::MAX)` line means "no time filter"; a session scope also needs
         // the escalating path (its frames can rank arbitrarily far in global distance order).
         let bounded = start != i64::MIN || end != i64::MAX || session_id.is_some();
-        self.with_conn(move |conn| {
+        self.with_reader(move |conn| {
             // Escalation target: for a bounded window, never chase more frames than the window
             // (and session, if scoped) holds — an indexed count of distinct embedded frames,
             // capped at `pool` (all we ever need is `min(pool, n)`). An empty window skips the
@@ -473,7 +473,7 @@ impl SqliteStore {
         if fused.is_empty() {
             return Ok(Vec::new());
         }
-        self.with_conn(move |conn| {
+        self.with_reader(move |conn| {
             let ids: Vec<i64> = fused.iter().map(|(id, _)| *id).collect();
 
             // bulk-fetch frame context for every candidate

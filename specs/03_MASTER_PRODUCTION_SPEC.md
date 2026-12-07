@@ -210,6 +210,10 @@ file is confirmed to open — a clean start instead of a rebuild is the maintain
 never automatic (0.4.5 D3). The shipped app never migrates history; the 0.2.x–0.4.2 forward-only
 chain is history, not the rule (0.4.5 D2).
 
+**Connections.** One writer connection behind the store mutex and one reader connection (`PRAGMA query_only=ON`, same pragmas, sqlite-vec registered) behind its own mutex. Read-only Store methods (search, history/report pages, coverage, stats, health snapshot) use the reader; writes and read-your-write reads use the writer. No read transaction is held across an await. The capture path's frame insert, OCR insert and `embed_text` enqueue commit in one writer transaction.
+
+**Bounded background writes.** A writer transaction opened by background work (graph extraction, backfill, clustering and normalization; the insight pass; session vectors; retention and done-job pruning) commits in chunks whose hold time stays within `BACKGROUND_WRITE_HOLD_MS = 250` (a named store constant), releasing the writer between chunks. A plan that must appear atomically to readers (a thread plan) is staged and switched in one short final transaction. Capture's transaction is never chunked.
+
 ```sql
 -- frames: one row per stored (changed) capture
 CREATE TABLE frames (
@@ -615,8 +619,7 @@ by the baseline rule (0.4.5 D2): v14 is created whole, and this step survives on
   claim-kind gate drops `vision_tag` from the claimable set (heavy enrichment
   pauses; 0.3.0 PR4 removed `embed_image`); at level 2 (Sustained) an in-flight gate additionally floors concurrent `embed_text` to
   `throttle.embed_text_floor` (≥1), **and the resident inference model is released** (see below).
-  **Capture / OCR / storage never throttle** — they are
-  structurally outside the worker pool. Pressure is read through a `PressureProbe` seam injected by
+  **Capture / OCR / storage never throttle.** Capture, OCR and storage are outside the worker pool and never wait on a background **job**; their writes wait at most one bounded background write transaction (`BACKGROUND_WRITE_HOLD_MS`, `§4`). Pressure is read through a `PressureProbe` seam injected by
   the composition root (the kernel forbids `unsafe`, mirroring the `IdleSource` / `BackfillControl`
   seam); the Windows-native impl lives in the `sysmon` crate (CPU via `GetSystemTimes`, GPU via PDH
   `\GPU Engine(*)\Utilization Percentage` English counters, summed across engines — vendor-neutral;
@@ -1714,7 +1717,7 @@ consistent graph, and a re-run continues from the checkpoint without duplicating
 Four job kinds — `graph_extract` (heuristic extraction + linking), `graph_normalize` (the LLM alias
 pass), `graph_cluster` (threads + overrides), `graph_backfill` (the resumable historical pass) — all
 **on demand or on idle**, all under the existing scheduler and pressure throttle (`§5`). **None runs
-on the capture hot path:** capture, OCR and storage never wait on a graph job, and a throttled graph
+on the capture hot path:** capture, OCR and storage are outside the worker pool and never wait on a background **job**; their writes wait at most one bounded background write transaction (`BACKGROUND_WRITE_HOLD_MS`, `§4`). A throttled graph
 job degrades to "the graph is behind", never to a capture stall. Failure logs and degrades; it never
 blocks capture, search or Ask. The job-kind registry gains these four values in **one** edit (P5
 owns it; P6's `session_embed` and P8's `insight_generate` are added beside them, and the 2026-12

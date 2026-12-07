@@ -87,25 +87,26 @@ fn row_to_job(r: &rusqlite::Row<'_>) -> rusqlite::Result<Job> {
     })
 }
 
+/// Inserts one job on `conn` (the writer, possibly inside the caller's transaction).
+pub(crate) fn enqueue_job_in(conn: &rusqlite::Connection, job: &NewJob) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO jobs (kind, frame_id, priority, max_attempts, not_before)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![
+            kind_token(job.kind),
+            job.frame_id,
+            job.priority,
+            job.max_attempts,
+            job.not_before
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
 impl SqliteStore {
     /// Enqueues a deferred job, returning its id (`03 §5`).
     pub async fn enqueue_job(&self, job: NewJob) -> Result<i64> {
-        let kind = kind_token(job.kind);
-        self.with_conn(move |conn| {
-            conn.execute(
-                "INSERT INTO jobs (kind, frame_id, priority, max_attempts, not_before)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                rusqlite::params![
-                    kind,
-                    job.frame_id,
-                    job.priority,
-                    job.max_attempts,
-                    job.not_before
-                ],
-            )?;
-            Ok(conn.last_insert_rowid())
-        })
-        .await
+        self.with_conn(move |conn| enqueue_job_in(conn, &job)).await
     }
 
     /// Atomically claims up to `limit` runnable jobs of the given `kinds`
@@ -267,7 +268,7 @@ impl SqliteStore {
     /// `done` counts the `done` rows still present: those within `jobs.done_retention_days`
     /// plus every `graph_extract` row, which pruning exempts ([`Self::prune_done_jobs`]).
     pub async fn job_stats(&self) -> Result<JobStats> {
-        self.with_conn(move |conn| {
+        self.with_reader(move |conn| {
             let mut stats = JobStats::default();
             let mut stmt =
                 conn.prepare("SELECT state, kind, COUNT(*) FROM jobs GROUP BY state, kind")?;
@@ -308,7 +309,7 @@ impl SqliteStore {
     /// error-code allowlist applies), and the database's logical size from
     /// `page_count × page_size` (the WAL file is not included). One `with_conn` call.
     pub async fn health_store_read(&self) -> Result<HealthStoreRead> {
-        self.with_conn(move |conn| {
+        self.with_reader(move |conn| {
             let mut queue: Vec<QueueDepth> = JobKind::ALL
                 .iter()
                 .map(|&kind| QueueDepth {

@@ -1,6 +1,6 @@
 //! The always-on capture pipeline (`02 §5`, `03 §5`): pull a *changed* frame from
 //! the [`CaptureSource`], OCR it on full resolution, lossless-WebP-encode it for storage,
-//! write `frames` + `ocr_text`, enqueue an `embed_text` job, and emit a
+//! write `frames` + `ocr_text` + an `embed_text` job in one transaction, and emit a
 //! `capture_tick`. This is the cheap half of the system; everything expensive is
 //! deferred to the job queue (consumed in P3+).
 //!
@@ -195,6 +195,7 @@ async fn process_frame(ctx: &LoopCtx, frame: CapturedFrame) -> Result<()> {
     let (rel_db_path, abs_path) =
         image_paths(&ctx.frames_dir, frame.captured_at, frame.monitor_index);
     let encode_started = std::time::Instant::now();
+    let abs_for_cleanup = abs_path.clone();
     let encoded_bytes = write_webp(frame.pixels.clone(), abs_path, ctx.max_width).await?;
     // Per-frame encode timing: how long the awaited storage encode holds the capture
     // loop, and the stored file size. Privacy-safe: durations + dimensions + byte
@@ -208,26 +209,60 @@ async fn process_frame(ctx: &LoopCtx, frame: CapturedFrame) -> Result<()> {
         "capture encode"
     );
 
-    let frame_id = ctx
+    // One writer transaction (`03 §4` Connections, A166): the frame row, its text with PR3's
+    // attention filter applied (`03 §3b`: roles classified, filtered `content_text` so
+    // embeddings and default search use filtered text, chrome catalog bumped) and the
+    // `embed_text` job (priority normal) commit together or not at all. `target_rect` came
+    // from this frame's monitor at capture time; thresholds are the capture-start snapshot.
+    // vision_tag is NEVER auto-enqueued here (03 §5, 13.3).
+    let embed_job = ctx.enrich_embed_text.then_some(NewJob {
+        kind: JobKind::EmbedText,
+        frame_id: None, // set to the new frame by the store
+        priority: crate::PRIO_EMBED_TEXT,
+        max_attempts: 3,
+        not_before: 0,
+    });
+    let written = ctx
         .store
-        .insert_frame(NewFrame {
-            captured_at: frame.captured_at,
-            monitor_index: frame.monitor_index,
-            width: frame.width,
-            height: frame.height,
-            image_path: rel_db_path,
-            content_hash: frame.content_hash.clone(),
-            app_hint: frame.app_hint.clone(),
-            window_title: frame.window_title.clone(),
-            browser_url: None, // needs UI Automation — deferred past P2
-            capture_trigger: Some(frame.trigger), // why this frame was captured (03 §4)
-        })
-        .await?;
+        .insert_captured_frame(
+            NewFrame {
+                captured_at: frame.captured_at,
+                monitor_index: frame.monitor_index,
+                width: frame.width,
+                height: frame.height,
+                image_path: rel_db_path,
+                content_hash: frame.content_hash.clone(),
+                app_hint: frame.app_hint.clone(),
+                window_title: frame.window_title.clone(),
+                browser_url: None, // needs UI Automation — deferred past P2
+                capture_trigger: Some(frame.trigger), // why this frame was captured (03 §4)
+            },
+            ocr,
+            TextFilterContext {
+                target_rect: frame.target_rect,
+                chrome_suppress_min_seen: ctx.chrome_suppress_min_seen,
+                chrome_protect_min_chars: ctx.chrome_protect_min_chars,
+                chrome_region_buckets: ctx.chrome_region_buckets,
+            },
+            embed_job,
+        )
+        .await;
+    let frame_id = match written {
+        Ok(id) => id,
+        Err(e) => {
+            // Nothing was stored, so the screenshot would be an orphan: remove it.
+            if let Err(rm) = std::fs::remove_file(&abs_for_cleanup) {
+                if rm.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(error = %rm, "could not remove the screenshot of an unstored frame");
+                }
+            }
+            return Err(e);
+        }
+    };
 
     // Mark-this-moment (`03 §7b`, D8): hand the demanded frame's id back to the waiting
-    // `capture_now` caller as soon as the `frames` row exists — before the (fallible)
-    // OCR/enrichment below, so a demanded frame is always markable even if OCR later
-    // fails. Only the one demanded monitor's frame carries the flag.
+    // `capture_now` caller once the frame and its text are committed. Only the one demanded
+    // monitor's frame carries the flag; a failed write sends nothing, so no mark is saved.
     if frame.demanded {
         if let Some(tx) = ctx
             .pending_demand
@@ -237,37 +272,6 @@ async fn process_frame(ctx: &LoopCtx, frame: CapturedFrame) -> Result<()> {
         {
             let _ = tx.send(frame_id);
         }
-    }
-
-    // Apply PR3's attention filter in the same write (`03 §3b`): classify spans into
-    // roles, store the filtered `content_text` (so embeddings + default search use
-    // filtered text), and bump the chrome catalog. `target_rect` came from this frame's
-    // monitor at capture time; thresholds are the capture-start snapshot.
-    ctx.store
-        .insert_ocr_filtered(
-            frame_id,
-            ocr,
-            TextFilterContext {
-                target_rect: frame.target_rect,
-                chrome_suppress_min_seen: ctx.chrome_suppress_min_seen,
-                chrome_protect_min_chars: ctx.chrome_protect_min_chars,
-                chrome_region_buckets: ctx.chrome_region_buckets,
-            },
-        )
-        .await?;
-
-    // After the text is stored → enqueue embed_text (priority normal). vision_tag is
-    // NEVER auto-enqueued here (03 §5, 13.3).
-    if ctx.enrich_embed_text {
-        ctx.store
-            .enqueue_job(NewJob {
-                kind: JobKind::EmbedText,
-                frame_id: Some(frame_id),
-                priority: crate::PRIO_EMBED_TEXT,
-                max_attempts: 3,
-                not_before: 0,
-            })
-            .await?;
     }
 
     let _ = ctx.events.send(KernelEvent::CaptureTick(CaptureTick {

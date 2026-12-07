@@ -39,7 +39,7 @@ impl SqliteStore {
         // `span / n + (remainder != 0)` rather than `(span + n - 1) / n` so it stays
         // overflow-safe even when `span` is near `i64::MAX`.
         let width = (span / n + i64::from(span % n != 0)).max(1);
-        self.with_conn(move |conn| {
+        self.with_reader(move |conn| {
             // `?1`/`?2`/`?3` are reused positional params (start/width/end). The
             // integer bucket index `(captured_at - start) / width` groups frames into
             // fixed-width slots; sqlite integer division floors, matching the map below.

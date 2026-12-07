@@ -8,7 +8,7 @@ use rusqlite::{params, OptionalExtension};
 use textfilter::{classify, reconcile, ClassifyInput, FilterConfig};
 use traits::{
     AppSuppression, CaptureTrigger, ExportFrameRow, FrameDetail, FrameEnrichmentInput, NewFrame,
-    OcrResult, Result, SuppressReason, TextFilterContext, TextRole, TextSource, TextSpan,
+    NewJob, OcrResult, Result, SuppressReason, TextFilterContext, TextRole, TextSource, TextSpan,
     VisionAnalysis,
 };
 
@@ -232,32 +232,73 @@ impl SqliteStore {
                 conn,
                 rusqlite::TransactionBehavior::Immediate,
             )?;
-            let id = crate::history::allocate_frame_id(&tx)?;
-            tx.execute(
-                "INSERT INTO frames
-                   (captured_at, monitor_index, width, height, image_path, content_hash,
-                    app_hint, window_title, browser_url, capture_trigger, id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![
-                    f.captured_at,
-                    f.monitor_index,
-                    f.width,
-                    f.height,
-                    f.image_path,
-                    f.content_hash,
-                    f.app_hint,
-                    f.window_title,
-                    f.browser_url,
-                    f.capture_trigger.map(|t| t.as_db_str()),
-                    id,
-                ],
-            )?;
+            let id = insert_frame_in(&tx, &f)?;
             tx.commit()?;
             Ok(id)
         })
         .await
     }
 
+    /// Capture's one writer transaction (`03 §4` Connections, A166): the frame row, its
+    /// filtered OCR text (see [`Self::insert_ocr_filtered`]) and, when `embed_job` is given,
+    /// that job with `frame_id` set to the new frame. All of it commits or none of it does,
+    /// so a failure never leaves a frame without text or text without its embed job.
+    pub async fn insert_captured_frame(
+        &self,
+        f: NewFrame,
+        ocr: OcrResult,
+        ctx: TextFilterContext,
+        embed_job: Option<NewJob>,
+    ) -> Result<i64> {
+        self.with_conn(move |conn| {
+            let tx = rusqlite::Transaction::new_unchecked(
+                conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?;
+            let id = insert_frame_in(&tx, &f)?;
+            insert_ocr_filtered_in(&tx, id, &ocr, &ctx)?;
+            if let Some(job) = embed_job {
+                crate::jobs::enqueue_job_in(
+                    &tx,
+                    &NewJob {
+                        frame_id: Some(id),
+                        ..job
+                    },
+                )?;
+            }
+            tx.commit()?;
+            Ok(id)
+        })
+        .await
+    }
+}
+
+/// Allocates the next frame id and inserts the row inside the caller's writer transaction.
+fn insert_frame_in(tx: &rusqlite::Transaction<'_>, f: &NewFrame) -> Result<i64> {
+    let id = crate::history::allocate_frame_id(tx)?;
+    tx.execute(
+        "INSERT INTO frames
+                   (captured_at, monitor_index, width, height, image_path, content_hash,
+                    app_hint, window_title, browser_url, capture_trigger, id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            f.captured_at,
+            f.monitor_index,
+            f.width,
+            f.height,
+            f.image_path,
+            f.content_hash,
+            f.app_hint,
+            f.window_title,
+            f.browser_url,
+            f.capture_trigger.map(|t| t.as_db_str()),
+            id,
+        ],
+    )?;
+    Ok(id)
+}
+
+impl SqliteStore {
     /// Stores (or replaces) the text signal for a frame (`03 §3b`/`§4`): the
     /// `frame_text` row (raw + content text, both FTS-mirrored by the schema
     /// triggers) and the per-word `text_spans`. Atomic — all writes share one
@@ -327,25 +368,40 @@ impl SqliteStore {
     ) -> Result<()> {
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;
-            let (app_hint, window_title) = frame_target_context(conn, frame_id)?;
+            insert_ocr_filtered_in(&tx, frame_id, &ocr, &ctx)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+}
 
-            let config = FilterConfig {
-                chrome_suppress_min_seen: ctx.chrome_suppress_min_seen,
-                chrome_protect_min_chars: ctx.chrome_protect_min_chars,
-                chrome_region_buckets: ctx.chrome_region_buckets,
-            };
-            let catalog = load_chrome_catalog(conn, app_hint.as_deref())?;
-            let input = ClassifyInput {
-                spans: &ocr.spans,
-                target_rect: ctx.target_rect,
-                target_window_title: window_title.as_deref(),
-                target_app_hint: app_hint.as_deref(),
-            };
-            let out = classify(&input, &catalog, &config);
+/// The body of [`SqliteStore::insert_ocr_filtered`], inside the caller's transaction.
+fn insert_ocr_filtered_in(
+    tx: &rusqlite::Transaction<'_>,
+    frame_id: i64,
+    ocr: &OcrResult,
+    ctx: &TextFilterContext,
+) -> Result<()> {
+    let (app_hint, window_title) = frame_target_context(tx, frame_id)?;
 
-            // Single filtered write — content FTS mirror is written exactly once.
-            tx.execute(
-                "INSERT INTO frame_text
+    let config = FilterConfig {
+        chrome_suppress_min_seen: ctx.chrome_suppress_min_seen,
+        chrome_protect_min_chars: ctx.chrome_protect_min_chars,
+        chrome_region_buckets: ctx.chrome_region_buckets,
+    };
+    let catalog = load_chrome_catalog(tx, app_hint.as_deref())?;
+    let input = ClassifyInput {
+        spans: &ocr.spans,
+        target_rect: ctx.target_rect,
+        target_window_title: window_title.as_deref(),
+        target_app_hint: app_hint.as_deref(),
+    };
+    let out = classify(&input, &catalog, &config);
+
+    // Single filtered write — content FTS mirror is written exactly once.
+    tx.execute(
+        "INSERT INTO frame_text
                    (frame_id, raw_text, content_text, primary_source, filter_version,
                     suppressed_count, target_window_title, target_app_hint)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
@@ -357,27 +413,27 @@ impl SqliteStore {
                    suppressed_count = excluded.suppressed_count,
                    target_window_title = excluded.target_window_title,
                    target_app_hint = excluded.target_app_hint",
-                params![
-                    frame_id,
-                    ocr.text,
-                    out.content_text,
-                    primary_source_for(&ocr.engine),
-                    FILTER_VERSION,
-                    out.suppressed_count as i64,
-                    window_title,
-                    app_hint,
-                ],
-            )?;
+        params![
+            frame_id,
+            ocr.text,
+            out.content_text,
+            primary_source_for(&ocr.engine),
+            FILTER_VERSION,
+            out.suppressed_count as i64,
+            window_title,
+            app_hint,
+        ],
+    )?;
 
-            replace_text_spans(&tx, frame_id, &out.spans)?;
+    replace_text_spans(tx, frame_id, &out.spans)?;
 
-            // Bump the catalog for each candidate signature observed this frame. The
-            // current appearance reaches `seen_count`, and `suppressed` is recomputed
-            // against the configured threshold for observability / stats.
-            {
-                let min_seen = ctx.chrome_suppress_min_seen.max(1) as i64;
-                let mut stmt = tx.prepare(
-                    "INSERT INTO chrome_text_catalog
+    // Bump the catalog for each candidate signature observed this frame. The
+    // current appearance reaches `seen_count`, and `suppressed` is recomputed
+    // against the configured threshold for observability / stats.
+    {
+        let min_seen = ctx.chrome_suppress_min_seen.max(1) as i64;
+        let mut stmt = tx.prepare(
+            "INSERT INTO chrome_text_catalog
                        (signature, app_hint, region_bucket, normalized_text,
                         seen_count, first_seen_at, last_seen_at, suppressed)
                      VALUES (?1, ?2, ?3, ?4, 1, unixepoch()*1000, unixepoch()*1000,
@@ -386,24 +442,21 @@ impl SqliteStore {
                        seen_count   = seen_count + 1,
                        last_seen_at = unixepoch()*1000,
                        suppressed   = CASE WHEN seen_count + 1 >= ?5 THEN 1 ELSE 0 END",
-                )?;
-                for obs in &out.observed {
-                    stmt.execute(params![
-                        obs.signature,
-                        obs.app_hint,
-                        obs.region_bucket,
-                        obs.normalized_text,
-                        min_seen,
-                    ])?;
-                }
-            }
-
-            tx.commit()?;
-            Ok(())
-        })
-        .await
+        )?;
+        for obs in &out.observed {
+            stmt.execute(params![
+                obs.signature,
+                obs.app_hint,
+                obs.region_bucket,
+                obs.normalized_text,
+                min_seen,
+            ])?;
+        }
     }
+    Ok(())
+}
 
+impl SqliteStore {
     /// Per-app text-filter suppression metric over frames classified by
     /// `filter_version` (`03 §3b`). `rate = suppressed_spans / total_spans` grouped by
     /// the **target** (foreground) app. Filtering on `filter_version` excludes interim

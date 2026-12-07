@@ -432,6 +432,28 @@ pub trait Store: Send + Sync {
     ) -> Result<()> {
         self.insert_ocr(frame_id, ocr).await
     }
+    /// Capture's write (`03 §4` Connections, A166): the frame row, its filtered OCR text and,
+    /// when `embed_job` is given, that job with `frame_id` set to the new frame, committed
+    /// in **one** writer transaction by production stores, so a failure leaves nothing
+    /// behind. The default runs the three calls in sequence (not atomic) for fakes.
+    async fn insert_captured_frame(
+        &self,
+        f: NewFrame,
+        ocr: OcrResult,
+        ctx: TextFilterContext,
+        embed_job: Option<NewJob>,
+    ) -> Result<i64> {
+        let id = self.insert_frame(f).await?;
+        self.insert_ocr_filtered(id, ocr, ctx).await?;
+        if let Some(job) = embed_job {
+            self.enqueue_job(NewJob {
+                frame_id: Some(id),
+                ..job
+            })
+            .await?;
+        }
+        Ok(id)
+    }
     async fn insert_vision(&self, frame_id: i64, v: VisionAnalysis) -> Result<()>;
 
     // embeddings

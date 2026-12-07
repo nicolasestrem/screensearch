@@ -209,7 +209,7 @@ impl SqliteStore {
         &self,
         request: FramePageRequest,
     ) -> Result<StoredFramePage, HistoryReadError> {
-        self.with_conn(move |conn| Ok(frame_page(conn, request)))
+        self.with_reader(move |conn| Ok(frame_page(conn, request)))
             .await
             .map_err(HistoryReadError::Storage)?
     }
@@ -219,7 +219,7 @@ impl SqliteStore {
         &self,
         window: EvidenceWindow,
     ) -> Result<StoredCoverage, HistoryReadError> {
-        self.with_conn(move |conn| Ok(stored_coverage(conn, window)))
+        self.with_reader(move |conn| Ok(stored_coverage(conn, window)))
             .await
             .map_err(HistoryReadError::Storage)?
     }

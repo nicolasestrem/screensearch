@@ -36,7 +36,7 @@ pub enum CaptureSkipReason {
     ProcessError,
     /// OCR exceeded `capture.ocr_timeout_ms` and the frame was dropped (A166).
     OcrTimeout,
-    /// Capture paused because the data volume is low on free space (A166; zero until then).
+    /// Capture stored nothing because the data volume is below `storage.min_free_gb` (A166).
     LowDisk,
 }
 
