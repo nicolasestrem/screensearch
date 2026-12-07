@@ -68,6 +68,25 @@ test results summed: passed=1918 failed=0 ignored=18
   `screensearch.exe` extracted from the published installer reads `Subsystem: 2 (2=GUI,3=console)`,
   `FileVersion 0.4.7`.
 - Fix: `autostart_op` (dev builds leave the registration; release + on always re-enables).
+- PR #192 review follow-up: release + off now deletes the Run value even when `is_enabled` is
+  false (a Task Manager-disabled entry still exists) and tolerates an absent value
+  (`ClearIfPresent`), so a failed probe no longer fails the save; the dev-build log moved to the
+  `Leave` arm.
+  - Gates: `cargo fmt --all -- --check` -> `FMT_OK`; clippy `-D warnings` -> `Finished`;
+    `cargo test --workspace` -> `passed=1919 failed=0` (incl. `tests::autostart_op_decision_table
+    ... ok`); bindings -> `BINDINGS_CLEAN`.
+  - Real check (covers the settings-toggle path too: both go through `set_autostart`): release
+    build with the `identifier`/`productName` overlay (`ProductName : ScreenSearch DevLaunch`),
+    isolated profile with `app.run_at_startup` unset (off). Seeded `Run\ScreenSearch DevLaunch
+    REG_SZ C:ogus\screensearch.exe` and `StartupApproved\Run\ScreenSearch DevLaunch REG_BINARY
+    030000001122334455667701` (Task Manager-disabled, so `is_enabled` is false). One boot:
+    `cleared after ~1s`, `reg query ... /v "ScreenSearch DevLaunch"` -> `ERROR: The system was unable
+    to find the specified registry key or value.`; isolated log `autostart lines: 0` (no reconcile
+    warning); `Run\ScreenSearch` and `StartupApproved\Run\ScreenSearch` unchanged
+    (`...\ScreenSearch\screensearch.exe ` / `020000000000000000000000`). Only the launched process
+    tree was stopped; the seeded StartupApproved value was deleted.
+  - `debug_assertions` as the dev proxy: `[profile.release]` sets no `debug-assertions` and
+    `release.yml` passes no `--debug`, so packaged builds are release builds.
 - Gates on the branch: `cargo fmt --all -- --check` -> `FMT_OK`; `cargo clippy --workspace
   --all-targets -- -D warnings` -> `Finished`; `cargo test --workspace` -> `passed=1919 failed=0`
   (incl. `tests::autostart_op_decision_table ... ok`); `git diff --exit-code -- ui/src/bindings` ->

@@ -15,7 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   machine where the setting was on rewrote the Windows startup entry to `target\debug`, so the next
   logon opened a console window and a WebView stuck on "localhost refused to connect". Dev builds now
   never touch the startup entry, and at boot an installed release re-points the entry at itself, so
-  a machine already in that state repairs itself on the next launch.
+  a machine already in that state repairs itself on the next launch. With the setting off, launch
+  now also removes a leftover startup entry that was disabled in Task Manager.
 
 ## [0.4.7] - 2026-12-07
 

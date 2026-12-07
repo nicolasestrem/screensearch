@@ -2831,8 +2831,13 @@ fn now_ms() -> i64 {
 /// What to do with the OS launch-at-login registration (`03 §7d`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AutostartOp {
+    /// Write the Run value, pointing at the running exe.
     Enable,
+    /// Delete the Run value; failure is an error (the entry is known to be registered).
     Disable,
+    /// Delete the Run value if one exists; absence is the normal case, not an error.
+    ClearIfPresent,
+    /// Touch nothing: dev builds only.
     Leave,
 }
 
@@ -2845,15 +2850,17 @@ enum AutostartOp {
 /// - **Release, desired on → always enable.** `enable` writes the *running* exe's path, and the
 ///   plugin's `is_enabled` only checks that the value exists, not where it points; re-enabling
 ///   is idempotent and re-points an entry left behind by another copy of the app.
-/// - **Release, desired off → disable**, unless the probe says nothing is registered.
+/// - **Release, desired off → disable** when the probe says it is registered. Otherwise the
+///   value is still cleared, best-effort: `is_enabled` is false for an entry the user disabled
+///   in Task Manager, and that entry would launch the app again if re-enabled there.
 fn autostart_op(dev_build: bool, desired: bool, registered: Option<bool>) -> AutostartOp {
     if dev_build {
         return AutostartOp::Leave;
     }
     match (desired, registered) {
         (true, _) => AutostartOp::Enable,
-        (false, Some(false)) => AutostartOp::Leave,
-        (false, _) => AutostartOp::Disable,
+        (false, Some(true)) => AutostartOp::Disable,
+        (false, _) => AutostartOp::ClearIfPresent,
     }
 }
 
@@ -2869,13 +2876,19 @@ fn set_autostart(app: &tauri::AppHandle, desired: bool) -> Result<(), String> {
     match autostart_op(cfg!(debug_assertions), desired, registered) {
         AutostartOp::Enable => manager.enable().map_err(|e| e.to_string()),
         AutostartOp::Disable => manager.disable().map_err(|e| e.to_string()),
-        AutostartOp::Leave => {
-            if cfg!(debug_assertions) {
-                tracing::info!(
-                    desired,
-                    "dev build: launch-at-login left to the installed app"
-                );
+        AutostartOp::ClearIfPresent => {
+            // The plugin flattens errors to strings, so "no such value" cannot be told apart
+            // from a real failure; either way nothing is left that is known to launch the app.
+            if let Err(e) = manager.disable() {
+                tracing::debug!(error = %e, "autostart clear: no Run value removed");
             }
+            Ok(())
+        }
+        AutostartOp::Leave => {
+            tracing::info!(
+                desired,
+                "dev build: launch-at-login left to the installed app"
+            );
             Ok(())
         }
     }
@@ -3501,7 +3514,7 @@ mod tests {
     /// (e.g. a debug build's `target\debug` path).
     #[test]
     fn autostart_op_decision_table() {
-        use AutostartOp::{Disable, Enable, Leave};
+        use AutostartOp::{ClearIfPresent, Disable, Enable, Leave};
         for desired in [false, true] {
             for registered in [None, Some(false), Some(true)] {
                 assert_eq!(autostart_op(true, desired, registered), Leave);
@@ -3511,8 +3524,10 @@ mod tests {
         assert_eq!(autostart_op(false, true, Some(false)), Enable);
         assert_eq!(autostart_op(false, true, None), Enable);
         assert_eq!(autostart_op(false, false, Some(true)), Disable);
-        assert_eq!(autostart_op(false, false, None), Disable);
-        assert_eq!(autostart_op(false, false, Some(false)), Leave);
+        // `is_enabled` false/unknown does not prove absence (a Task Manager-disabled entry
+        // still exists), so off always clears, tolerating an absent value.
+        assert_eq!(autostart_op(false, false, Some(false)), ClearIfPresent);
+        assert_eq!(autostart_op(false, false, None), ClearIfPresent);
     }
 
     /// Wiring proof: opening the store at a real path creates the DB file on disk

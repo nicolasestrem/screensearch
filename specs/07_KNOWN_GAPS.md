@@ -503,3 +503,8 @@ These readings are implemented and await a yes/no; each is named in the PR descr
   register or unregister launch-at-login; a release build with the setting on re-enables at boot,
   re-pointing the entry at the running exe, so the last release copy launched owns the entry.
   `03 §7d` and `docs/DEV_STATE_OVERRIDE.md` updated.
+- **Review follow-up (PR #192):** with the setting off, a release build always deletes the Run value
+  (best-effort when the probe does not report it registered), because `is_enabled` is false for an
+  entry disabled in Task Manager. The setting itself stays shared: a value saved from a dev build
+  is applied by the installed release at its next boot (documented in `03 §7d`; isolate with the
+  `identifier` overlay in `docs/DEV_STATE_OVERRIDE.md`).

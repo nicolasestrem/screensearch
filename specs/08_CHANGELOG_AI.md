@@ -22,6 +22,8 @@ on `15b1461`. Release run 47744771232 succeeded and published the installer, `.s
 
 `src-tauri/src/lib.rs`: `set_autostart` and `reconcile_autostart` now go through one pure
 `autostart_op(dev_build, desired, registered)`; dev builds leave the OS registration alone, a
-release build with the setting on always re-enables (re-pointing the Run value at the running exe).
+release build with the setting on always re-enables (re-pointing the Run value at the running exe);
+with it off, the Run value is always deleted (`ClearIfPresent` when the probe does not report it
+registered), so an entry disabled in Task Manager no longer survives (PR #192 review).
 New test `autostart_op_decision_table`. `03 §7d`, `docs/DEV_STATE_OVERRIDE.md`, `CHANGELOG.md`
 Unreleased updated. Branch `fix/autostart-dev-build-hijack`.
