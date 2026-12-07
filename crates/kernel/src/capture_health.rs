@@ -810,14 +810,18 @@ mod tests {
             advanced: Arc::new(RwLock::new(traits::AdvancedConfig::default())),
         }));
         let mut state = HeartbeatState::default();
-        refresh_snapshot(&ctx, &mut state, Duration::from_millis(50)).await;
+        // The disk probe runs on the blocking pool under the same bound as the store read, so
+        // the bound must leave a loaded CI runner time to schedule it; only the first refresh
+        // waits it out (the wedged read), the second skips the in-flight store read.
+        let bound = Duration::from_secs(2);
+        refresh_snapshot(&ctx, &mut state, bound).await;
         assert!(
             ctx.tracker.low_disk(),
             "7 free bytes is below the default 5 GiB"
         );
         ctx.tracker.set_low_disk(false);
         // The wedged read is still in flight, so this refresh skips the store; the guard ran.
-        refresh_snapshot(&ctx, &mut state, Duration::from_millis(50)).await;
+        refresh_snapshot(&ctx, &mut state, bound).await;
         assert_eq!(store.calls.load(Ordering::SeqCst), 1);
         assert!(ctx.tracker.low_disk());
     }

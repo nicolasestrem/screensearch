@@ -3499,7 +3499,7 @@ mod tests {
             .await
             .unwrap();
         with_raw(store, |conn| {
-            conn.execute_batch(&format!(
+            conn.execute_batch(
                 "INSERT INTO entities (id, kind, canonical_name, normalized_key, source, confidence,
                                        first_seen_at, last_seen_at) VALUES
                    (1, 'ref',  'UTF-8',     'utf-8',     'heuristic', 0.85, 1, 1),
@@ -3513,20 +3513,37 @@ mod tests {
                    (3, 'the lib',  'user',      1.00),
                    (4, 'docs',     'heuristic', 0.95),
                    (5, 'planning', 'llm',       0.70);
-                 INSERT INTO session_entities (session_id, entity_id, hit_count, confidence,
-                                               first_seen_at, last_seen_at) VALUES
-                   ({session_id}, 1, 1, 0.85, 1, 1),
-                   ({session_id}, 2, 2, 0.95, 1, 1),
-                   ({other_session}, 2, 1, 0.95, 1, 1),
-                   ({other_session}, 4, 1, 0.95, 1, 1);
                  INSERT INTO threads (id, title, cluster_key, first_seen_at, last_seen_at,
                                       session_count) VALUES
                    (10, 'acme/app', 'seed:2', 0, 5000, 1),
-                   (11, 'acme/docs', 'seed:4', 10000, 15000, 1);
-                 INSERT INTO thread_sessions (thread_id, session_id, confidence) VALUES
-                   (10, {session_id}, 0.95),
-                   (11, {other_session}, 0.95);
-                 INSERT INTO thread_overrides (kind, thread_id, target_thread_id, payload) VALUES
+                   (11, 'acme/docs', 'seed:4', 10000, 15000, 1);",
+            )
+            .unwrap();
+            // Session ids are bound, never spliced into SQL text.
+            for (session, entity, hit_count, confidence) in [
+                (session_id, 1, 1, 0.85),
+                (session_id, 2, 2, 0.95),
+                (other_session, 2, 1, 0.95),
+                (other_session, 4, 1, 0.95),
+            ] {
+                conn.execute(
+                    "INSERT INTO session_entities (session_id, entity_id, hit_count, confidence,
+                                                   first_seen_at, last_seen_at)
+                     VALUES (?1, ?2, ?3, ?4, 1, 1)",
+                    rusqlite::params![session, entity, hit_count, confidence],
+                )
+                .unwrap();
+            }
+            for (thread, session) in [(10, session_id), (11, other_session)] {
+                conn.execute(
+                    "INSERT INTO thread_sessions (thread_id, session_id, confidence)
+                     VALUES (?1, ?2, 0.95)",
+                    rusqlite::params![thread, session],
+                )
+                .unwrap();
+            }
+            conn.execute_batch(&format!(
+                "INSERT INTO thread_overrides (kind, thread_id, target_thread_id, payload) VALUES
                    ('rename', 10, NULL, '{{\"title\":\"App work\"}}'),
                    ('merge', 11, 10, '{{\"session_ids\":[{other_session}]}}');
                  INSERT INTO jobs (kind, frame_id, state) VALUES
@@ -3624,13 +3641,16 @@ mod tests {
             ids(&store, "SELECT thread_id FROM thread_overrides ORDER BY id"),
             vec![thread_a, thread_b]
         );
-        assert_eq!(
-            ids(
-                &store,
-                &format!("SELECT thread_id FROM thread_sessions WHERE session_id = {session_id}")
-            ),
-            vec![thread_a]
-        );
+        let member_threads: Vec<i64> = with_raw(&store, |conn| {
+            let mut stmt = conn
+                .prepare("SELECT thread_id FROM thread_sessions WHERE session_id = ?1")
+                .unwrap();
+            stmt.query_map([session_id], |row| row.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        });
+        assert_eq!(member_threads, vec![thread_a]);
 
         // The queue cursor is empty, other job kinds are untouched.
         assert_eq!(store.graph_backfill_status().await.unwrap().cursor, None);
