@@ -27,3 +27,10 @@ with it off, the Run value is always deleted (`ClearIfPresent` when the probe do
 registered), so an entry disabled in Task Manager no longer survives (PR #192 review).
 New test `autostart_op_decision_table`. `03 §7d`, `docs/DEV_STATE_OVERRIDE.md`, `CHANGELOG.md`
 Unreleased updated. Branch `fix/autostart-dev-build-hijack`.
+
+### 2026-12-07 - Kernel test flake fixed (`06` #171)
+
+`crates/kernel/src/graph_backfill.rs` test support: `capture_scope` returns a `CaptureScope` that
+keeps a second live `tracing::Dispatch`, so `tracing-core`'s single-dispatcher path can no longer
+cache the completion line's callsite as disabled. Test-only; stress 60/60 green at 32 threads
+(2/30 failed before). Branch `fix/kernel-tracing-capture-flake`.
