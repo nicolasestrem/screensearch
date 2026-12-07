@@ -1,6 +1,6 @@
 # 05 - Build Review
 
-v0.4.7 (tagged on the merge of the release PR) carries the 0.4.6 stabilisation run (never tagged on its own), the memory-pressure relief
+v0.4.7 (tag `v0.4.7` on `15b1461`, published 2026-12-07) carries the 0.4.6 stabilisation run (never tagged on its own), the memory-pressure relief
 (#175), the dev-only `evalfixture` work (#179, #180) and the 2026-12 reliability arc (U0 #184, U1
 #185, U2 #187, part 2 PR #189). Their full build records, every ordered gate and review-fix pass
 included, are archived at `specs/archive/05_BUILD_REVIEW.v0.4.7.md`; the v0.4.5 arc is at
@@ -49,6 +49,11 @@ test results summed: passed=1918 failed=0 ignored=18
 - A local `tauri build` of `0193c80` (pre-bump, updater artifacts off because the minisign key
   lives only in repository secrets) produced `ScreenSearch_0.4.6_x64-setup.exe` for the
   maintainer's manual test. The signed 0.4.7 installer comes only from `release.yml` on the tag.
-- Not done: the tag, the release run and any updater delivery test. They follow the maintainer's
-  merge of the release PR.
+- Released: the release PR merged as #190 (`15b1461`) and the maintainer pushed tag `v0.4.7` on
+  it. `release.yml` run 47744771232 concluded `success` and published v0.4.7 (not draft, not
+  prerelease, 2026-12-07T04:00:37Z) with `ScreenSearch_0.4.7_x64-setup.exe` (16150138 bytes),
+  `ScreenSearch_0.4.7_x64-setup.exe.sig`, `latest.json` and `screensearch.pdb` (25309184 bytes);
+  `releases/latest/download/latest.json` reports `"version": "0.4.7"`. The website download pin
+  moved to v0.4.7 (screensearch-website PR #52), and screensearch.app serves the 0.4.7 installer.
+- Not done: an observed updater delivery from an installed 0.4.5 to 0.4.7.
 
