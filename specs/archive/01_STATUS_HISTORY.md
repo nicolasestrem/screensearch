@@ -110,3 +110,59 @@ P8 (insights + agent surface) is implemented on `feat/0.4.5-p8-insights-agent` a
 instruction, not merged): the five insight kinds, the `insight_generate` job kind, the four
 `history.read` routes and the four MCP tools — read `05` (2026-11-06) and `06` #93–#101 first. P9
 (the intelligence UI) has not started: `/ask` and `/work` do not exist yet.
+
+## §8 Status bullets retired by the v0.4.7 release sweep (verbatim, moved 2026-12-07)
+
+- **Current state (2026-11-09):** latest release **v0.4.5** (tag `v0.4.5`, 2026-11-07), auto-update
+  live since v0.3.2. DB **schema 15** (`crates/store/src/schema.rs:19`), created from one baseline
+  (`03 §4`, 0.4.5 D2) with no migration chain: a database at any other version is refused
+  untouched, and the dev-only `ssv2c-rebuild` tool carries a v13 history into the new file
+  read-only, keeping the old file as `*.v13.bak` (0.4.5 D3). **Audience is a single user** (0.4.5
+  D1). Only the Windows NSIS installer, its updater `.sig` and `latest.json` are release assets;
+  standalone MCP wrapper archives are not published. Code-signing is the lone packaging follow-up
+  (`03 §11b`). The app is a Rust workspace of **18 module crates** plus `src-tauri` (the Tauri
+  composition root) and a React/TS UI.
+
+- **0.4.6 in the tree, not released (2026-11-10):** every version declaration reads `0.4.6`
+  (`package.json`, `ui/package.json`, the workspace `Cargo.toml` that `src-tauri/Cargo.toml` inherits
+  through `version.workspace = true`, the two npm lock roots, `Cargo.lock` and
+  `src-tauri/tauri.conf.json`)
+  and `docs/release-notes/v0.4.6.md` exists, all on branch `fix/0.4.6-stabilisation`, whose code
+  commits `main` already carries and whose documentation commits travel in **PR #177**. No tag has been
+  cut and no GitHub release exists, so **v0.4.5 remains the latest release** until the maintainer tags
+  one. At tag time this bullet and the release-state bullet above move to
+  `specs/archive/01_STATUS_HISTORY.md`, per the archive-on-release rule. Only dev launches were exercised: 20 consecutive isolated cold launches passed
+  with no panic, while the same control under the pre-fix ordering also passed 8 of 8, so the
+  regression test rather than the launch series carries the discrimination; no release binary was
+  launched and no updater download or install was tested.
+
+- **What 0.4.6 changes:** the 0.4.5 launch panic (`state() called before manage()` for
+  `screensearch_lib::update::UpdaterState`) is fixed by registering the updater state on the Tauri
+  builder through `manage_pre_window_state`, before any window exists, with regression test
+  `src-tauri/tests/launch_order.rs`; a settings save now invalidates `throttleStatus` through
+  `SETTINGS_SAVE_INVALIDATIONS` (`ui/src/lib/ipc/queryKeys.ts`), with the `enabled` prop removed from
+  `ThrottleReadout`; the app serves `Settings::default()` over IPC as `get_settings_defaults`
+  (`settings_defaults` module in `src-tauri/src/lib.rs`), with contract tests
+  `src-tauri/tests/settings_defaults_contract.rs` and `ui/test/settingsDefaultsContract.mjs`; and the
+  `jobs.kind` comment lists all eight `JobKind` tokens (`crates/store/src/schema.rs` and the `03 §4`
+  DDL comment). The release also carries the **memory-pressure relief** merged from `main` before
+  this branch; that work shipped with its own records and gate, and this branch's gate covers only
+  its own items.
+
+- **0.4.6 does not close:** `06` #116 (no turn bound for an Ask turn whose provider never answers)
+  and `07` #91 (no topology-change behaviour for a monitor unplug), both blocked on maintainer
+  decisions and recorded in `07_KNOWN_GAPS.md`. `07` #91 has since been answered (`03 §7k`) and is
+  implemented on the open reliability-arc PR #189 (below), not yet on `main`.
+
+- **0.4.6 changes no persisted format or reach:** schema stays **15** with no migration, the closed
+  26-key Settings set of `03 §8` gains no key (`get_settings_defaults` answers the 25 rows that
+  store a value plus the `api.token` action), and there is no new network destination (0.4.5 D15).
+
+- **Reliability arc (2026-12, in review):** the maintainer approved `06` #154–#168 on 2026-12-06.
+  U0, U1 and U2 are on `main` (#184, #185, #187). The rest (`docs/kickoffs/RELIABILITY-2026-12-PART2.md`:
+  U3–U12, Windows session end, release symbols) is implemented on `feat/reliability-arc-2`, **open
+  PR #189, not merged**, with the maintainer's 2026-12-07 rulings recorded in `05`/`06`. It keeps
+  schema **15** (new state in KV rows or an existing JSON payload) and adds only `file-only`
+  `advanced.toml` keys (no Settings UI key). Once merged, a release would also publish
+  `screensearch.pdb` as an asset (`06` #156). Merging needs the maintainer's separate approval.
+  0.4.5 remains the last named arc in `02 §5k`; nothing past it is defined in `02` or `04`.
