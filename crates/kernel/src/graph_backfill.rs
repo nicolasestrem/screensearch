@@ -251,19 +251,35 @@ pub(crate) mod test_support {
         Arc::new(CompletionCapture::new())
     }
 
-    /// Installs `capture` as the thread-local subscriber until the returned guard drops.
-    /// Kernel tests run on the current-thread runtime, so the guard can span awaits — but a
-    /// captured event dispatched on another thread would not reach it, so `lines()` also
-    /// includes the most recently installed capture ([`latest_capture`]). The capture is only
-    /// a test recorder, and the only completion line in these tests is the one under test.
-    pub(crate) fn capture_scope(
-        capture: &Arc<CompletionCapture>,
-    ) -> tracing::subscriber::DefaultGuard {
+    /// Keeps a capture installed until it drops. See [`capture_scope`].
+    pub(crate) struct CaptureScope {
+        _keep_interest: tracing::Dispatch,
+        _guard: tracing::subscriber::DefaultGuard,
+    }
+
+    /// Installs `capture` as the thread-local subscriber until the returned scope drops.
+    /// Kernel tests run on the current-thread runtime, so the scope can span awaits. The
+    /// most recently installed capture is also kept for failure messages
+    /// ([`latest_capture`]).
+    ///
+    /// tracing caches each callsite's interest. While a single dispatcher is registered
+    /// (`has_just_one` in `tracing-core`), a callsite first reached on another test's thread
+    /// is evaluated against that thread's default (none) and cached as disabled for every
+    /// thread, so the completion line was dropped before it reached the capture (CI flake on
+    /// `run_to_completion_logs_one_post_cluster_line_and_the_second_pass_repeats_it`). A
+    /// second live dispatcher for the whole scope makes tracing evaluate interest across all
+    /// registered dispatchers instead, as `graph_cluster`'s pass-line capture already does.
+    pub(crate) fn capture_scope(capture: &Arc<CompletionCapture>) -> CaptureScope {
         LATEST_CAPTURE
             .lock()
             .expect("latest capture lock")
             .replace(capture.clone());
-        tracing::subscriber::set_default(capture.as_ref().clone())
+        let keep_interest = tracing::Dispatch::new(capture.as_ref().clone());
+        let guard = tracing::subscriber::set_default(capture.as_ref().clone());
+        CaptureScope {
+            _keep_interest: keep_interest,
+            _guard: guard,
+        }
     }
 
     /// The most recently installed capture, so the caller never misses a line a worker

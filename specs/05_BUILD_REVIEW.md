@@ -97,3 +97,21 @@ test results summed: passed=1918 failed=0 ignored=18
   (`npx tauri build --no-bundle`) rewrote it on boot to
   `E:\GitHub\screensearch\target\release\screensearch.exe`; the value was then restored to the
   installed path.
+
+### 2026-12-07 - Kernel test flake: graph backfill completion-line capture (`06` #171)
+
+- Symptom: `graph_backfill::tests::run_to_completion_logs_one_post_cluster_line_and_the_second_pass_repeats_it`
+  failed on CI for `main` `262a8bf` (run 47827133465) and for PR #193 (run 47831871265) with
+  `completion capture mismatch; latest=Some([])`, `left: []`. Earlier hardening `595d8a9` did not fix it.
+- Reproduced locally: `cargo test --locked -p kernel --lib -- --test-threads=32`, 30 runs ->
+  `stress: 30 runs, 2 failed`, both on this test.
+- Cause (`tracing-core` 0.1.36 `src/callsite.rs`): `Dispatchers::register_dispatch` sets
+  `has_just_one` when one live dispatcher remains, and `Rebuilder::JustOne` then evaluates a newly
+  registered callsite against the *current thread's* default. When another test thread first reached
+  `log_completion`'s `tracing::info!` with no subscriber, the callsite was cached `Interest::never`
+  for every thread, so the capture never saw the line.
+- Fix (test only): `capture_scope` keeps a second live `tracing::Dispatch` for the scope, the
+  pattern `graph_cluster`'s pass-line capture already uses. No production code changes.
+- Same stress with the fix: `stress with fix: 60 runs, 0 failed`; last run `test result: ok. 307
+  passed; 0 failed`. `cargo fmt --all -- --check` -> `FMT_OK`; `cargo clippy --locked -p kernel
+  --all-targets -- -D warnings` -> `Finished`.
