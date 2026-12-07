@@ -250,6 +250,12 @@ mod tests {
             // how target apps behaved on this machine, not carried data; a rebuilt database
             // starts with a fresh breaker, which only means slow apps are re-measured.
             "uia.breaker_state",
+            // The graph rules-rebuild markers (`03 §7h.6`, U9.c). The rebuild carries no graph
+            // table and no `jobs` row, so the graph is re-extracted from scratch under the
+            // current rules; a marker for the source's graph would describe rows that no
+            // longer exist.
+            "graph.rules_version",
+            "graph.rebuild_target_frame_id",
         ];
         // Constants that look like dotted keys but name something other than a
         // `settings` row (tray menu ids, hotkey registration ids, a file name, a per-query
