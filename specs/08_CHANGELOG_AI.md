@@ -8,3 +8,9 @@ those archives are frozen and this live file carries only the current arc.
 
 ## Current arc
 
+### 2026-12-07 - v0.4.8 release preparation
+
+Version 0.4.7 -> 0.4.8 across all declaration sites, release notes `docs/release-notes/v0.4.8.md`,
+`CHANGELOG.md` `[0.4.8]` (with `[0.4.7]`/`[0.4.6]` archived), README and `01 §8` updated, `05`-`08`
+archived to `specs/archive/*.v0.4.8.md`. Ordered gate ALL STEPS PASSED, 1919 passed / 0 failed /
+18 ignored. Branch `release/v0.4.8`.
