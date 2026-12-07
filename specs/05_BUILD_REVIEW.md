@@ -44,3 +44,12 @@ test results summed: passed=1919 failed=0 ignored=18
   (`cargo tree -i zip@4.6.1`). `cargo update -p tauri-plugin-updater --dry-run` offers 2.12.0
   (2.14.1 needs a manifest change). Not changed in this release: it is the updater path itself and
   goes through its own PR.
+- Release dry run (maintainer-approved `workflow_dispatch` on `release/v0.4.8`, run 47828480825):
+  `completed success`. Artifact `updater-bundle`: `ScreenSearch_0.4.8_x64-setup.exe` (16144716
+  bytes), its `.sig`, `latest.json`, `screensearch.pdb` (25309184 bytes). `latest.json`:
+  `version 0.4.8`, `windows-x86_64` URL
+  `https://github.com/nicolasestrem/screensearch/releases/download/v0.4.8/ScreenSearch_0.4.8_x64-setup.exe`,
+  signature equal to the `.sig` file. The minisign signature checked against the `tauri.conf.json`
+  updater pubkey: `keyid match true`, `file signature: VALID`, `global signature: VALID`. The
+  `screensearch.exe` extracted from the installer: `Subsystem: 2 (2=GUI,3=console)`,
+  `FileVersion : 0.4.8`. The tagged run rebuilds; these facts are re-checked on the published assets.
