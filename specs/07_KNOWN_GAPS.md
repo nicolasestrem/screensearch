@@ -102,8 +102,13 @@ decisions below, decided but reversible.
   maintainer. Status: unchanged at `UI_REFERENCE.md:396`; the P7 ruling is comfortable-only and no
   density key exists (`ui/src/app/theme.ts:6-8`); `06` #29 tracks the key decision.
 - **#92 UIA circuit-breaker thresholds are named constants, not settings.** Owner: maintainer.
-  Status: standing user-decided exception (`crates/uia/src/breaker.rs:22-25`); promote to settings only
-  if real use shows the 3-bad-walks / 30-minute back-off is wrong.
+  Status: **amended 2026-12-06 by `06` #165.** Real use showed the 3-bad-walks / 30-minute back-off
+  was wrong (14 openings; walks of 2.5 s and 10.4 s). The thresholds remain named constants in
+  `crates/uia/src/breaker.rs`: 3 consecutive bad walks; cooldown 30 min × 4^(k−1), capped at 7 days;
+  one level dropped per 7 quiet days; a walk ≥ 20 × the latency budget opens the breaker at once;
+  every walk ≥ 1 s logs one unsampled WARN. State persists in the internal KV row
+  `uia.breaker_state` (`03 §8`). `capture.uia_text_enabled` stays `true` until the maintainer's
+  two-day UIA-off trial.
 - **#107 User-editable taxonomy override file.** Owner: maintainer. Status: deferred by 0.4.0 D6; the
   taxonomy is still the bundled `crates/sessions/taxonomy.toml` (v3).
 - **#108 Dedicated Sessions NavRail route.** Owner: maintainer. Status: standing not-planned
@@ -249,6 +254,17 @@ decisions below, decided but reversible.
     run left it as the reproduction recipe. The capture-crate cause has no seam at all:
     `monitors::enumerate()` is called directly from `crates/capture/src/wgc.rs:108`, and
     `MonitorState::new` needs a real `HMONITOR` (`:155`).
+  - **2026-12-07: answered by `03 §7k` (A159, approved 2026-12-06); implemented in PR #189 (`06`
+    #159).** A supervisor rebuilds the capture source on positive evidence: loop `SourceShutdown`, a
+    loop-task panic, a display-topology change (`WM_DISPLAYCHANGE` on a hidden top-level window,
+    debounced 2 s, or `GraphicsCaptureItem.Closed`) and, by the 2026-12-07 ruling, a stall confirmed
+    by a frame-pool liveness probe (`capture.stall_rebuild_secs`). Backoff runs from 2 s doubling to
+    300 s; readiness shows `recovering (attempt n)`; there is one error toast and one recovery toast
+    per episode; a stop cancels. An explicit monitor selection plus a changed display set halts with
+    an error until the user re-selects (Q5/Q6: positional indices stay; replug recovery is the
+    user's re-selection). The own-window skip is per monitor. `§7f.2` bars reporting inferred
+    inactivity, not recovery: a rebuild records an observed `worker_error`, closed by the next
+    start. Not yet verified on real hardware (`05`).
 - **`06` #116 An Ask turn whose provider never answers stays open indefinitely.** Owner: P6 (the
   `06` patch-plan row; this is not the session-model `#116` listed under `#112 / #116 / #117`).
   Status: open, and **blocked on a spec decision** as of 2026-11-10 (`0.4.6` stabilisation run,
@@ -372,10 +388,13 @@ decisions below, decided but reversible.
   mostly resolved — the chunked path awaits its chunks inside the watchdog task and is abort-safe
   (`crates/inference/src/download.rs:1391-1414`); the range-less-server fallback still uses hf-hub
   with bounded mitigations. A cancellable owned chunker for that path remains a larger deferred change.
-- **#72 60-frame host-RAM retest on a current bundled build** (`06` #15). Owner: agent. Status: the
-  pinned fallback is `llama-b11739` (`crates/inference/src/download.rs:121-125`), newer than the
-  leaking build 9842, but no retest is recorded; the normal path selects the newest release asset, so
-  the retest must name the build it validated. Local mitigation (sidecar recycle valve) stays active.
+- **#72 60-frame host-RAM retest on a current bundled build** (`06` #15, #169). Owner: agent.
+  Status: **retest done 2026-12-07 on build 12629 only** (the installed build; `05` U7). The vision
+  sidecar grew 180.9 MB per request with default flags; the growth is llama-server's host-RAM prompt
+  cache (`--cache-ram`, default 8192 MiB), not an unbounded leak, and `--cache-ram 0` flattens it
+  (1.0 MB per request over 120 requests, same speed). The vision lane now launches with `--cache-ram
+  0` when the binary lists the flag (`06` #15, `03 §6`). The newest release, the fallback `b11739`
+  and the CUDA build were not measured (new entry below). The recycle valve stays active.
 
 ### Standalone deliverable (Your-Universe, not product code)
 
@@ -525,7 +544,7 @@ a windows only app RTFM").
   `northwind-tech` identity. Dev-only: no schema, settings, IPC, runtime or network change, and
   nothing outside the dev-only crate.
 
-## 2026-12-06 — Reliability arc: spec-silent points (maintainer decisions pending)
+## 2026-12-06 — Reliability arc: spec-silent points (decided 2026-12-06/07; see each point)
 
 Found while drafting the SPEC units of `docs/kickoffs/RELIABILITY-2026-12.md`. Each point is
 silent in `02`/`03`; none was guessed in code. Proposals are in `06` (#157–#168).
@@ -534,19 +553,179 @@ silent in `02`/`03`; none was guessed in code. Proposals are in `06` (#157–#16
    off) as a clean shutdown but says nothing about sign-out, restart or power-off. Production log
    gaps were all power-offs (step 1, `05`). Question: should `WM_ENDSESSION` run the graceful
    shutdown, and within what budget? → `06` #168.
+   **Resolved** by `06` #168 (PR #189). `03 §7d` "Session end" now specifies it:
+   `WM_QUERYENDSESSION` is answered yes; a confirmed `WM_ENDSESSION` (including Restart Manager
+   `ENDSESSION_CLOSEAPP`) runs the one graceful shutdown under `SESSION_END_BUDGET_MS = 4000`; the
+   run marker is cleared only when the shutdown completed; the log is always flushed; a shutdown
+   block reason is held only while a Telegram send is in flight. The handler ends the process itself
+   after flushing. The 4 s worst case is not measured (new entry below).
 2. **On-demand vision vs `embed_text` priority.** The code gives on-demand vision priority 10 and
    cites `03 §5`, but `§5` only says "`embed_text` (priority normal)" (`03:579`). Question: which
    lane is claimed first when both are queued? → `06` #161 / A161.
+   **Resolved** by `06` #161 (PR #189). `03 §5` now names the ladder as kernel constants:
+   `PRIO_EMBED_TEXT = 20` > `PRIO_VISION_ONDEMAND = 10` > 0 for every background kind, so a fresh
+   frame becomes searchable before any vision backlog, including an explicit range request.
+   `session_summarize` is claimed only in a second claim step when nothing else is claimable (`06`
+   #162, ruled 2026-12-07). Existing priority-0 `embed_text` rows still drain.
 3. **A failed scheduled week is a missed week.** This rule (PR #140) is recorded only in
    `specs/archive/07_KNOWN_GAPS.v0.4.2.md:16-26`, never in `03 §8e`; its edge cases (a)–(d) are
    still open. Question: write it into `§8e`, and does it hold once automatic retry exists? →
    `06` #157 / A157 (d).
+   **Partly resolved** by `06` #157 (PR #189). `03 §8e` now carries the rule with A157 (a)–(e): a
+   FAILED scheduled week counts as missed only when it is terminal, i.e. no automatic retry is
+   pending (`191a462`; `docs/API.md`). Case (d) (does a recorded missed week stay after a later
+   successful regeneration?) remains open, and R5 (listing terminally FAILED scheduled days in
+   `missed_windows`) stays deferred as approved.
 4. **Reasoning in report passes.** `03 §8b`/`§8c` budget report passes in tokens but do not say
    whether a reasoning model may think inside them; both registry answer models reason and the
    reasoning shares the 2048-token reply budget. Question: request reasoning off per pass? →
    `06` #160 / A160 (decision T).
+   **Resolved** by `06` #160 (PR #189), with a deviation ruled 2026-12-07. Measured on llama.cpp
+   build 12629 with the Quality answer model: the per-request switches
+   (`chat_template_kwargs.enable_thinking=false`, `reasoning_effort`, `reasoning_budget`,
+   `thinking_budget_tokens`) are ignored, and a 2048- or 4096-token reply is spent entirely on
+   reasoning. Report passes therefore append a closed, non-empty `<think>` assistant prefill when
+   the loaded template contains `<think>` (`GET /props`, read once per spawn). `03 §8b` records the
+   mechanism; reasoning text never counts as summary text. The Default tier is not measured (new
+   entry below).
 
 **Resolved in this arc, recorded elsewhere:** crash tracing (panic hook, unclean-exit marker, log
 retention) was spec-silent and is now normative in `03 §9`/`§6`, merged in #185 (`06` #155). Shutdown
 cancellation of a report run was not silent: `03 §8c` already requires the run to return to
 queued; the code is fixed in PR #187 (U2, `fix/memory-pipeline-visibility`).
+
+## 2026-12-07 — Reliability arc part 2: readings and new gaps
+
+Recorded while implementing `06` #154–#168 on `feat/reliability-arc-2` (PR #189,
+`docs/kickoffs/RELIABILITY-2026-12-PART2.md`). Readings are how the code answers a point the spec
+leaves open; gaps are open items with an owner.
+
+### Readings (implemented; recorded so they are not re-asked)
+
+- **Heartbeat tick lifetime (A158, trap 5).** The capture heartbeat tick runs for the kernel's
+  whole life once started, with capture on or off: every 60 s it rolls the counter window and
+  refreshes the `/v1/health` snapshot. Only its INFO log line needs capture intent. Owner: agent.
+  Status: implemented (`snapshot_refreshes_while_capture_is_off`).
+- **Stall accounting (A159, trap 7).** A frame or `unchanged` on any monitor resets the stall
+  timer. Gated cycles (lock, own window, excluded app), cycles while locked or idle (input ≥ 60 s or
+  unreadable), error-only cycles and an all-`no_frame` cycle with an `own_window` monitor neither
+  count nor reset. A probe error counts as no frame. Owner: agent. Status: implemented.
+- **Report coverage stamp edge (A160).** A run enqueued before the upgrade but generated after it
+  has no `coverage_rule` stamp although its outcome follows the new rule, and re-delivering a legacy
+  run adds the coverage-counts line, so the note bytes change while its frontmatter keeps no stamp.
+  Owner: maintainer (accept or ask for a stamp at generation time). Status: open, low impact.
+- **Automatic-retry ownership and receipts (A157).** Ownership is checked at due time only: a
+  disable and re-enable before the due time with the same `schedule_id` keeps the retry; a
+  cancelled retry is not revived by re-enabling. A FAILED attempt with a pending retry still
+  records vault, index and Telegram skip receipts, as manual Retry does; a later success creates
+  linked attempts. Retry timing follows the wall clock. Owner: agent. Status: implemented.
+- **Legacy FAILED runs (A157).** Runs that failed before automatic retry existed carry no
+  `auto_retry` and are not retried automatically (for example the production runs of 2026-12-02
+  and 2026-12-03); manual Retry remains the path. Owner: maintainer. Status: by design.
+
+### Gaps
+
+- **No UI line for a pending automatic retry (A157).** The optional "Automatic retry n of 2 at
+  HH:MM" line on a FAILED run was not added; the retry is visible only in the run payload
+  (`auto_retry`) and the log. Owner: maintainer (UI decision). Status: open.
+- **Insights are not re-armed after background summaries (A162, trap 18).** An idle stretch that
+  begins with a session-summary backlog ends with insights stale: the insights producer takes its
+  one pass per idle episode before the summaries land, and `upstream_busy` counts graph work and
+  `session_embed` pending only, which is 0 before the summaries exist. `semantic_neighbour` and
+  session-level insights catch up only at the next idle episode. Evidence: test
+  `summary_backlog_and_insight_rearm` (`crates/kernel/src/session_summaries.rs`). Candidate fix
+  (needs a decision): count pending `session_summarize` jobs and summary candidates in
+  `upstream_busy`. Owner: maintainer. Status: open.
+- **`advanced.toml` pins the old vision defaults (A161 U6.f).** `rewrite_advanced_config` writes
+  every key when a load is dirty, so a profile that was ever rewritten pins every default of that
+  time; the new `enrich.vision_batch_size = 200` and `enrich.vision_idle_enabled = true` do not
+  reach it. A161 approved no migration. Owner: maintainer (hand edit, or a narrowly approved
+  one-time rewrite). Status: open.
+- **Deck Start/Stop follows readiness, not intent (A159).** `ui/src/routes/Deck.tsx` derives the
+  button from readiness, so while capture is recovering or halted it shows Start, which is a no-op
+  because intent is already on; the user must use the tray toggle (which reads intent) to stop.
+  The fix needs capture intent over IPC (a binding change). Owner: agent, after a decision.
+  Status: open.
+- **A resolution change may rebuild capture twice (A159).** `WM_DISPLAYCHANGE` is debounced 2 s
+  but `GraphicsCaptureItem.Closed` is not, so a change that raises both can log two
+  `capture rebuilt` lines about 2 s apart. Harmless (topology rebuilds never back off and send no
+  toast when they succeed) but noisy. Owner: agent. Status: open, not observed live yet.
+- **Recovery toast after a rebuilt source that never delivers (A159).** "Recovered" means the
+  rebuilt source answered a cycle, so a source that answers `no_frame` and later stalls again also
+  sends "Capture recovered" before the next error. Asserted in `22c9f0d`. Owner: maintainer.
+  Status: by the A159 definition; revisit if the soak shows toast noise.
+- **Session-end budget not measured (#168).** By static count the graceful shutdown can exceed
+  `SESSION_END_BUDGET_MS = 4000` (memory worker stop up to 5 s, an open Ask SSE drain up to about
+  3 s, sidecar kill confirmation, run sequentially). When it runs out the marker stays and U1
+  reports "previous run ended uncleanly … system restarted since". Owner: maintainer (the native
+  check ends the Windows session). Status: open; the handler logs `elapsed_ms`.
+- **Single-linkage chaining keeps one dominant thread (A163).** After hub suppression and the
+  rules-versioned rebuild, a copy of the real database went from 1 thread (44 sessions) to 2
+  (37 and 2); one thread still holds 37 of 39 sessions. That is chaining through mid-frequency
+  entities, not hubs; the fixtures show the same (one thread each), so the A163 ">1 thread on the
+  fixture" check was accepted as not met (2026-12-07). A chaining rule (for example a minimum
+  shared-entity count or average linkage) is a separate decision. Owner: maintainer. Status: open.
+- **Unbounded `graph_extract` rows (A166, Task 10d).** Done-job pruning (`03 §5`) exempts every
+  `graph_extract` row, not only the checkpoint row A166 named. The backfill cursor is `MAX(frame_id)`
+  over those rows (`graph_backfill_status` in `crates/store/src/graph.rs`), and
+  `done_extract` / `ClusterProgress` compare their done count, so pruning any of them would
+  re-extract history or re-trigger clustering. They grow by about one row per captured frame
+  without bound; pruning frees mostly `embed_text` and `vision_tag` rows. Follow-up: move the
+  cursor and the extract-done count to internal KV rows, then prune `graph_extract` like any other
+  kind (code only, no schema change; needs its own approval). Owner: maintainer. Status: open.
+- **Default-tier (Ministral) reasoning not measured (A160).** The Default answer model was not
+  measured: its download was blocked in that session. Its template uses `[THINK]`, not `<think>`,
+  so it gets no prefill; whether it reasons inside report passes, and how much of the 2048-token
+  reply that takes, is unknown. The `/props` `chat_template` shape and the prefill's effect inside
+  the app were not observed natively either. Owner: agent (native check). Status: open.
+- **U7: newer and CUDA llama.cpp builds not measured (`06` #15, #169).** Only the installed build
+  12629 was measured; the newest release, the fixed fallback `b11739` and the CUDA build were not,
+  because their downloads were refused in that session. Per-process dedicated GPU memory was not
+  sampled. A retest must name the build it validated. Owner: agent (measurement), maintainer (pin
+  decision, `06` #169). Status: open.
+- **PR #140 case (d) and R5 (A157).** Still open as approved: whether a recorded missed week stays
+  after a later successful regeneration, and listing terminally FAILED scheduled days in
+  `missed_windows`. Owner: maintainer. Status: deferred.
+- **Block-reason skip.** Not taken: the Telegram block reason was implemented (#168), so there is
+  no skip to record.
+- **Thread-plan write hold above about 45,000 sessions (A166 "Bounded background writes").** The
+  spec asks for the thread plan to be staged and switched in one short final transaction; it is
+  still one writer transaction (atomic to readers). Ruled 2026-12-07: no code change, because the
+  maintainer's database has 46 sessions. Measured on a release build with a file database:
+
+  | Writer transaction | p50 | p99 | max |
+  |---|---|---|---|
+  | Thread plan, 20,000 sessions | 87.7 ms | 97.1 ms | 97.1 ms |
+  | Capture behind it, n=200 | 73.8 ms | 82.6 ms | 84.3 ms |
+  | Thread plan, 60,000 sessions | 307.8 ms | 313.7 ms | 313.7 ms |
+  | Capture behind it, n=200 | 305.8 ms | 391.7 ms | 394.7 ms |
+  | Done-job prune batch, 5,000 rows | 5.2 ms | | |
+  | Capture transaction, idle writer | 0.5 ms | 1.2 ms | 2.7 ms |
+
+  About 5 µs per session; the 250 ms bound is crossed near 45,000–50,000 sessions. If a database
+  approaches about 30,000 sessions, the proposed fix is a diff-based apply that writes only changed
+  threads and members (no TEMP tables). Other background writers were not measured (sized per
+  unit or batch). Owner: maintainer. Status: open, met at current scale.
+- **Low-disk degrade target (A166).** Spec-silent stopping point; **resolved** by ruling
+  2026-12-07: while low on disk the sweep degrades the oldest screenshots, text kept, until free
+  space reaches `storage.min_free_gb` + 1 GiB, then stops (`03 §8` row amended). Recorded here as
+  decided.
+- **"Capture never waits" in `03 §7e` and `§8c` (A166).** A166 amended only `§5` and `§7h.7`;
+  **resolved** by ruling 2026-12-07: both now carry the bounded-wait wording.
+- **#156 PDB identity not checked on a real release exe.** Panic records and a startup line log
+  the exe's PDB GUID+age read from its CodeView record; the unit test runs on a dev test binary.
+  Comparing the id logged by a `strip = true` release exe with `llvm-pdbutil dump --summary` of the
+  published PDB is the open check. Owner: agent (native check). Status: open.
+
+### Confirm items (maintainer)
+
+These readings are implemented and await a yes/no; each is named in the PR description.
+
+- A160 banner copy: `**Partial coverage:** {causes}.` naming the loss that occurred.
+- A165: `03 §8` says `capture.uia_text_enabled` is read at startup (spec corrected to the code).
+- #168: block reason held only while a Telegram send is in flight.
+- A157: catch-up cap off-by-one (7 daily / 4 weekly most recent windows up to the cursor,
+  DST-rounded).
+- A164: a terminal title with no ` - ` is read whole as the directory.
+- A163/A164: a rename that named a clusterer thread replaced by the re-plan is lost.
+- A165: decay is measured from the opening time, so a level-6 opening saturates at 6.

@@ -23,6 +23,7 @@ async fn wgc_captures_a_frame_from_the_primary_monitor() {
         event_min_interval_ms: 1000,
         event_idle_threshold_ms: 5000,
         event_fallback_interval_ms: 30_000,
+        stall_rebuild_secs: 0,
     };
 
     // No marks in this smoke test — drop the demand sender so the channel stays closed.

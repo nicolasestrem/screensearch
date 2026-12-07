@@ -166,7 +166,24 @@ async fn scheduler_loop(
     mut stop: watch::Receiver<bool>,
 ) {
     let mut state = TickState::with_graph_ready(graph_ready);
+    // The once-per-version rules rebuild (`03 §7h.6`) runs before the first tick, while the
+    // worker pool's graph claim gate is still closed, so no graph job runs during the delete.
+    // On failure the gate stays closed and the next interval retries.
+    let mut rules_current = false;
     loop {
+        if !rules_current {
+            match crate::graph_rebuild::ensure_rules_version(context.store.as_ref()).await {
+                Ok(()) => rules_current = true,
+                Err(error) => {
+                    state.set_graph_ready(false);
+                    tracing::warn!(error = %error, "graph rules rebuild failed; graph work waits");
+                    if wait_or_stop(&mut stop, TICK).await {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        }
         tick(
             context.store.as_ref(),
             &context.throttle_level,

@@ -69,7 +69,12 @@ pub struct CapturedFrame { pub monitor_index: u32, pub width: u32, pub height: u
     fn monitors(&self) -> Vec<MonitorInfo>;
     /// Yields the next *changed* frame (diff-gated) or None on shutdown.
     async fn next_frame(&mut self) -> Result<Option<CapturedFrame>>;
+    /// 2026-12 (A158/A159): reports each cycle's per-monitor outcome or gate skip, topology
+    /// changes and a confirmed stall (`§7k` trigger 4), to the kernel. Default no-op.
+    fn set_cycle_observer(&mut self, _observer: Arc<dyn CaptureCycleObserver>) {}
 }
+// `CaptureSource` reports each cycle's per-monitor outcome (`stored|unchanged|no_frame|error`) or
+// gate skip to the kernel (`§7k`, `§9`).
 // 0.3.0: `capture_now` (§7b) is NOT a method on this trait. It is a per-request flag handed to the
 // **capture worker** that drives `next_frame()`, telling it to emit exactly one frame *past* the diff
 // gate — a demanded frame (mark-this-moment) must never be dropped as "unchanged" (D8). The diff gate
@@ -205,6 +210,10 @@ file is confirmed to open — a clean start instead of a rebuild is the maintain
 never automatic (0.4.5 D3). The shipped app never migrates history; the 0.2.x–0.4.2 forward-only
 chain is history, not the rule (0.4.5 D2).
 
+**Connections.** One writer connection behind the store mutex and one reader connection (`PRAGMA query_only=ON`, same pragmas, sqlite-vec registered) behind its own mutex. Read-only Store methods (search, history/report pages, coverage, stats, health snapshot) use the reader; writes and read-your-write reads use the writer. No read transaction is held across an await. The capture path's frame insert, OCR insert and `embed_text` enqueue commit in one writer transaction.
+
+**Bounded background writes.** A writer transaction opened by background work (graph extraction, backfill, clustering and normalization; the insight pass; session vectors; retention and done-job pruning) commits in chunks whose hold time stays within `BACKGROUND_WRITE_HOLD_MS = 250` (a named store constant), releasing the writer between chunks. A plan that must appear atomically to readers (a thread plan) is staged and switched in one short final transaction. Capture's transaction is never chunked.
+
 ```sql
 -- frames: one row per stored (changed) capture
 CREATE TABLE frames (
@@ -213,7 +222,7 @@ CREATE TABLE frames (
   monitor_index INTEGER NOT NULL,
   width         INTEGER NOT NULL,
   height        INTEGER NOT NULL,
-  image_path    TEXT    NOT NULL,          -- relative path to JPEG on disk
+  image_path    TEXT    NOT NULL,          -- relative path to the lossless WebP on disk
   content_hash  TEXT    NOT NULL,
   app_hint      TEXT, window_title TEXT, browser_url TEXT,  -- context (nullable)
   activity_type TEXT,                       -- filled by vision (nullable)
@@ -379,7 +388,7 @@ CREATE INDEX idx_artifacts_frame ON session_artifacts(frame_id);
 -- durable job queue (the heart of enrich-deferred) — see §5
 CREATE TABLE jobs (
   id           INTEGER PRIMARY KEY,
-  kind         TEXT NOT NULL,               -- 'embed_text' | 'vision_tag' | 'graph_extract' | 'graph_normalize' | 'graph_cluster' | 'graph_backfill' | 'session_embed' | 'insight_generate' (0.3.0 PR4 removed 'embed_image'; the eight values are exactly the `JobKind` variants, crates/traits/src/jobs.rs). No CHECK — matches schema.rs; a value CHECK is optional hardening tracked in 07 #82.
+  kind         TEXT NOT NULL,               -- 'embed_text' | 'vision_tag' | 'graph_extract' | 'graph_normalize' | 'graph_cluster' | 'graph_backfill' | 'session_embed' | 'insight_generate' | 'session_summarize' (0.3.0 PR4 removed 'embed_image'; the nine values are exactly the `JobKind` variants, crates/traits/src/jobs.rs). No CHECK — matches schema.rs; a value CHECK is optional hardening tracked in 07 #82.
   frame_id     INTEGER REFERENCES frames(id) ON DELETE CASCADE,
   state        TEXT NOT NULL DEFAULT 'pending', -- pending|running|done|failed|dead
   priority     INTEGER NOT NULL DEFAULT 0,  -- higher first
@@ -576,12 +585,14 @@ by the baseline rule (0.4.5 D2): v14 is created whole, and this step survives on
 ## 5. Job queue & worker model (the core change)
 
 **Producers**
-- After `insert_ocr` succeeds → enqueue `embed_text` (priority normal).
+- After `insert_ocr` succeeds → enqueue `embed_text` at `PRIO_EMBED_TEXT`.
   *(0.3.0 PR4 removed the `embed_image` producer with the image-embedding lane — §4.)*
 - `vision_tag` is **never auto-enqueued per frame.** It is enqueued only by:
   1. **On-demand** — a UI command for a frame or a time range.
   2. **Timer** — a scheduler enqueues up to *N* untagged frames every *interval*.
   3. **Idle** — when the OS reports user-idle ≥ threshold.
+- **Priority ladder (amended 2026-12, `06` #161).** Job priorities are named kernel constants, never settings: `PRIO_EMBED_TEXT = 20` > `PRIO_VISION_ONDEMAND = 10` (single frame and range) > `0` (timer/idle `vision_tag`, every `graph_*`, `session_embed`, `insight_generate`, `session_summarize`). A fresh frame becomes searchable before any vision backlog, including an explicit range request, is serviced. Equal priorities claim in `id` order, except `session_summarize`, which is claimed only in a second step when no other kind is claimable (`§7e`; amended 2026-12-07, maintainer ruling).
+- **Default budget.** Idle drain is on by default (`enrich.vision_idle_enabled = true`) and a timer/idle tick enqueues up to `enrich.vision_batch_size = 200` frames. Idle is still one of the three triggers above, so vision is never enqueued per frame (no real-time vision).
 
 **Workers**
 - A bounded worker pool (`kernel`) loops: `claim_jobs(kinds, batch, now)` →
@@ -592,6 +603,14 @@ by the baseline rule (0.4.5 D2): v14 is created whole, and this step survives on
 - **Retry/backoff:** on failure `attempts++`; if `attempts < max_attempts` set
   `not_before = now + backoff(attempts)`, else `state='dead'` (dead-letter; surfaced in
   diagnostics, never silently dropped).
+- **Done-job pruning.** The hourly sweep deletes `state='done'` jobs with `updated_at` older than
+  `jobs.done_retention_days`, ≤ 5000 rows per transaction, pausing between transactions so a
+  capture write is never queued behind the whole backlog. Never `pending|running|failed|dead`.
+  Exempt **every** `graph_extract` row (the `§7h.6` checkpoint: the backfill cursor is
+  `MAX(frame_id)` over those rows and the cluster marker compares their `done` count) until that
+  cursor and that count move to dedicated internal KV rows; until then those rows stay unbounded,
+  about one per captured frame (reliability arc 2, recorded in `06`/`07`). `JobStats.done` then
+  means "done within retention, plus every done `graph_extract` row".
 - **Resource control:** worker concurrency, enabled job kinds, and the vision trigger mode are all
   settings (§8). Embedding workers may run on a background trigger; vision workers honor the
   on-demand/timer/idle mode strictly.
@@ -600,8 +619,7 @@ by the baseline rule (0.4.5 D2): v14 is created whole, and this step survives on
   claim-kind gate drops `vision_tag` from the claimable set (heavy enrichment
   pauses; 0.3.0 PR4 removed `embed_image`); at level 2 (Sustained) an in-flight gate additionally floors concurrent `embed_text` to
   `throttle.embed_text_floor` (≥1), **and the resident inference model is released** (see below).
-  **Capture / OCR / storage never throttle** — they are
-  structurally outside the worker pool. Pressure is read through a `PressureProbe` seam injected by
+  **Capture / OCR / storage never throttle.** Capture, OCR and storage are outside the worker pool and never wait on a background **job**; their writes wait at most one bounded background write transaction (`BACKGROUND_WRITE_HOLD_MS`, `§4`). Pressure is read through a `PressureProbe` seam injected by
   the composition root (the kernel forbids `unsafe`, mirroring the `IdleSource` / `BackfillControl`
   seam); the Windows-native impl lives in the `sysmon` crate (CPU via `GetSystemTimes`, GPU via PDH
   `\GPU Engine(*)\Utilization Percentage` English counters, summed across engines — vendor-neutral;
@@ -630,16 +648,17 @@ by the baseline rule (0.4.5 D2): v14 is created whole, and this step survives on
   percentage rather than a bare usage number. Either reading at its enter threshold raises the
   level; **both** must fall below their exit thresholds before an exit dwell can lower it, because
   they describe the same exhausted resource.
+  **Self-load (amended 2026-12).** The CPU arm compares **external** busy% = machine busy% − the busy% of the app's own process and its `llama-server` child over the same interval (floored at 0). A GPU arm with per-process attribution does the same, and one without it is unchanged (`06` #23). The memory arms stay **whole-machine**: memory the sidecar keeps resident is real pressure on the user's machine, and relief exists to free it. The sample carries `self_cpu_pct` (and `self_private_mb`) beside the machine readings. The UI shows machine figures; the level uses external ones.
   **Level-2 relief:** pausing `vision_tag` frees nothing — the 6–8 GiB is held by the sidecar, not by
-  the workers. So on the *transition into* level 2 (edge-triggered, never per tick) the governor calls
-  a `PressureRelief` hook (`dyn` over `traits`, implemented by the `ModelSupervisor`) that unloads the
+  the workers. So on the transition into level 2, **when the memory arm is at or above its enter threshold in the sample that caused the transition**, the governor calls `PressureRelief`. Level 2 reached through CPU or GPU alone floors `embed_text` and does not unload: unloading frees memory, not compute, and level 1 has already paused `vision_tag`.
+  The hook is `dyn` over `traits`, implemented by the `ModelSupervisor`, and unloads the
   resident `llama-server` exactly like the manual Unload control: drain the request gate, kill the
   child, emit `Evicted`. **Relief outranks the backfill's keep-warm** — keep-warm exists so a drain is
   not cold-started between batches, which is not a promise to hold VRAM while the machine is out of
   memory — but **never an explicit user preload**: a model pinned by the user's own load stays
-  resident and relief logs the skip. Holding level 2 does not retry; a new escalation (a full exit
-  dwell and a fresh enter dwell) is the only way to ask again, so a long starvation window cannot
-  become a kill/reload loop.
+  resident and relief logs the skip.
+  **Memory escalation while at level 2.** The governor tracks, per level-2 episode (entry into level 2 until the level leaves 2), whether relief has fired. While level 2 holds without relief, the first sample in which the memory arm reaches its enter threshold calls `PressureRelief` once. This covers level 2 entered through CPU or GPU while memory was cool and memory then rising: `observe` makes no new transition there, and memory pressure itself blocks the exit dwell, so without this trigger the model would stay resident. Holding level 2 still never retries: at most one relief per episode, whichever trigger fires it.
+  **Cooldown.** After a relief that released a model, by either trigger, `vision_tag` and `session_summarize` (A162; it uses the same sidecar) stay unclaimable for `RELIEF_COOLDOWN_MS = 600_000` (a named constant) even if the level falls to 0, so a self-inflicted load→relief→reload cycle cannot repeat faster than the cooldown. The cooldown gates only these background claims: a relief is never delayed by it, and user-initiated Ask and report generation are not blocked by it. A pinned model still outranks relief.
   A pure `ThrottleMachine` (clock-injected, no Win32) applies hysteresis
   (`*_exit_pct` < `*_enter_pct`) and dwell timers, stepping one level per dwell; a kernel governor
   loop samples the probe each `throttle.sample_interval_ms`, publishes the level into a shared
@@ -666,6 +685,11 @@ by the baseline rule (0.4.5 D2): v14 is created whole, and this step survives on
 ## 6. Inference sidecar — protocol & lifecycle (hard requirements)
 
 **Process:** one `llama-server` child, OpenAI-compatible HTTP on `127.0.0.1:<ephemeral>`.
+**Prompt cache (amended 2026-12-07, U7).** The vision lane launches with `--cache-ram 0` when the
+binary's `--help` lists `--cache-ram`: every vision request is an independent screenshot, so the
+host-RAM prompt cache is never reused, and with llama.cpp's default (8192 MiB) the process grew about
+165 MB per request until `sidecar.recycle_rss_mb` cut it (measured on build 12629). The answer lane
+keeps the default. The recycle valve stays as the backstop.
 **Model-agnostic, tiered:** the `ModelSupervisor` is given a `ModelSpec { lane, tier, gguf_path,
 mmproj_path?, ngl }` and starts the server for it. Switching lane/tier that needs a different model
 stops and restarts with the new GGUF (vision needs `--mmproj`; answer does not).
@@ -681,8 +705,9 @@ stops and restarts with the new GGUF (vision needs `--mmproj`; answer does not).
 3. **Lazy spawn + idle evict.** Spawn on first request needing a model; stop after
    `sidecar.idle_ttl_secs` of no requests (frees GPU/RAM — the footprint control). While the idle
    backfill is draining, eviction is suppressed (keep-warm) — **except under level-2 memory relief**
-   (§5), which releases the model regardless: relief outranks keep-warm, because a keep-warm drain
-   must not hold the machine's memory hostage. An explicit user preload (`pinned`) is the one thing
+   (§5; fired by the memory arm only, amended 2026-12, `06` #161), which releases the model
+   regardless: relief outranks keep-warm, because a keep-warm drain must not hold the machine's
+   memory hostage. Level 2 reached through CPU or GPU alone does not release it. An explicit user preload (`pinned`) is the one thing
    that outranks relief; it is reported as a skipped release, never a silent unload.
 4. **Health + restart.** Poll `/health`; on hang/crash, restart and requeue the in-flight job.
    **Diagnostics (amended 2026-12-06, `06` #155).** Every exit the supervisor observes is logged
@@ -745,11 +770,15 @@ nudge, badge, or score** is produced (D10/D11). `model_download` (payload `Model
 per-lane GGUF progress) and `setup_changed` (2026-10-20; payload the whole `SetupStatus`
 snapshot, `§7g`) drive the download/setup progress UI.
 
-**`ThrottleStatus` shape** (0.2.1, smart enrichment throttle; memory fields added 2026-11-09):
+**`ThrottleStatus` shape** (0.2.1, smart enrichment throttle; memory fields added 2026-11-09;
+self-load fields added 2026-12, `06` #161):
 `{ enabled: bool, level: u8 (0=Normal / 1=High / 2=Sustained), sample: Option<PressureSample>,
 gpu_monitored: bool, mem_monitored: bool }`, where `PressureSample = { cpu_pct: f32,
 gpu_pct: Option<f32>, gpu_monitored: bool, mem_used_pct: f32, commit_pct: f32, avail_phys_mb: u64,
-commit_charge_mb: u64, commit_limit_mb: u64, mem_monitored: bool, sampled_at: i64 }`.
+commit_charge_mb: u64, commit_limit_mb: u64, mem_monitored: bool, self_cpu_pct: Option<f32>,
+self_private_mb: u64, sampled_at: i64 }`. `self_cpu_pct` is the app's own busy % (app process plus
+its current `llama-server` child) on the machine scale, `None` when not measured that sample (the
+CPU arm then uses the machine figure, §5).
 `gpu_monitored=false` (and `gpu_pct=None`) is the truthful "GPU not monitored" state — the throttle
 then runs on the remaining arms. `mem_monitored=false` is the same honest state for the memory arm:
 the percentages read `0.0` and the UI says "not monitored" rather than printing 0 %. Both flags
@@ -877,7 +906,7 @@ loopback-only. Record any manual test-machine firewall action separately; missin
 is a blocked acceptance gate, never a substituted loopback success.
 
 **Endpoints (v1):**
-- `GET /v1/health` — version, uptime, capture state.
+- `GET /v1/health` — liveness plus an observed-health snapshot (`HealthStatus`, `§7f.6`). Additive: `version`, `uptime_secs`, `capturing` keep name, type and meaning (`capturing` = a controller handle exists; intent, never proof of stored frames). Cheap: the handler reads process memory only — live capture counters and the last heartbeat snapshot (`§9`) — never the store connection, the frames directory, capture or inference. `snapshot_at` dates the snapshot; one older than 180 s means the heartbeat itself stalled.
 - `GET /v1/search?q=&from=&to=&limit=&include_chrome=` — hybrid search, content-text default, same
   semantics as the UI.
 - `POST /v1/ask` — grounded answer, **SSE stream**, cited frame ids. Reuses the ask pipeline; the API
@@ -989,6 +1018,14 @@ interaction between close-to-tray and single instance (second launch behaves as 
 stopped, and the sidecar terminated via the **Job-Object lifecycle (`§6`)** — quit must never orphan
 `llama-server`.
 
+**Session end.** When Windows ends the session (sign-out, restart, power-off) or the Restart
+Manager asks the app to close (`ENDSESSION_CLOSEAPP`), the app treats the confirmed end
+(`WM_ENDSESSION` with a true `wParam`) as a quit: it runs the same graceful shutdown under a
+bounded budget of `SESSION_END_BUDGET_MS = 4000`, flushes the log, and clears the run marker only
+if the shutdown completed. `WM_QUERYENDSESSION` is always answered "yes" and starts nothing. If
+the budget runs out, the marker stays and the next start reports the previous run as unclean
+(`§9`). The app registers a shutdown block reason only while a Telegram send is in flight.
+
 **No new chords.** 0.3.2 registers no new global hotkeys; the tray is pointer/menu-keyboard only.
 The `overlay.hotkey`/`marks.hotkey` cross-chord conflict check (gap `07` #100) is a **Settings-side
 inline warning** (PR5, `UI_REFERENCE §3`), not a registration-layer change.
@@ -1018,7 +1055,7 @@ the unfrozen tail plus a **one-shot, resumable, throttle-aware historical pass**
 frames. Its raw checkpoint is `sessions.backfill_done_until` (not part of typed `Settings`); one
 approximately six-hour chunk runs per tick and extends to the next global `merge_gap` before it is
 committed, so chunk boundaries cannot split a session. Any pass failure logs and degrades to no
-sessions; capture/OCR never waits on it (D10). A scheduler iteration emits the typed-null
+sessions; capture/OCR never waits on it as a background **job**; their writes wait at most one bounded background write transaction (`BACKGROUND_WRITE_HOLD_MS`, `§4`; amended 2026-12-07) (D10). A scheduler iteration emits the typed-null
 `sessions_changed` event only after a successful awaited store pass, so mounted session queries can
 refetch committed rows; failures do not fabricate a change event, and the signal has no user-facing
 notification/toast semantics (`§7`).
@@ -1091,8 +1128,8 @@ Explicitly best-effort: when markers don't match, the session simply has **no** 
 schema (`§4 text_spans`) and `TextRole` enum are **untouched**. `'transcript'` and `'note'` artifact
 kinds are reserved (D14 / future) — made concrete by the schema, not built this arc.
 
-**Lazy intelligence (D3).** Session creation is pure heuristic — zero model calls. Intelligence is
-generated **on demand**:
+**Lazy and background intelligence (D3, amended 2026-12, `06` #162).** Session creation is pure
+heuristic — zero model calls. Intelligence is generated **on demand**:
 - **Title / summary** generate on first request **from the in-app IPC path** and **cache** on the row
   (`sessions.title` / `summary`, with `summary_model` recording provenance); subsequent reads are
   served from the cache. The read-only API/MCP surface (`§7c`, D12) **never** triggers generation — it
@@ -1101,6 +1138,33 @@ generated **on demand**:
   **report engine (`§8b`)** scoped to the session's time range and frames, generated per request like
   any report (with the same honest footer reports already carry). Context stays pinned at **8192** —
   the recap uses the shipped map-reduce, not a bigger window.
+- **Background summaries.** A kernel producer enqueues `session_summarize` jobs for **frozen** sessions
+  (`sessions.frozen = 1`) whose `title`, `summary` or `summary_model` is NULL, newest `ended_at` first,
+  `SUMMARY_BATCH = 4` sessions per job and one job per producer tick. It enqueues only when all of these
+  hold: an answer provider is attached; the platform reports the user idle for at least
+  `SUMMARY_IDLE_MS = 300_000`; the enrichment throttle is at level 0 (the claim-kind gate, as for
+  `graph_*`); no `vision_tag` job is pending or running (one sidecar process serves both lanes, `§6`, so
+  summaries never interleave with a vision drain); and no relief cooldown is active (A161), so a summary
+  job cannot reload the model right after relief released it.
+- **Execution-time exclusion with vision.** The enqueue-time checks above only keep the producer quiet;
+  the worker pool's claim gate enforces the ordering when jobs run: a `session_summarize` job is
+  claimed only in a second claim step, under the pool's claim lock, when no other kind is claimable,
+  and only that step reads the pending/running `vision_tag` count (amended 2026-12-07, maintainer
+  ruling), because workers claim independently and `vision_scheduler`
+  (timer, idle) and on-demand requests enqueue `vision_tag` at any time. A `session_summarize` job is
+  claimable only while no `vision_tag` job is pending or running. A `vision_tag` job is not claimable
+  while a `session_summarize` job is running; it waits for that one job (bounded: `SUMMARY_BATCH`
+  sessions, each bounded by the generator's token cap and retry), and then claims before any further
+  summary. So vision arriving after a summary was enqueued, or while one runs, costs at most one model
+  swap after the summary, never an interleaving. At most one `session_summarize` runs at a time. The job
+  calls the same generator as the in-app path, with the same validation, single retry and
+  `summary_model` provenance. A session that fails terminally is skipped for the rest of the process run
+  (a kernel-local set, no schema). Unfrozen sessions are summarized only on request, because their
+  boundaries can still change. Session creation still makes zero model calls.
+- The read-only API/MCP rule is unchanged: a GET never generates. It now more often returns a cached
+  value.
+- Background summaries are silent (D11): no notification, badge or event beyond the existing
+  `sessions_changed`.
 
 **Non-shaming (D11).** Session surfaces are truthful, on-demand, and neutral: **no** session
 notifications, **no** "you spent N hours in X" nudges, **no** streaks or scores. `confidence` is
@@ -1155,7 +1219,7 @@ Return request window; observation time; current capture-enabled state (explicit
 
 Minimal known-interruption support is a **process-local bounded record**, not a new journal: record capture start/stop and worker errors already observed by the controller, with reason enum and observed timestamp. Keep up to 1000 transitions; return at most 100 intersecting intervals, `truncated`, observation start and unavailable-before boundary. An open pause has null end. On restart, previous-process intervals are explicitly unavailable; do not infer sleep, lock, privacy exclusion or crash durations from missing frame timestamps. A lost/overflowed observation is unknown, never silently complete. No OCR, titles or paths in transition records. Retention settings are policies, not proof of successful purge at a specific time.
 
-Empty window means **no recorded frames in this query**, not “nothing happened.” Even enabled capture plus no frames cannot prove inactivity: diff gating, errors and privacy gates exist. No work-duration/activity scoring, no fabricated percentage of a person's day. Storage failures are errors, not NO_DATA. Keep `/health` compatible and cheap; coverage is a separate read.
+Empty window means **no recorded frames in this query**, not “nothing happened.” Even enabled capture plus no frames cannot prove inactivity: diff gating, errors and privacy gates exist. This bars *reporting* inferred inactivity, not *recovery*. The capture supervisor (`§7k`) may rebuild a source on positive evidence of a dead source; a rebuild records an observed `worker_error` at detection time, closed by the next observed start, never backdated to the last stored frame. No work-duration/activity scoring, no fabricated percentage of a person's day. Storage failures are errors, not NO_DATA. Keep `/health` compatible and cheap; coverage is a separate read.
 
 ### 7f.3 Genuine read-only credential
 
@@ -1186,7 +1250,7 @@ Supported first client artifacts: Windows x86_64, Linux x86_64, macOS arm64. Pub
 
 ### 7f.5 Saved reports, not remote generation
 
-`GET /v1/reports?from=&to=&phase=&outcome=&limit=&cursor=` lists runs overlapping `[from,to)` (`window_start < to AND window_end > from`), newest `created_at DESC,run_id DESC`. Initial time bounds required; defaults/limits/errors match frame listing. Cursor freezes window/filter/order/high-water tuple. Phase/outcome are current observations; filtered pagination is not a status-update feed and may change during execution. Clients re-list a window to discover transitions.
+`GET /v1/reports?from=&to=&phase=&outcome=&limit=&cursor=` lists runs overlapping `[from,to)` (`window_start < to AND window_end > from`), newest `created_at DESC,run_id DESC`. Initial time bounds required; defaults/limits/errors match frame listing. Cursor freezes window/filter/order/high-water tuple. Phase/outcome are current observations; filtered pagination is not a status-update feed and may change during execution. Clients re-list a window to discover transitions. A scheduled base run's FAILED outcome is not terminal while a `§8c` automatic retry is pending: it can return to queued/null and finish with another outcome. Retry state is not projected.
 
 `GET /v1/reports/{run_id}` returns a public projection, not serialized `ReportRun` internals:
 - run/source/revision IDs; selected dates when present; UTC window/timezone/local date; created/updated times; phase/outcome; allowlisted error code;
@@ -1262,6 +1326,13 @@ arrays. Responses must not replace missing values with empty strings or fabricat
   advances unavailable_before. Truncated is true if the requested interval includes unavailable
   observations or if intersecting intervals exceed the response cap. Earlier process history,
   missing observations and overflow are unknown; a current enabled intent does not erase them.
+- `HealthStatus { version: String, uptime_secs: u64, capturing: bool, observed_at: i64, snapshot_at: Option<i64>, capture: CaptureHealth, queue: Vec<QueueDepth>, dead_jobs: u64, last_report: Option<ReportHealth>, disk: DiskHealth }`.
+- `CaptureHealth { state: CaptureHealthState, last_frame_at: Option<i64>, last_cycle_at: Option<i64>, window: CaptureWindowCounts, rebuilds_total: u64 }`. `CaptureHealthState` serializes `off|starting|running|recovering|error`: `off` no intent; `starting` handle, no cycle answered yet; `running` handle and the source answered a cycle within max(60 s, 2 × the effective capture interval), where the effective interval is the one that bounds the gap between cycles in the active mode: `capture.interval_ms` in timer mode, `capture.event_fallback_interval_ms` in event-driven mode (the timer interval does not pace event mode); `recovering` supervisor backoff (`§7k`); `error` intent on and neither running nor recovering. No state asserts frames were stored.
+- `CaptureWindowCounts { window_secs: u32, grabbed: u64, stored: u64, skipped: Vec<SkipCount> }`; `SkipCount { reason: CaptureSkipReason, count: u64 }`. `CaptureSkipReason` serializes `locked|own_window|excluded_app|unchanged|no_frame|capture_error|process_error|ocr_timeout|low_disk`. Closed; every member listed, zeros present. Counts cover the last complete heartbeat window, are process-local and reset at restart.
+- `QueueDepth { kind: JobKind, pending: u64, running: u64, dead: u64 }`: one entry per `JobKind`, registry order.
+- `ReportHealth { run_id, kind, phase, outcome, error_code, updated_at }`: newest run by `updated_at`; same projection and allowlist as `ReportSummary` (`§7f.5`).
+- `DiskHealth { data_free_bytes: Option<u64>, db_bytes: Option<u64>, frames_bytes: Option<u64>, frames_measured_at: Option<i64> }`: free bytes on the app-data volume; frames bytes from the last storage sweep, never walked per request; null = not measured, never 0.
+No path, app name, title or text in any health field.
 - `ReportPageRequest`: initial `{from, to, phase?, outcome?, limit?}` or `{cursor, limit?}`.
   Phase values are `queued|running|blocked|finished`; outcomes `OK|PARTIAL|NO_DATA|BLOCKED|FAILED`.
   Unknown enum values are JSON 400, not ignored. No inference from absent/null outcomes. The same
@@ -1282,7 +1353,8 @@ arrays. Responses must not replace missing values with empty strings or fabricat
   null. `ReportDetail` contains all ReportSummary fields plus `result: Option<SavedReport>`.
   The §8c SavedReport fields are the complete public saved-result shape: markdown, model,
   frame_ids, session_ids, cited_frame_ids, frames_sampled, frames_summarized, periods_total,
-  periods_covered, passes, truncated. Preserve immutable saved values, full distinct summarized
+  periods_covered, passes, truncated. PARTIAL and `truncated` follow the `§8c` Coverage outcome;
+  stored values are never recomputed. Preserve immutable saved values, full distinct summarized
   IDs and generation-time session provenance. **Resolved visibility rule (§7f.10, Nico GO):**
   `result` is `Some` for any valid persisted `SavedReport` regardless of the run's current
   delivery/run phase — expose immutable saved output immediately whenever it exists, including
@@ -1563,6 +1635,32 @@ useful with the model lane disabled.
 Dedup identity is `UNIQUE(kind, normalized_key)` where `normalized_key` is lowercase, trimmed and
 path/URL-normalized; aliases are unique per `(entity_id, alias)`.
 
+**Rule table (amended 2026-12, `06` #164).** The P5 rule table, previously recorded only in the
+P5 kickoff and `05`, is tracked here; the values are constants of `crates/graph`
+(`extraction::confidence`), pinned by a unit test:
+
+| Source | Rule | Kind | Confidence |
+|---|---|---|---|
+| browser URL | scheme plus host | `domain` | 0.95 |
+| browser URL | host only, no scheme | `domain` | 0.90 |
+| browser URL | path ending in a document extension | `document` | 0.85 |
+| browser URL | path of the form `/pull/<n>`, `/issues/<n>`, `/merge_requests/<n>` | `ref` | 0.95 |
+| any text | repository identity `<host>/<owner>/<repo>` | `repo` | 0.95 |
+| any text | absolute Windows path with a drive letter and an extension, except (b) | `file` | 0.95 |
+| window title | document name ending in a document extension | `document` | 0.90 |
+| IDE title | leading file segment (`file - workspace - editor`) | `file` | 0.90 |
+| IDE title | workspace segment | `repo` | 0.80 |
+| terminal cwd or prompt | absolute directory path, read as in (c) | `repo` | 0.80 |
+| any text | `ABC-123` style ticket key, except (a) | `ref` | 0.85 |
+| any text | `#123` with an adjacent issue/PR/ticket word, see (d) | `ref` | 0.60 |
+| any text | bare `#123` | `ref` | 0.60 |
+
+The rule table's exclusion lists are closed constants of `crates/graph`:
+(a) the `ABC-123` rule rejects the prefixes `NON_TICKET_PREFIXES = {UTF, UCS, SHA, MD, GMT, UTC, GPT, ISO, RFC}`;
+(b) the absolute-path `file` rule rejects `NON_ARTIFACT_EXTENSIONS = {exe, dll, sys, msi, lnk}`, because an executable is an application, not a work artifact;
+(c) the terminal working-directory rule takes the whole path span (the title segment before ` - <shell>`, `PS <path>>` up to `>`, `cwd: <path>` to end of line), never a whitespace token, so a path containing spaces is never cut short;
+(d) a text `#<n>` (qualified or bare) carries 0.60. A number with no repository scope can exist as an entity but never seeds a thread. URL `/pull/<n>` keeps 0.95.
+
 ### 7h.3 Linking rule
 
 A hit links to the session whose interval contains it: the hit's timestamp falls inside
@@ -1594,6 +1692,8 @@ thread whose membership would change is **rebuilt** (rows replaced), never hand-
 `first_seen_at` and `last_seen_at` derive from the member sessions. A session belongs to **at most
 one** thread (`thread_sessions.session_id` is `UNIQUE`); merge and split rewrite those rows.
 
+**Hub suppression (amended 2026-12, `06` #163).** An entity seeds cluster edges only while it is specific. Its strong document frequency `df(e)` is the number of distinct sessions in the clustering input holding a link to `e` at confidence ≥ 0.7. It must satisfy `df(e) ≤ max(HUB_DF_FLOOR, ⌊HUB_DF_SHARE × N⌋)`, where `N` is the number of input sessions with at least one strong link. `HUB_DF_FLOOR = 10` and `HUB_DF_SHARE = 0.5` are named constants of the clusterer, like 0.7, 7 d and 30 d (not settings, 0.4.5 D6). A hub keeps its entity row and its `session_entities` links: it still renders on sessions and still resolves in Ask (`§7i.1`). It does not join sessions, name a thread or enter a `cluster_key`. `df` is computed from the same input as the edges, so clustering stays deterministic for a given input and override set. An entity that becomes or stops being a hub between runs changes membership, and the affected threads are rebuilt (paragraph 2). Override-managed threads are unaffected (`§7h.5`).
+
 ### 7h.5 Override precedence
 
 `thread_overrides` rows (`rename` / `merge` / `split`) are applied **after** clustering and **always
@@ -1619,15 +1719,44 @@ Backfill is **one resumable job over the full history**, with progress on the ex
 status surfaces (`§7g`). It is safe to interrupt at any point: each committed chunk leaves a
 consistent graph, and a re-run continues from the checkpoint without duplicating rows.
 
+**Rules-versioned rebuild (amended 2026-12-07, `06` #164 U9.c, maintainer ruling).** The extraction
+rule table (`§7h.2`) carries a version, `GRAPH_RULES_VERSION` (a named constant of `crates/graph`;
+2 since the 2026-12 amendment). The stored graph's version is the internal KV row
+`graph.rules_version` (`§8` internal markers; a missing row means 1). When the constant is above the
+stored value, the kernel rebuilds once, before any graph job is claimed, in **one** transaction:
+
+- **It deletes** what the extractor derives: every `session_entities` link (links are written only by
+  extraction and the ownership reconcile, never by the LLM pass), every `entity_aliases` row with
+  `source='heuristic'`, every `entities` row with `source='heuristic'` that no remaining alias names,
+  and every `graph_extract` job row in any state (the backfill cursor is their `MAX(frame_id)`, so
+  this resets it).
+- **It keeps** model-written rows (`entities.source='llm'`, aliases with `source='llm'` or `'user'`,
+  and the heuristic entities those aliases name, with their identity and row confidence unchanged),
+  and **every** `threads`, `thread_sessions` and `thread_overrides` row.
+- It records the old cursor as `graph.rebuild_target_frame_id` and writes the new version.
+
+The resumable backfill above then re-extracts history from the start under the current rules. A
+restart part-way resumes from the queue; the version is already current, so nothing is deleted twice.
+**Clustering is paused** while `graph.rebuild_target_frame_id` exists and extraction has not reached
+it (work still pending, or the cursor below the target while frames remain above it): a
+`graph_cluster` job that runs meanwhile plans nothing and records no progress. Thread ids therefore
+change once, at the first pass over the re-extracted graph, by the normal rebuild rule (`§7h.4`
+paragraph 2): override-managed threads (merge/split, `§7h.5`) keep their membership and ids;
+clusterer-managed threads whose `cluster_key` changes are replaced, and a rename row naming such a
+thread is lost with it, exactly as on any membership change. After that first pass the graph-derived
+insight kinds (`thread_activity`, `open_loop`, `recurrence`, `resumption`) are marked stale
+(`§7j.5`) and the target row is deleted, in one transaction. No schema change: both rows are KV.
+
 ### 7h.7 Job kinds (0.4.5 D11)
 
 Four job kinds — `graph_extract` (heuristic extraction + linking), `graph_normalize` (the LLM alias
 pass), `graph_cluster` (threads + overrides), `graph_backfill` (the resumable historical pass) — all
 **on demand or on idle**, all under the existing scheduler and pressure throttle (`§5`). **None runs
-on the capture hot path:** capture, OCR and storage never wait on a graph job, and a throttled graph
+on the capture hot path:** capture, OCR and storage are outside the worker pool and never wait on a background **job**; their writes wait at most one bounded background write transaction (`BACKGROUND_WRITE_HOLD_MS`, `§4`). A throttled graph
 job degrades to "the graph is behind", never to a capture stall. Failure logs and degrades; it never
 blocks capture, search or Ask. The job-kind registry gains these four values in **one** edit (P5
-owns it; P6's `session_embed` and P8's `insight_generate` are added beside them).
+owns it; P6's `session_embed` and P8's `insight_generate` are added beside them, and the 2026-12
+background `session_summarize` (`§7e`, `06` #162) beside `session_embed`).
 
 ## 7i. Ask v2 contract (0.4.5)
 
@@ -1730,6 +1859,10 @@ throttle (`§5`): never on the capture hot path, never blocking capture, search 
 logs and degrades silently — a missing insight is not a UI error state, and stale insights are
 regenerated rather than repaired in place.
 
+The idle trigger enqueues one pass per idle episode, plus one refresh if graph or session-vector
+enrichment was still catching up at that pass and has since drained; a new episode starts when input
+resumes (amended 2026-12, `06` #154).
+
 ### 7j.4 Never notifies (0.4.5 D13)
 
 Insights are **pull-based**. Nothing in this contract notifies, badges, counts streaks, scores or
@@ -1749,9 +1882,19 @@ additive and is never the source of a claim.
 reader; the replaced evidence rows disappear with the old row. Windows are unix ms and half-open,
 `[window_start, window_end)`, matching `§7i`.
 
+## 7k. Capture supervision (proposed 2026-12)
+
+While capture intent is on, the kernel rebuilds the source (drop, re-enumerate, recreate) on: (1) loop exit `SourceShutdown`; (2) loop-task panic — the handle is cleared first, so `is_capturing()` never reports a dead task; (3) topology change — `WM_DISPLAYCHANGE` received by a hidden, never-shown **top-level** window (`WS_POPUP`, not a message-only `HWND_MESSAGE` window, which does not receive broadcasts; Windows sends `WM_DISPLAYCHANGE` only to top-level windows) owned by `crates/capture` on its own message-pump thread, debounced 2 s, or `GraphicsCaptureItem.Closed` on any captured monitor. `Closed` alone misses a display that is added while every captured monitor keeps working; a resolution or scale change also raises `WM_DISPLAYCHANGE` and causes one debounced rebuild; (4) stall — stall evidence: for `capture.stall_rebuild_secs` every cycle returned `no_frame` on every captured monitor while the session was unlocked, last keyboard/mouse input < 60 s old, and no privacy gate skipped the cycle. `unchanged`, `locked`, `own_window` and `excluded_app` cycles never count toward a stall. Because a healthy static screen also reads `no_frame` (the WGC frame pool stays empty while nothing changes), evidence alone never rebuilds: the source first runs a liveness probe on its next cycle that reads every captured monitor (still unlocked and active, no own-window skip, no `capture_now` demand) — it recreates the frame pool (the `capture_now` pool-recreate call) on each monitor whose pool is empty and waits a bounded time (10 polls 50 ms apart) for a frame, diff gate unchanged. A probe that yields a frame (`stored` or `unchanged` on any monitor) resets the evidence, is not a rebuild (not counted in `rebuilds_total`) and logs one fixed `info` line; only a probe that also yields no frame (`no_frame` or `error` on every monitor) rebuilds the source. A stall on a source that never delivered a frame since it was built counts as a failed attempt (backoff), not a new episode. `capture.stall_rebuild_secs = 0` disables trigger 4. Failed-rebuild backoff 2 s doubling to 300 s, retried while intent is on; success resets it. During backoff `readiness.capture = error`, detail `recovering (attempt n)`; one error toast per episode, one info toast on recovery. A user stop cancels supervision immediately.
+
+Topology: with `capture.monitors` empty, the rebuild captures the new enumeration (replug resumes automatically). With an explicit selection, if any selected index is missing or the monitor count changed, do not capture: `readiness.capture = error`, detail names the change, the user re-selects (never silently capture an unchosen display). Index semantics stay positional.
+
+Own-window gate: skip only monitors the ScreenSearch window rect intersects; frames from other monitors store `app_hint`, `window_title`, `target_rect` as null. Lock and excluded-app gates still skip the whole cycle; a `capture_now` while our window is focused is still denied.
+
+`CaptureSource` reports each cycle's per-monitor outcome (`stored|unchanged|no_frame|error`) or gate skip to the kernel (`§3` trait addition).
+
 ## 8. Configuration / settings (keys in `settings`)
 
-Every key below lives in the `settings` KV table; 48 of the 49 `file-only` rows are additionally
+Every key below lives in the `settings` KV table; 56 of the 57 `file-only` rows are additionally
 read from `advanced.toml` (app data dir, next to `screensearch.db`) at startup — one `[section]` per
 key prefix (`[capture]`, `[sidecar]`, …) with the suffix as the field name. `app.tray_toast_done` is
 the exception — a settings-KV marker (Where `—`), not an `advanced.toml` key. Thresholds are settings, never hardcoded (`§3b`/`§5`, `04 §4`).
@@ -1795,23 +1938,26 @@ Obsidian folder settings (`memory.*`, owned by those sections and not counted in
 | `capture.event_typing_pause_ms` | `—` | deleted | — | Removed 0.3.0 PR2 with the typing-pause trigger. |
 | `capture.interval_ms` | `3000` | UI | Capture | Timer capture cadence. |
 | `capture.monitors` | `[]` = all | UI | Capture | Monitor selection; empty means every monitor. |
-| `capture.uia_latency_budget_ms` | `150` | file-only | advanced.toml | Clamp 20..=2000; soft per-walk budget, a 2× hard timeout guards a wedged worker. |
+| `capture.ocr_timeout_ms` | `15000` | file-only | advanced.toml | Clamp 1000..=120000. On timeout: drop the frame (skip `ocr_timeout`), `warn`, and respawn the WinRT OCR STA worker if it is still unanswered. The timeout bounds the OCR leg, also inside the UIA-first composite; the capture loop's own backstop is this plus the UIA hard timeout (2 × `capture.uia_latency_budget_ms`) plus `OCR_BACKSTOP_MARGIN_MS` (1000), so it fires only for a provider that ignores its timeout. |
+| `capture.stall_rebuild_secs` | `300` | file-only | advanced.toml | Clamp 60..=3600; `0` disables stall rebuild (triggers 1–3 stay). |
+| `capture.uia_latency_budget_ms` | `150` | file-only | advanced.toml | Clamp 20..=2000; soft per-walk budget; the 2× hard timeout bounds the capture loop's wait; the target app's UI thread is bounded only by per-call COM timeouts and in-walk checkpoints. |
 | `capture.uia_max_nodes` | `4000` | file-only | advanced.toml | Clamp 100..=20000; hard cap on nodes visited per walk, replacing the former hardcoded constant. |
 | `capture.uia_max_textpattern_calls` | `64` | file-only | advanced.toml | Clamp 1..=4096; max live `TextPattern` visible-range reads per walk, the one uncacheable cross-process cost. |
 | `capture.uia_min_text_chars` | `16` | file-only | advanced.toml | Clamp 0..=10000; below this the read is a thin yield → OCR. |
 | `capture.uia_run_on_interactive` | `—` | deleted | — | Retired 0.3.2 PR5, inert since the 0.3.0 PR2 trigger trim removed its only firing triggers (`07` #83); no live consumer. |
 | `capture.uia_suppress_during_input_ms` | `500` | file-only | advanced.toml | Clamp 0..=10000; `Timer` frames within this window of the last keyboard/mouse input skip UIA → OCR, `0` disables. The window always applies now that the `uia_run_on_interactive` bypass retired with the knob. |
-| `capture.uia_text_enabled` | `true` | file-only | advanced.toml | Default ON; OCR carries any failure/timeout/thin-yield; hot-applies per frame. |
+| `capture.uia_text_enabled` | `true` | file-only | advanced.toml | Default ON; OCR carries any failure/timeout/thin-yield; read at startup (a change needs an app restart). |
 | `capture.uia_view_control_only` | `true` | file-only | advanced.toml | Default ON; control view collapses a Chromium page's per-text-run node explosion, off = raw view, far heavier. |
 | `enrich.embed_idle_ttl_secs` | `900` | file-only | advanced.toml | Clamp 0..=86400; idle seconds before the in-process fastembed model is released, reloading on the next embed. `0` = never unload. The holder loads on first embed (or eagerly at startup so a first search is not cold) and is swept every 30 s; `dim`/model-name metadata never load the model. 0.4.5 baseline: app private 1352 MiB with the model resident vs 119 MiB with `enrich.embed_text=false` (a different configuration). An isolated real-model harness verified the holder itself — 1228 MiB loaded → 26 MiB after the sweep → 1234 MiB reloaded, identical 768-dim vector — but the whole-app footprint and reload latency remain unmeasured. The default is minutes because a cold reload costs a visible pause. |
 | `enrich.embed_text` | `true` | file-only | advanced.toml | Text-embedding lane toggle. |
 | `enrich.image_embeddings` | `—` | deleted | — | Removed 0.3.0 PR4 together with the image lane; no live consumer. |
-| `enrich.vision_batch_size` | `20` | file-only | advanced.toml | Clamp 1..=500; max still-untagged frames a timer/idle tick enqueues. |
-| `enrich.vision_idle_enabled` | `false` | file-only | advanced.toml | Idle-triggered vision enrichment. |
-| `enrich.vision_idle_secs` | `300` | file-only | advanced.toml | Idle dwell required before an idle vision tick. |
+| `enrich.vision_batch_size` | `200` | file-only | advanced.toml | Clamp 1..=500; max still-untagged frames a timer/idle tick enqueues; the idle low-water mark is ⌊batch/4⌋. |
+| `enrich.vision_idle_enabled` | `true` | file-only | advanced.toml | Idle-triggered vision drain (§5); off = timer/on-demand only. |
+| `enrich.vision_idle_secs` | `300` | file-only | advanced.toml | Clamp 60..=86400; idle dwell required before an idle vision tick. |
 | `enrich.vision_timer_enabled` | `false` | UI | Intelligence | Timer-driven vision enrichment. |
 | `enrich.vision_timer_interval_ms` | `3600000` | UI | Intelligence | Timer enrichment cadence (one hour). |
 | `enrich.worker_concurrency` | `2` | file-only | advanced.toml | Enrichment worker count. |
+| `jobs.done_retention_days` | `7` | file-only | advanced.toml | Clamp 1..=365; the hourly sweep deletes `done` jobs last updated longer ago than this (Done-job pruning, `§5`). |
 | `marks.hotkey` | `Ctrl+Alt+M` | UI | General | Mark-this-moment; same loud registration-failure handling as `overlay.hotkey` (D6 of 0.3.2). An unchanged chord is never re-registered by a settings save, and a retry after a failed registration is silent while the chord is unchanged (`07` QA2 D3). |
 | `models.answer_tier` | `default` | UI | Models | Each ∈ {`default`,`quality`}; 0.3.0 retired `beta` — a persisted `beta` selection maps to `quality` on load, logged once plus the mapping persisted, and any Beta GGUF already on disk is left alone with no cleanup logic (D3/D4 of 0.3.0). |
 | `models.vision_tier` | `default` | UI | Models | Each ∈ {`default`,`quality`}. |
@@ -1819,9 +1965,12 @@ Obsidian folder settings (`memory.*`, owned by those sections and not counted in
 | `overlay.max_results` | `8` | file-only | advanced.toml | Clamp 1..=50; top-N results in the overlay. |
 | `privacy.excluded_apps` | `["1Password","KeePass","Bitwarden"]` | UI | Privacy | Skip the frame when the foreground app matches. |
 | `privacy.pause_on_lock` | `true` | UI | Privacy | Pause capture while the session is locked. |
-| `reports.daily_top_k` | `40` | UI | Intelligence | Daily report frame cap. |
+| `reports.daily_top_k` | `40` | UI | Intelligence | Per-period sampled-frame target (one local day = one period); clamp 1..=1000; never capped by `reports.weekly_top_k` for a single-period window (`§8b`). |
+| `reports.first_token_timeout_secs` | `120` | file-only | advanced.toml | Clamp 10..=600; a report pass with no SSE piece (reasoning or content; response headers alone do not count) this long after dispatch fails and is retried once (`§8b`). Ask is unaffected. |
 | `reports.map_reduce_min_frames` | `20` | file-only | advanced.toml | Frame count above which a range uses map-reduce (`§8b`); set at the worst-case single-pass fit so frames are batched, not dropped, before the 8192 answer context overflows: ~400 tok/frame × 20 ≈ 8192. |
-| `reports.weekly_top_k` | `200` | file-only | advanced.toml | Weekly report frame cap. |
+| `reports.reply_budget` | `2048` | file-only | advanced.toml | Clamp 256..=8192; per-pass reply reservation for every report pass (`§8b`), replacing the former hardcoded `REPORT_REPLY_BUDGET`; the effective value is capped at half the answer context (`effective_reply_budget`). |
+| `reports.run_deadline_secs` | `3600` | file-only | advanced.toml | Clamp 600..=21600; a daily or weekly run not finished this long after its claim settles FAILED/`GENERATION_FAILED` with a deadline message (`§8b`). Per attempt, not persisted. |
+| `reports.weekly_top_k` | `200` | file-only | advanced.toml | Summed sampled-frame cap for windows of two or more periods; clamp 1..=2000. |
 | `resume.min_dwell_secs` | `120` | file-only | advanced.toml | Min sustained-context dwell for where-was-i (`§7b`; D9 of 0.3.0). |
 | `retrieval.default_top_k` | `8` | UI | Intelligence | Replaces the hardcoded `ASK_TOP_K`; per-request override allowed. |
 | `sessions.gap_close_secs` | `120` | UI | Intelligence | Pass-1 micro gap close, retuned by the 11-day sweep (usage review 2026-08-01 §6.7); clamp 60..=3600. |
@@ -1835,8 +1984,10 @@ Obsidian folder settings (`memory.*`, owned by those sections and not counted in
 | `sidecar.recycle_enabled` | `true` | file-only | advanced.toml | Recycle the sidecar process when committed host RAM crosses the ceiling; mitigates the upstream llama.cpp multimodal memory leak (`07` #72). |
 | `sidecar.recycle_rss_mb` | `0` = auto | file-only | advanced.toml | Auto → ceiling derived from total installed RAM, else clamp 8192..=131072 — the committed-RAM ceiling in MiB at which the sidecar is recycled. The 8 GiB floor matches the auto-ceiling minimum so an explicit value clears the vision model's ~6.8 GB warmup baseline and cannot trigger a recycle loop; 0 is recommended for most users. Resolved once at supervisor construction like `sidecar.idle_ttl_secs`, so changes apply on app restart. |
 | `storage.jpeg_quality` | `—` | deleted | — | Retired 0.3.2 PR5, provably inert since the lossless-WebP storage path (its own UI hint said it "has no effect today"); no live consumer. |
+| `storage.max_frames_gb` | `100` | file-only | advanced.toml | Clamp 0..=10000, `0` = no cap. The hourly sweep measures the frames directory once and degrades the oldest screenshots (retention path) until usage is ≤ 90 % of the cap. GiB units. That measurement is what `/v1/health` serves as `disk.frames_bytes` (`§7f.6`); `0` disables the degrading, not the measurement. |
 | `storage.max_width` | `1280` | UI | Data | Stored frame width cap; OCR runs on the full-res frame before this resize. |
-| `storage.retention_days` | `0` = keep | UI | Data | `0` keeps everything; any other value prunes older frames. |
+| `storage.min_free_gb` | `5` | file-only | advanced.toml | Clamp 1..=1000. Checked at every heartbeat. Below it, capture stores nothing (skip `low_disk`), `readiness.capture = error` "low disk space", one toast; the sweep degrades the oldest screenshots first, until free space reaches the resume threshold (`storage.min_free_gb` + 1 GiB), then stops; text and OCR rows are kept. The pass runs with the hourly sweep and every 60 s while capture is paused, in batches of per-frame transactions (amended 2026-12-07, maintainer ruling). Resumes automatically at the threshold + 1 GiB. The heartbeat reads free space before its store read, so a wedged store cannot keep capture writing; an unmeasurable reading holds the current state. |
+| `storage.retention_days` | `30` | UI | Data | Days before a screenshot is deleted and its frame degrades to text (row, raw/content text, line spans, embeddings kept; `image_purged=1`); `0` keeps screenshots. Retention never deletes rows. |
 | `text.chrome_protect_min_chars` | `48` | file-only | advanced.toml | Lines longer than this are never suppressed for repeating. |
 | `text.chrome_region_buckets` | `8` | file-only | advanced.toml | Grid resolution for `region_bucket`. |
 | `text.chrome_suppress_min_seen` | `12` | file-only | advanced.toml | Appearances before a signature is marked chrome. |
@@ -1893,7 +2044,13 @@ mutating configuration; a failed read must not silently persist a disabled prefe
 There is also an **internal marker** `app.tray_toast_done` (not part of the typed `Settings` struct;
 same pattern as `api.token`, `§7c`): set to `true` the first time the one-time close-to-tray toast is
 shown so it never repeats. It is written directly to the `settings` table and read at tray init; it
-never rides through `get_settings`/`set_settings` or the ts-rs bindings.
+never rides through `get_settings`/`set_settings` or the ts-rs bindings. The internal marker
+`uia.breaker_state` (UIA walk guard, below) follows the same pattern, as do the work-graph markers
+`graph.rules_version` (the extraction rules version the stored graph was built with; a missing row
+means 1) and `graph.rebuild_target_frame_id` (present only while a rules rebuild re-extracts
+history), both owned by `§7h.6`.
+
+**UIA walk guard (2026-12, `06` #165).** Every walk whose worker-measured wall time ≥ 1000 ms logs one unsampled `warn` with `app` (the frame's `app_hint`), `elapsed_ms`, `nodes`, `end` (`completed|error|cancelled`). Sampling stays only for sub-second over-budget walks and busy skips. Breaker escalation: the k-th opening for an app within a rolling 7 days lasts 30 min × 4^(k−1), capped at 7 days; 7 days without an opening drops one level. One walk ≥ 20 × `capture.uia_latency_budget_ms` (3 s at default) opens immediately. State persists in internal KV row `uia.breaker_state` (JSON `{app:{level,open_until_ms,last_opened_at}}`; not typed `Settings`, not ts-rs, pattern of `app.tray_toast_done`), loaded at start, written per transition; a corrupt row is dropped with `warn`. Thresholds remain named constants (`07` #92 amended).
 
 Capture honors `privacy.excluded_apps` (skip frame if foreground app matches) and
 `privacy.pause_on_lock`; the **self-exclude capture gate also covers the 0.3.0 overlay window** (D7 —
@@ -1921,6 +2078,40 @@ for that increment.
     the hardcoded `ASK_TOP_K`. The existing answer budgeter (`crates/inference`) already packs frames
     best-first, drops overflow, and cites only what the model actually read.
   - `sidecar.ctx_size` stays the existing power-user / hardware knob — **not** bumped by default.
+  - *Sampling depth.* Each active period's quota is `reports.daily_top_k`. `reports.weekly_top_k`
+    caps the summed quota only when the window has two or more periods; it never caps a
+    single-period (one local day) window. After hydration and before any model call, the engine
+    evenly thins each period's sample, keeping `MIN_FRAMES_PER_PERIOD` (3) per active period,
+    until the planned map + reduce + final passes fit `MAX_REPORT_PASSES` (64). The planned or
+    thinned sample is sampling, not truncation (`§8c` Coverage outcome). Planner and inference
+    packer reserve identical prompt costs, so every frame planned into a batch is packed.
+  - *Blank passes.* A map, reduce or final pass that returns blank answer text, or misses its
+    first-data bound, is retried once with the same input; the retry counts in `passes`. A map
+    pass still blank leaves its frames unsummarized. A reduce pass still blank carries its
+    children forward unreduced when they fit the next level; otherwise their frames are
+    unsummarized. A reduce pass never produces an empty node. A final pass still blank is
+    GENERATION_FAILED.
+  - *Reasoning.* Report passes request reasoning off where the loaded answer template honours a
+    per-request switch. Reasoning text never counts as summary text. `reports.reply_budget` is
+    the per-pass reply reservation, capped by `effective_reply_budget`. Mechanism (measured
+    2026-12-06 on llama.cpp build 12629 with the Quality answer model): the per-request switches
+    `chat_template_kwargs.enable_thinking=false`, `reasoning_effort`, `reasoning_budget` and
+    `thinking_budget_tokens` are ignored, and the model spends a 2048- or 4096-token reply
+    entirely on reasoning. What the template honours is an assistant prefill holding a closed,
+    non-empty think block. So a report pass (map, reduce or final; daily, weekly and on-demand
+    Recall) appends one assistant message `<think>` + one fixed sentence + `</think>` when, and
+    only when, the loaded model's chat template (`GET /props` `chat_template`, read once per
+    sidecar spawn) contains `<think>`. A template without `<think>`, or a failed probe, gets no
+    prefill. Ask, graph normalization and session summaries never get it. Server-wide reasoning
+    flags stay unset because Ask shares the sidecar.
+  - *Bounds.* A report pass fails when no SSE piece (reasoning or content) arrives within
+    `reports.first_token_timeout_secs` of dispatch; response headers alone do not satisfy the
+    bound, because the server sends them before it processes the prompt. The existing
+    inter-chunk idle bound applies afterwards. A daily or weekly run not finished within
+    `reports.run_deadline_secs` of its claim stops its generation (a deadline signal distinct
+    from shutdown cancellation) and settles FAILED/`GENERATION_FAILED` with a deadline message;
+    it is never requeued (amended 2026-12-07: maintainer ruling). The deadline is per attempt and is not
+    persisted. No new error code.
 - **Honest framing:** "retrieve up to N, summarize what fits" — not a guarantee that all N frames
   are read. Empty / no-evidence ranges produce honest output (no fabrication), consistent with the
   Ask no-evidence behavior.
@@ -1950,7 +2141,7 @@ Shutdown stops enqueue, sets cancellation, joins the report worker before sideca
 preserves recoverable durable state. Existing model-pass cancellation remains cooperative;
 the worker may abort awaiting work within a bounded shutdown timeout, then the supervisor kills
 the sidecar. Never claim immediate in-flight report cancellation. Capture/OCR never waits on
-the schedule. Kernel/runtime implementation chooses the bounded timeout and tests it explicitly.
+the schedule as a background **job**; their writes wait at most one bounded background write transaction (`BACKGROUND_WRITE_HOLD_MS`, `§4`; amended 2026-12-07). Kernel/runtime implementation chooses the bounded timeout and tests it explicitly.
 
 ### Typed contracts (traits; generated IPC types)
 
@@ -1973,6 +2164,7 @@ error surface; the later saved-read-only surface uses the `§7f` HTTP contract.
   frames_summarized: u32, periods_total: u32, periods_covered: u32, passes: u32,
   truncated: bool }`. Frame IDs are the full distinct actually summarized union; citation IDs
   may keep the existing 200-item display cap. Session IDs snapshot known ownership at generation.
+  `truncated` is defined by "Coverage outcome" below.
 - `ReportRun { run_id: String, source_id: String, schedule_id: Option<String>,
   revision_of: Option<String>, window_start: i64, window_end: i64, timezone: String,
   local_date: String, phase: ReportRunPhase, outcome: Option<ReportOutcome>,
@@ -2031,6 +2223,26 @@ belongs in the store module; these invariants are binding:
   prerequisite yields blocked/BLOCKED. Retry clears the failure and requeues the **same run**
   when no result exists. Saved results remain immutable: retry resumes pending/failed delivery
   without another generation. A failed vault write never discards a successful saved report.
+- **Automatic retry (scheduled base runs).** A run with `schedule_id` set and `revision_of`
+  null, of any `kind`, that settles finished/FAILED with `GENERATION_FAILED` or `STORE_ERROR`
+  is requeued automatically as the **same run**, with the same window and config snapshot (the
+  Retry transition above). This happens at most **two times after the first attempt**, no
+  sooner than **15 min** and then **2 h** after the failed attempt settled.
+  - Pending state is `ReportRun.auto_retry: Option<ReportAutoRetry { attempts: u32,
+    next_attempt_at: Option<i64> }>` in the run JSON. It is absent in legacy payloads, which
+    means no retry is pending. No SQL DDL change; the schema version is unchanged. The stored
+    UTC time survives restart.
+  - Never retried automatically: manual and explicit-range runs, revisions, BLOCKED,
+    `INVALID_CONFIG`, a run whose owning schedule is disabled when the retry falls due, and a
+    window more than the catch-up cap behind the cursor (7 daily windows, 4 weekly).
+  - Shutdown cancellation is not an attempt: the run returns to queued (restart rule below) and
+    is never persisted FAILED.
+  - A FAILED run with `next_attempt_at` set is non-terminal. It becomes terminal when attempts
+    are exhausted or the pending retry is cancelled.
+  - Manual Retry requeues immediately and clears `next_attempt_at`; `attempts` is unchanged.
+    Regenerate cancels the base run's pending automatic retry.
+  - Each automatic requeue logs at info, and exhaustion logs at warn, with run ID, attempt and
+    error code.
 - Restart changes interrupted running generation to queued, preserving identity/config/window.
   Interrupted file writes reconcile durable file/hash intent before retry; the old valid file
   is preserved. Delivery recovery never invents success from generation success.
@@ -2039,7 +2251,7 @@ belongs in the store module; these invariants are binding:
   if unchanged and owned; no automatic repeat of a confirmed Telegram delivery in the revision
   chain (enforced by the later adapter). Already-active same-run actions return BUSY.
 - Run history expires after 90 days from last terminal update. Never prune queued/running/blocked
-  runs or runs with active pending/sending/unknown/conflict delivery or failed delivery with
+  runs, FAILED runs with a pending automatic retry, or runs with active pending/sending/unknown/conflict delivery or failed delivery with
   nonnull next_attempt_at. Failed delivery without a pending retry is terminal and stays visible. Pruning does not delete
   exported notes. Ownership records `(path, source_id, run_id, last_hash)` outlive run pruning;
   they have no cascading run FK. Evidence IDs have no cascading frame/session FK.
@@ -2067,10 +2279,11 @@ It does not transfer ownership of prior notes or rewrite historical provenance.
 
 ### Local output and honest coverage
 
-OK and PARTIAL write saved content; PARTIAL prominently explains incomplete coverage. NO_DATA
-writes a factual no-data note without a model. BLOCKED/FAILED write no daily note and remain
-visible in app status. Empty evidence is only a successful inspection; sampling never implies
-exhaustive capture. Missing later evidence is disclosed, not silently treated as still available.
+**Coverage outcome.** Sampling is not loss: `frames_sampled` is the evenly spread sample the engine planned to read (`§8b`).
+OK requires all of: every sampled frame summarized (`frames_summarized = frames_sampled`), every active period with usable text represented, and no stop at the pass ceiling.
+PARTIAL is real loss: sampled evidence left unsummarized, the pass ceiling reached, a pass still blank after its retry, recorded evidence no longer retained, or an in-progress range. `truncated` records only the engine's own losses (the first three of those) and the relevance path's search-cap hit; sampling never sets it.
+OK and PARTIAL write saved content; PARTIAL names the loss that occurred. NO_DATA writes a factual no-data note without a model. BLOCKED/FAILED write no daily note and remain visible in app status. Every OK/PARTIAL note states its sampled and summarized counts; sampling never implies exhaustive capture. Missing later evidence is disclosed, not silently treated as still available.
+The rule applies to runs generated after this amendment; saved outcomes are immutable and never recomputed. Runs enqueued under this rule carry `coverage_rule: 2` in their configuration snapshot, and their notes carry the optional frontmatter key `coverage_rule: 2` (additive with a default, like `requested_range`, so no frontmatter schema bump); its absence means the earlier rule.
 
 Path: `<selected folder>/ScreenSearch/Daily/YYYY-MM-DD.md`; index:
 `<selected folder>/ScreenSearch/Index.md`. Atomic same-directory temporary write/replace with
@@ -2240,11 +2453,13 @@ independent review and separate merge authorization.
 - Run identity: schedule ID + explicit UTC window `[week_start, week_end)`. The window is the
   ISO week (Monday 00:00 local → next Monday 00:00 local) in the selected IANA timezone;
   DST-shortened/lengthened weeks produce 167/169-hour windows, never 24·7 UTC hours.
-- Uniqueness is `(schedule_id, window)`; retries reuse the run; Regenerate creates a linked
+- Uniqueness is `(schedule_id, window)`; retries — manual and the `§8c` automatic retry — reuse
+  the run; Regenerate creates a linked
   revision, mirroring `§8c`. `kind` is not a deduplication dimension.
 - Truthful statuses reuse C4: `NO_DATA` for a week with no saved dailies and no evidence;
   `PARTIAL` when any day in the window lacks a saved daily report or its coverage is marked
-  partial/truncated; `BLOCKED` when prerequisites (model) are missing; `FAILED` on execution
+  partial/truncated (the `§8c` Coverage outcome; a daily saved before this amendment keeps its
+  stored outcome); `BLOCKED` when prerequisites (model) are missing; `FAILED` on execution
   errors; `OK` only with complete measured coverage of the window. Shared `§8c` execution
   rules apply unchanged (inspect empty windows before acquiring a model, store errors are
   FAILED, blank prose after a positive probe is GENERATION_FAILED, model-load failure is
@@ -2335,6 +2550,9 @@ independent review and separate merge authorization.
 - Restart catch-up processes missed weeks oldest-first, capped at the 4 most recent complete
   ISO weeks; older gaps stay visible and are never claimed as covered. No duplicate finalized
   UTC window for the same schedule; config changes never mutate old deduplication keys.
+- A scheduled week whose base run is terminally FAILED (automatic retries exhausted or not
+  applicable) is a missed week in `memory.weekly.gaps` and is never claimed as covered. A FAILED
+  week with a pending automatic retry is not yet missed.
 
 ### Weekly Telegram digest (G6, after G5)
 
@@ -2408,7 +2626,11 @@ transitions, and model load/evict are logged at info. No screen content or OCR t
   to `logs/panic.log` (truncated before a write once over 1 MiB), because the file writer is
   non-blocking and a panic can end the process before it drains. A panic on the main thread also
   drains the writer. The previous hook then runs unchanged. Release builds strip symbols, so a
-  release backtrace shows addresses only (`06` #156).
+  release backtrace shows addresses only (`06` #156). Each record therefore also carries a
+  `module:` line with the exe name, its load address and its PDB name plus symbol-store id (the
+  CodeView GUID + age read from the exe's debug directory), also logged once at startup. Each
+  GitHub release publishes the matching `screensearch.pdb` for offline symbolication
+  (`docs/TESTING.md`; amended 2026-12-07, maintainer ruling on #156).
 - **Run marker.** Startup writes `run.marker` beside the database (pid, version, start time, boot
   time; no user content). The clean-exit path removes it: quit after `graceful_shutdown`, and the
   update install (re-armed if the install fails). A marker found at startup is logged at `warn`
@@ -2421,6 +2643,8 @@ transitions, and model load/evict are logged at info. No screen content or OCR t
 - **Flush.** The clean-exit path drains the non-blocking writer after `graceful_shutdown`; file
   logging ends there. A successful update install ends the process with `std::process::exit`
   (no exit event), so it drains the writer from the updater's before-exit hook.
+
+**Capture heartbeat.** While a capture controller exists the kernel logs one `info` line every 60 s (fixed constant, not a setting): `state`, `grabbed`, `stored`, per-`CaptureSkipReason` counts, `last_frame_age_secs` (null if none this process). Counts only; excluded-app skips are counted, never named. Every capture skip path increments a reason counter; none returns silently. The same tick refreshes the health snapshot with one store read (`WHERE state IN ('pending','running','dead') GROUP BY kind, state`, latest report run, `db_bytes`, free space); a failed refresh keeps the prior snapshot and logs `warn`.
 
 ## 10. Testing requirements
 - **Unit:** each module against `traits` with fakes; `Store` against in-memory SQLite (`:memory:`).
@@ -2488,6 +2712,7 @@ contract:
 - **Sidecar crash** → restart + requeue; repeated failure on a tier → surface a toast, fall back to
   Default tier.
 - **Corrupt/oversized frame** → mark + skip; capture continues.
+- **Capture source lost / panicked / stalled** → supervised rebuild with backoff (`§7k`), visible readiness error, never a silent stall.
 - **DB busy** → WAL + bounded retry.
 - **Model tier** — both surviving tiers (Default/Quality) are vanilla-arch + Apache; the 0.3.0 Beta
   retirement removed the only hybrid-arch / non-Apache incompatibility risk (`02 §5c`).

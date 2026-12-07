@@ -14,6 +14,9 @@ anyhow.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+# The breaker's persisted state (`uia.breaker_state`, `03 §8` UIA walk guard).
+serde.workspace = true
+serde_json.workspace = true
 
 # Windows-only by design (04 guardrails). UI Automation + COM init + the
 # foreground-window probe + monitor enumeration (to map a monitor_index to its

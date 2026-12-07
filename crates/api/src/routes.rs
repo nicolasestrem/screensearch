@@ -24,7 +24,8 @@ pub async fn not_found() -> ApiError {
     ApiError::NotFound("no such endpoint".to_string())
 }
 
-/// `GET /v1/health` — liveness + a little state (`03 §7c`).
+/// `GET /v1/health` legacy document: liveness plus capture intent (`03 §7c`). Served when
+/// the host has no observed-health snapshot.
 #[derive(Serialize)]
 pub struct HealthResponse {
     pub version: String,
@@ -32,13 +33,20 @@ pub struct HealthResponse {
     pub capturing: bool,
 }
 
-pub async fn health(State(state): State<ApiState>) -> Json<HealthResponse> {
+/// `GET /v1/health` (`03 §7c`): liveness plus the observed-health snapshot
+/// ([`traits::HealthStatus`], `§7f.6`). Additive: `version`, `uptime_secs` and `capturing`
+/// keep name, type and meaning. The host answers from process memory only.
+pub async fn health(State(state): State<ApiState>) -> Response {
+    if let Some(status) = state.host.health_snapshot().await {
+        return Json(status).into_response();
+    }
     let uptime_ms = (now_ms() - state.host.started_at_ms()).max(0);
     Json(HealthResponse {
         version: state.host.version(),
         uptime_secs: (uptime_ms / 1000) as u64,
         capturing: state.host.is_capturing().await,
     })
+    .into_response()
 }
 
 /// `GET /v1/search?q=&from=&to=&limit=&include_chrome=` — the same hybrid search as the

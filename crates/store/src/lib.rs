@@ -3,12 +3,19 @@
 //! (`03 §4/§5`). *Everything writes here*, so it is built before any producer.
 //!
 //! ## Concurrency model
-//! One [`rusqlite::Connection`] is kept for the store's lifetime behind a
+//! One writer [`rusqlite::Connection`] is kept for the store's lifetime behind a
 //! [`std::sync::Mutex`]; every async [`traits::Store`] method runs its SQL inside
 //! [`tokio::task::spawn_blocking`]. SQLite allows a single writer, so serializing
-//! through one connection is correct and simple, and an in-memory DB persists for
-//! the store's lifetime (clean `:memory:` tests, `03 §10`). The Mutex guard is
-//! only ever held *inside* a blocking task — never across an `.await`.
+//! writes through one connection is correct and simple. A file-backed store also keeps one
+//! **reader** connection (`PRAGMA query_only=ON`, same pragmas, sqlite-vec registered)
+//! behind its own mutex (`03 §4` Connections, A166): the read-only search, history and
+//! report pages, coverage, stats and the health snapshot use it ([`SqliteStore::with_reader`]),
+//! so they complete while a writer transaction is held (WAL). Every write, and every read
+//! that must see a write made in the same flow, stays on the writer. An in-memory DB has no
+//! second connection (a second `:memory:` open is a different, empty database), so reads
+//! go to its one connection, which persists for the store's lifetime (clean `:memory:`
+//! tests, `03 §10`). A mutex guard is only ever held *inside* a blocking task — never across
+//! an `.await` — so no read transaction outlives its closure.
 //!
 //! ## Retrieval & the embedder
 //! [`SqliteStore::hybrid_search`] fuses an FTS5 arm with a sqlite-vec KNN arm via
@@ -42,6 +49,8 @@ mod insights;
 mod jobs;
 mod marks;
 mod memory;
+#[cfg(test)]
+mod reader_tests;
 mod records;
 mod report_pages;
 mod schema;
@@ -49,7 +58,15 @@ mod search;
 mod sessions;
 mod settings;
 mod timeline;
+#[cfg(test)]
+mod write_hold_tests;
 
+pub use jobs::PRUNE_DONE_BATCH_MAX;
+
+/// Upper bound on how long one background writer transaction may hold the single writer
+/// (`03 §4` Bounded background writes, A166). Capture's own transaction is never chunked;
+/// it waits at most one background transaction of this length.
+pub const BACKGROUND_WRITE_HOLD_MS: u64 = 250;
 pub use schema::{
     create_baseline, BASELINE_SQL, EMBEDDING_DIM, FILTER_VERSION, LATEST_SCHEMA_VERSION,
 };
@@ -63,6 +80,9 @@ pub use traits::Store;
 #[derive(Clone)]
 pub struct SqliteStore {
     conn: Arc<Mutex<Connection>>,
+    /// The read-only connection of a file-backed store; `None` for `:memory:`, whose reads
+    /// use `conn` (see the module docs).
+    reader: Option<Arc<Mutex<Connection>>>,
     /// Runtime-settable (`03 §5`): the composition root attaches the embedder *after*
     /// the model finishes loading off the launch thread. Behind an `Arc<RwLock>` so
     /// every clone shares it — injecting on one handle lights up every clone's vector
@@ -101,6 +121,20 @@ const PRAGMAS: &str = "PRAGMA busy_timeout=5000;
          PRAGMA journal_mode=WAL;
          PRAGMA foreign_keys=ON;
          PRAGMA recursive_triggers=ON;";
+
+/// Makes a connection read-only for its lifetime (`03 §4` Connections): any write on it fails
+/// with `SQLITE_READONLY`. Applied after [`PRAGMAS`], whose `journal_mode=WAL` is then a no-op
+/// read on the already-WAL file.
+const READER_PRAGMAS: &str = "PRAGMA query_only=ON;";
+
+/// Opens the reader connection on a database the writer has already validated (or created).
+/// sqlite-vec is registered by the process-wide auto-extension, like on the writer.
+fn open_reader(path: &Path) -> Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.execute_batch(PRAGMAS)?;
+    conn.execute_batch(READER_PRAGMAS)?;
+    Ok(conn)
+}
 
 /// Prepares a brand-new database: pragmas, the v15 baseline, then the history metadata
 /// rows the allocator needs.
@@ -186,7 +220,10 @@ impl SqliteStore {
     /// Opens an in-memory store (tests / ephemeral use, `03 §10`).
     pub fn open_in_memory() -> Result<Self> {
         register_vec_extension();
-        Ok(Self::from_conn(open_fresh(Connection::open_in_memory()?)?))
+        Ok(Self::from_conn(
+            open_fresh(Connection::open_in_memory()?)?,
+            None,
+        ))
     }
 
     /// Opens (creating if needed) the store at `path`, the on-disk `screensearch.db`
@@ -222,12 +259,16 @@ impl SqliteStore {
         } else {
             open_existing(conn)?
         };
-        Ok(Self::from_conn(conn))
+        // Only after the writer accepted (or created) the file: a refused database never
+        // gets a second handle.
+        let reader = open_reader(path)?;
+        Ok(Self::from_conn(conn, Some(reader)))
     }
 
-    fn from_conn(conn: Connection) -> Self {
+    fn from_conn(conn: Connection, reader: Option<Connection>) -> Self {
         Self {
             conn: Arc::new(Mutex::new(conn)),
+            reader: reader.map(|r| Arc::new(Mutex::new(r))),
             embedder: Arc::new(RwLock::new(None)),
         }
     }
@@ -267,6 +308,23 @@ impl SqliteStore {
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
             let guard = conn.lock().expect("store mutex poisoned");
+            f(&guard)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("store blocking task failed: {e}"))?
+    }
+
+    /// [`Self::with_conn`] on the reader connection (the writer for `:memory:`). Only for
+    /// reads that need no write made earlier in the same flow; the closure is synchronous, so
+    /// its read transaction ends before the task returns and never spans an `.await`.
+    pub(crate) async fn with_reader<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&Connection) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let conn = self.reader.clone().unwrap_or_else(|| self.conn.clone());
+        tokio::task::spawn_blocking(move || {
+            let guard = conn.lock().expect("store reader mutex poisoned");
             f(&guard)
         })
         .await
@@ -407,6 +465,12 @@ impl Store for SqliteStore {
     async fn report_evidence(&self, frame_ids: Vec<i64>) -> Result<traits::ReportEvidence> {
         SqliteStore::report_evidence(self, frame_ids).await
     }
+    async fn list_report_runs_due_for_auto_retry(
+        &self,
+        now: i64,
+    ) -> Result<Vec<traits::ReportRun>> {
+        SqliteStore::list_report_runs_due_for_auto_retry(self, now).await
+    }
     async fn prune_report_runs(&self, before: i64) -> Result<u64> {
         SqliteStore::prune_report_runs(self, before).await
     }
@@ -423,6 +487,15 @@ impl Store for SqliteStore {
         ctx: TextFilterContext,
     ) -> Result<()> {
         SqliteStore::insert_ocr_filtered(self, frame_id, ocr, ctx).await
+    }
+    async fn insert_captured_frame(
+        &self,
+        f: NewFrame,
+        ocr: OcrResult,
+        ctx: TextFilterContext,
+        embed_job: Option<NewJob>,
+    ) -> Result<i64> {
+        SqliteStore::insert_captured_frame(self, f, ocr, ctx, embed_job).await
     }
     async fn insert_vision(&self, frame_id: i64, v: VisionAnalysis) -> Result<()> {
         SqliteStore::insert_vision(self, frame_id, v).await
@@ -573,6 +646,9 @@ impl Store for SqliteStore {
     async fn job_stats(&self) -> Result<JobStats> {
         SqliteStore::job_stats(self).await
     }
+    async fn health_store_read(&self) -> Result<traits::HealthStoreRead> {
+        SqliteStore::health_store_read(self).await
+    }
     async fn pending_vision_job_count(&self) -> Result<u64> {
         SqliteStore::pending_vision_job_count(self).await
     }
@@ -698,6 +774,9 @@ impl Store for SqliteStore {
     async fn clear_session_title_summary(&self, id: i64) -> Result<bool> {
         SqliteStore::clear_session_title_summary(self, id).await
     }
+    async fn session_summary_candidates(&self, limit: u32) -> Result<Vec<i64>> {
+        SqliteStore::session_summary_candidates(self, limit).await
+    }
     fn set_embedder(&self, embedder: Arc<dyn EmbeddingProvider>) {
         SqliteStore::set_embedder(self, embedder);
     }
@@ -805,6 +884,15 @@ impl Store for SqliteStore {
         proposals: &[traits::NormalizationProposal],
     ) -> Result<traits::NormalizationOutcome> {
         SqliteStore::graph_apply_normalization(self, proposals).await
+    }
+    async fn graph_rules_rebuild(
+        &self,
+        version: u32,
+    ) -> Result<Option<traits::GraphRebuildCounts>> {
+        SqliteStore::graph_rules_rebuild(self, version).await
+    }
+    async fn graph_finish_rebuild(&self) -> Result<u64> {
+        SqliteStore::graph_finish_rebuild(self).await
     }
 
     async fn ask_resolve_entities(&self, question: &str) -> Result<Vec<AskEntityMatch>> {

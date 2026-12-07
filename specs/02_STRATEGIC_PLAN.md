@@ -169,7 +169,8 @@ The 0.3.x line is shipped (0.3.0 through the 0.3.3 hotfix), and **0.4.0 (P8)** s
   drill-in, Moment, Deck — no new NavRail route, D13) and **queryable** over the API/MCP (`list_sessions`
   / `get_session` / `ask_session`, read-only — D12). Recognition is a versioned in-repo **taxonomy**
   (D6/D7); user-vs-agent turns land as best-effort **exchange** artifacts (D8); titles/summaries are
-  **lazy** and the recap **is** the existing report engine (D3). The strategic payoff: *an agent can ask
+  **lazy** and the recap **is** the existing report engine (D3; amended by `03 §7e` (2026-12, `06`
+  #162): frozen sessions are also summarized by an idle background job). The strategic payoff: *an agent can ask
   what happened in the user's last session with a given tool.* Hard constraints: **one** schema
   migration (PR3, 10 → 11 — D4); **additive** — zero frame-level behavior change (D10); **no audio**
   (D14); **pull-based / non-shaming** (D11). v0.4.0 is the **first auto-delivered release** (D16).

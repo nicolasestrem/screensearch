@@ -38,6 +38,7 @@ use store::SqliteStore;
 use tokio::task::JoinHandle;
 
 mod crash_trace;
+mod disk_probe;
 mod graph;
 mod local_api;
 mod memory;
@@ -45,16 +46,14 @@ mod memory_files;
 mod memory_telegram;
 mod overlay;
 mod promotion;
+mod session_end;
+mod storage_sweep;
 mod tray;
 mod update;
 
 /// How long to wait for `llama-server` `/health` after a spawn (model load can be slow
 /// on first run / large quants).
 const SIDECAR_HEALTH_TIMEOUT: Duration = Duration::from_secs(180);
-/// Reply budget (`n_predict`) for each report summarization pass. Mirrors the Ask UI's
-/// 2048: reasoning answer models need room to finish a `<think>` trace and the reply,
-/// and `build_summary_messages` reserves this from the pinned 8192 answer context.
-const REPORT_REPLY_BUDGET: u32 = 2048;
 const MAX_FRAME_LIST_LIMIT: u32 = 500;
 const MAX_FRAME_CONTEXT_LIMIT_EACH: u32 = 50;
 const MAX_SESSION_QUERY_LIMIT: u32 = 1000;
@@ -66,6 +65,9 @@ const MIN_INSIGHTS_BUCKETS: u32 = 24;
 const MAX_INSIGHTS_BUCKETS: u32 = 720;
 const RETENTION_BATCH: u32 = 1000;
 const RETENTION_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// How often the storage sweeper checks for a low-disk pause between full sweeps (the
+/// heartbeat's cadence).
+const LOW_DISK_SWEEP_POLL: Duration = Duration::from_secs(60);
 const DAY_MS: i64 = 86_400_000;
 static NEXT_ASK_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -200,6 +202,30 @@ async fn load_ui_resume_context(
 /// A slot the composition root fills off the launch thread, shared with command
 /// handlers (the sidecar supervisor + the concrete tiered providers).
 type SharedSlot<T> = Arc<StdMutex<Option<T>>>;
+
+/// ScreenSearch's own processes for the throttle's self-load discount (`03 §5`, `06` #161):
+/// this app process plus the inference supervisor's **current** `llama-server` child. The
+/// `sysmon` probe calls [`traits::OwnProcessIds::pids`] on every sample, and the child pid is
+/// looked up each time because the memory recycle valve replaces the child every 100 to 120
+/// vision frames.
+struct OwnProcesses {
+    supervisor: SharedSlot<Arc<ModelSupervisor>>,
+}
+
+impl traits::OwnProcessIds for OwnProcesses {
+    fn pids(&self) -> Vec<u32> {
+        let mut pids = vec![std::process::id()];
+        let supervisor = self
+            .supervisor
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().cloned());
+        if let Some(pid) = supervisor.and_then(|supervisor| supervisor.current_pid()) {
+            pids.push(pid);
+        }
+        pids
+    }
+}
 type AskTasks = Arc<tokio::sync::Mutex<HashMap<String, JoinHandle<()>>>>;
 /// In-flight report cancel flags keyed by request id; `cancel_report` sets one to stop
 /// the orchestrator at its next pass boundary (cooperative, no task abort needed since
@@ -718,12 +744,7 @@ async fn generate_report(
         .ok_or_else(|| "kernel unavailable".to_string())?;
 
     let settings = kernel::settings::load_settings(store.as_ref()).await;
-    let cfg = ReportConfig {
-        daily_top_k: settings.reports_daily_top_k,
-        weekly_top_k: state.advanced.reports.weekly_top_k,
-        map_reduce_min_frames: state.advanced.reports.map_reduce_min_frames,
-        reply_budget: REPORT_REPLY_BUDGET,
-    };
+    let cfg = ReportConfig::from_settings(settings.reports_daily_top_k, &state.advanced.reports);
     let range = match request.kind {
         ReportKind::Daily => ReportRange::Daily,
         ReportKind::Weekly => ReportRange::Weekly,
@@ -837,12 +858,7 @@ async fn session_recap(
         .clone()
         .ok_or_else(|| "kernel unavailable (database not open)".to_string())?;
     let settings = kernel::settings::load_settings(store.as_ref()).await;
-    let cfg = ReportConfig {
-        daily_top_k: settings.reports_daily_top_k,
-        weekly_top_k: state.advanced.reports.weekly_top_k,
-        map_reduce_min_frames: state.advanced.reports.map_reduce_min_frames,
-        reply_budget: REPORT_REPLY_BUDGET,
-    };
+    let cfg = ReportConfig::from_settings(settings.reports_daily_top_k, &state.advanced.reports);
     let answer = kernel
         .answer_provider()
         .await
@@ -1574,6 +1590,9 @@ pub fn run() {
             let kernel = store.as_ref().map(|store| {
                 let dyn_store: Arc<dyn Store> = store.clone();
                 let (ocr, uia, ocr_unavailable) = spawn_ocr(&advanced);
+                if let Some(composite) = &uia {
+                    composite.attach_breaker_store(dyn_store.clone());
+                }
                 uia_composite = uia;
                 let kernel = match ocr_unavailable {
                     Some(reason) => Arc::new(Kernel::new_with_ocr_unavailable(
@@ -1630,10 +1649,24 @@ pub fn run() {
                 // Inject the system-pressure probe (the only `unsafe`, in `sysmon`) and
                 // start the enrichment-throttle governor if `throttle.enabled` (docs/0.2.0.md
                 // former PR5). Independent of inference — it also governs embed_text.
-                kernel.set_pressure_probe(sysmon::native_probe());
+                kernel.set_pressure_probe(sysmon::native_probe(Arc::new(OwnProcesses {
+                    supervisor: supervisor_slot.clone(),
+                })));
+                // The capture supervisor re-enumerates displays on a rebuild to apply the
+                // explicit-selection topology rule (`03 §7k`, A159).
+                kernel.set_monitor_enumerator(Arc::new(capture::enumerate_monitors));
                 {
                     let kernel = kernel.clone();
                     tauri::async_runtime::spawn(async move { kernel.reconfigure_throttle().await });
+                }
+                // The 60 s capture heartbeat and `/v1/health` snapshot (`03 §9`, A158). It runs
+                // for the kernel's whole life, capture on or off; only its log line waits for
+                // capture intent.
+                {
+                    let kernel = kernel.clone();
+                    tauri::async_runtime::spawn(async move {
+                        kernel.start_health_heartbeat(Some(Arc::new(disk_probe::Win32DiskProbe)));
+                    });
                 }
 
                 kernel.set_embed_readiness(
@@ -1767,6 +1800,10 @@ pub fn run() {
             // Start the local API if it was left enabled (loud on a bind failure, D6).
             local_api::autostart(app.handle());
             memory::start(app.handle());
+            // Windows session end (sign-out, restart, power-off) runs the same graceful
+            // shutdown under a bounded budget (`03 §7d`, `06` #168). After `AppState` is managed:
+            // the handler reads it.
+            app.manage(session_end::spawn(app.handle().clone()));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -2460,8 +2497,63 @@ fn parse_sidecar_device_ids(output: &str) -> Vec<String> {
     out
 }
 
+/// Runs the full storage sweep hourly, and the low-disk degrade pass (`03 §8`
+/// `storage.min_free_gb`, maintainer ruling 2026-12-07) every [`LOW_DISK_SWEEP_POLL`] while
+/// the low-disk guard holds capture paused, so freeing space does not wait for the hour.
 async fn retention_sweeper(store: Arc<SqliteStore>, kernel: Arc<Kernel>, data_dir: PathBuf) {
+    let mut last_full: Option<std::time::Instant> = None;
     loop {
+        if last_full.is_some_and(|t| t.elapsed() < RETENTION_INTERVAL) {
+            if kernel.health_tracker().low_disk() {
+                run_low_disk_pass(&store, &kernel, &data_dir).await;
+            }
+            tokio::time::sleep(LOW_DISK_SWEEP_POLL).await;
+            continue;
+        }
+        last_full = Some(std::time::Instant::now());
+        run_full_sweep(&store, &kernel, &data_dir).await;
+        tokio::time::sleep(LOW_DISK_SWEEP_POLL).await;
+    }
+}
+
+/// The low-disk degrade pass: one free-space reading, then the oldest screenshots until free
+/// space reaches the resume threshold. Logs counts and byte totals only.
+async fn run_low_disk_pass(store: &Arc<SqliteStore>, kernel: &Arc<Kernel>, data_dir: &Path) {
+    use traits::DiskProbe as _;
+    let min_free_bytes =
+        u64::from(kernel.advanced_config().storage.min_free_gb).saturating_mul(storage_sweep::GIB);
+    let probe_dir = data_dir.to_path_buf();
+    let free =
+        tokio::task::spawn_blocking(move || disk_probe::Win32DiskProbe.free_bytes(&probe_dir))
+            .await
+            .unwrap_or(None);
+    let paused = kernel.health_tracker().low_disk();
+    match storage_sweep::low_disk_pass(store, data_dir, free, min_free_bytes, paused).await {
+        Ok(out) if out.degraded > 0 => {
+            tracing::info!(
+                need_bytes = out.need,
+                freed_bytes = out.freed,
+                degraded = out.degraded,
+                "low disk: oldest screenshots degraded to text"
+            );
+            // Keep "retention" in the message: useLiveEvents refreshes storage stats on it.
+            kernel.emit_toast(
+                ToastLevel::Info,
+                format!(
+                    "Low disk space: retention expired the {} oldest screenshots (text kept)",
+                    out.degraded
+                ),
+            );
+        }
+        Ok(_) => {}
+        Err(e) => tracing::warn!(error = %e, "low-disk degrade pass failed"),
+    }
+}
+
+/// One full storage sweep: retention, the frames cap, the low-disk pass, done-job pruning.
+async fn run_full_sweep(store: &Arc<SqliteStore>, kernel: &Arc<Kernel>, data_dir: &Path) {
+    let (store, kernel, data_dir) = (store.clone(), kernel.clone(), data_dir.to_path_buf());
+    {
         match run_retention_once(store.clone(), kernel.clone(), &data_dir).await {
             Ok(n) if n > 0 => {
                 tracing::info!(
@@ -2472,7 +2564,51 @@ async fn retention_sweeper(store: Arc<SqliteStore>, kernel: Arc<Kernel>, data_di
             Ok(_) => {}
             Err(e) => tracing::warn!(error = %e, "retention sweep failed"),
         }
-        tokio::time::sleep(RETENTION_INTERVAL).await;
+        let advanced = kernel.advanced_config();
+        // Frames cap (`03 §8` `storage.max_frames_gb`, A166): one measurement per sweep, which
+        // is what `/v1/health` serves as `disk.frames_bytes`; over the cap the oldest
+        // screenshots degrade to text until usage is at most 90 % of it.
+        let cap_bytes =
+            u64::from(advanced.storage.max_frames_gb).saturating_mul(storage_sweep::GIB);
+        match storage_sweep::measure_and_cap(&store, &data_dir, cap_bytes).await {
+            Ok(out) => {
+                kernel
+                    .health_tracker()
+                    .record_frames_bytes(out.remaining, now_ms());
+                if out.degraded > 0 {
+                    tracing::info!(
+                        measured_bytes = out.measured,
+                        remaining_bytes = out.remaining,
+                        cap_bytes,
+                        degraded = out.degraded,
+                        "frames cap: oldest screenshots degraded to text"
+                    );
+                    // Keep "retention" in the message: useLiveEvents refreshes storage stats on it.
+                    kernel.emit_toast(
+                        ToastLevel::Info,
+                        format!(
+                            "Storage cap reached: retention expired the {} oldest screenshots (text kept)",
+                            out.degraded
+                        ),
+                    );
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "frames cap sweep failed"),
+        }
+        run_low_disk_pass(&store, &kernel, &data_dir).await;
+        // Done-job pruning (`03 §5`, A166): `jobs.done_retention_days` is file-only, read at
+        // startup and served by the kernel for its lifetime.
+        let retention_days = advanced.jobs.done_retention_days;
+        let started = std::time::Instant::now();
+        match storage_sweep::prune_done_jobs(&store, retention_days, now_ms()).await {
+            Ok(pruned) if pruned > 0 => tracing::info!(
+                pruned,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "storage sweep pruned done jobs"
+            ),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "done-job pruning failed"),
+        }
     }
 }
 
@@ -2498,28 +2634,15 @@ async fn run_retention_once(
         .map_err(|e| e.to_string())?;
     let mut degraded = 0_u64;
     for frame in candidates {
-        if let Some(path) = safe_frame_path(data_dir, &frame.image_path) {
-            if let Err(e) = std::fs::remove_file(&path) {
-                if e.kind() != std::io::ErrorKind::NotFound {
-                    // Leave image_purged=0 so a transient failure (AV/indexer sharing
-                    // violation) is retried next sweep instead of marking the row text-only
-                    // while its file lingers.
-                    tracing::warn!(path = %path.display(), error = %e, "retention could not delete frame image");
-                    continue;
-                }
-            }
+        // Delete the file, then collapse the per-word `text_spans` to per-line and mark
+        // `image_purged = 1` in one transaction (`07` #73a); a failure leaves the frame for
+        // the next sweep. Shared with the frames cap (`storage_sweep`, A166).
+        if storage_sweep::expire_screenshot(&store, data_dir, &frame)
+            .await
+            .is_some()
+        {
+            degraded += 1;
         }
-        // Degrade the frame in the DB atomically: collapse the now-permanent per-word
-        // `text_spans` to per-line AND mark `image_purged = 1` in one transaction (`07` #73a).
-        // Atomic so a transient failure never leaves the row flagged purged with its per-word rows
-        // stranded — the sweep only re-lists `image_purged = 0`, so on error we `continue` with the
-        // flag unset and the whole frame is retried next sweep (the file is already gone; the next
-        // `remove_file` tolerates NotFound). The FrameReconstruction stays intact (line-level).
-        if let Err(e) = store.degrade_frame_to_text(frame.frame_id).await {
-            tracing::error!(frame_id = frame.frame_id, error = %e, "retention could not degrade frame to text");
-            continue;
-        }
-        degraded += 1;
     }
     if degraded > 0 {
         // Keep "retention" in the message — useLiveEvents refreshes storage stats on it.
@@ -2755,7 +2878,11 @@ fn spawn_ocr(
     Option<String>,
 ) {
     let (ocr, ocr_unavailable): (Arc<dyn OcrProvider>, Option<String>) =
-        match ocr::WinRtOcr::spawn() {
+        // `capture.ocr_timeout_ms` bounds the OCR leg itself, also inside the UIA composite
+        // below; an unanswered request respawns the STA worker (`03 §8`, A166).
+        match ocr::WinRtOcr::spawn_with_timeout(Duration::from_millis(u64::from(
+            advanced.capture.ocr_timeout_ms,
+        ))) {
             Ok(engine) => {
                 tracing::info!("WinRT OCR ready");
                 (Arc::new(engine), None)
@@ -2816,19 +2943,139 @@ fn uia_runtime_config(advanced: &AdvancedConfig) -> UiaRuntimeConfig {
 }
 
 /// Logs a breaker open/close exactly once per transition (the breaker returns `Some` only on
-/// a state change), so a struggling app shows up in the log without per-frame spam.
+/// a state change), so a struggling app shows up in the log without per-frame spam. An opening
+/// logs its real (escalated) cooldown and level (`03 §8` "UIA walk guard").
 fn log_breaker_transition(app: &str, transition: uia::breaker::BreakerTransition) {
     match transition {
-        uia::breaker::BreakerTransition::Opened => tracing::warn!(
+        uia::breaker::BreakerTransition::Opened {
+            level,
+            cooldown_ms,
+            one_strike,
+        } => tracing::warn!(
             app = app,
-            cooldown_mins = uia::breaker::BREAKER_COOLDOWN_MS / 60_000,
+            level,
+            cooldown_mins = cooldown_ms / 60_000,
+            one_strike,
             "UIA circuit breaker opened for app; routing it to OCR during cooldown \
-             (repeated over-budget / timed-out walks — target app was struggling)"
+             (repeated over-budget / timed-out walks, or one very long walk — target app was struggling)"
         ),
         uia::breaker::BreakerTransition::Closed => tracing::info!(
             app = app,
             "UIA circuit breaker closed for app; UI Automation re-enabled"
         ),
+    }
+}
+
+/// The internal KV row the UIA breaker state persists in (`03 §8` internal markers and "UIA walk
+/// guard"): not typed `Settings`, not ts-rs; written directly like `app.tray_toast_done`.
+const UIA_BREAKER_STATE_KEY: &str = "uia.breaker_state";
+
+/// Reads `uia.breaker_state` into a breaker. A missing row is a fresh breaker; an unreadable or
+/// corrupt row is dropped with a `warn` (the next transition overwrites it). Open-until times a
+/// rolled-back clock left far ahead are capped (`AppBreaker::from_json`).
+async fn load_breaker_state(store: &dyn Store, now_ms: u64) -> uia::breaker::AppBreaker {
+    let threshold = uia::breaker::BREAKER_CONSECUTIVE_BAD;
+    match store.get_setting(UIA_BREAKER_STATE_KEY).await {
+        Ok(Some(json)) => match uia::breaker::AppBreaker::from_json(&json, threshold, now_ms) {
+            Ok(breaker) => breaker,
+            Err(e) => {
+                tracing::warn!(error = %e, "UIA breaker state row is corrupt; dropped, starting fresh");
+                if let Err(e) = store.delete_settings(&[UIA_BREAKER_STATE_KEY]).await {
+                    tracing::warn!(error = %e, "could not delete the corrupt UIA breaker state row");
+                }
+                uia::breaker::AppBreaker::new(threshold)
+            }
+        },
+        Ok(None) => uia::breaker::AppBreaker::new(threshold),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not read the UIA breaker state; starting fresh");
+            uia::breaker::AppBreaker::new(threshold)
+        }
+    }
+}
+
+/// Writes the breaker state row. A failure is logged; the in-memory breaker is unaffected.
+async fn persist_breaker_state(store: &dyn Store, json: &str) {
+    if let Err(e) = store.set_setting(UIA_BREAKER_STATE_KEY, json).await {
+        tracing::warn!(error = %e, "could not persist the UIA breaker state");
+    }
+}
+
+#[cfg(test)]
+mod uia_breaker_state_tests {
+    use super::*;
+    use uia::breaker::{AppBreaker, BreakerTransition, UiaSignal, BREAKER_CONSECUTIVE_BAD};
+
+    /// 2026-12-06 as epoch ms: the breaker persists wall-clock times.
+    const T0: u64 = 1_796_515_200_000;
+
+    fn tripped(app: &str, at: u64) -> AppBreaker {
+        let mut breaker = AppBreaker::new(BREAKER_CONSECUTIVE_BAD);
+        let mut last = None;
+        for i in 0..u64::from(BREAKER_CONSECUTIVE_BAD) {
+            last = breaker.record(app, UiaSignal::Bad, at + i);
+        }
+        assert!(matches!(last, Some(BreakerTransition::Opened { .. })));
+        breaker
+    }
+
+    #[tokio::test]
+    async fn breaker_state_round_trips_through_the_kv_row() {
+        let store = SqliteStore::open_in_memory().expect("in-memory store");
+        let breaker = tripped("slowapp", T0);
+        persist_breaker_state(&store, &breaker.to_json()).await;
+        let row = store
+            .get_setting(UIA_BREAKER_STATE_KEY)
+            .await
+            .expect("read row")
+            .expect("row written");
+        assert_eq!(row, breaker.to_json());
+        let loaded = load_breaker_state(&store, T0 + 10).await;
+        assert_eq!(loaded.to_json(), breaker.to_json());
+        assert_eq!(loaded.level("slowapp"), 1);
+    }
+
+    #[tokio::test]
+    async fn persisted_open_breaker_is_still_open_after_restart() {
+        let store = SqliteStore::open_in_memory().expect("in-memory store");
+        persist_breaker_state(&store, &tripped("slowapp", T0).to_json()).await;
+        // A "restart": a fresh breaker loaded from the same store, five minutes later.
+        let later = T0 + 5 * 60_000;
+        let restarted = load_breaker_state(&store, later).await;
+        assert!(restarted.is_open("slowapp", later));
+        assert!(!restarted.is_open("otherapp", later));
+        // And closed once its 30-minute cooldown has passed.
+        let expiry = T0 + 2 + uia::breaker::BREAKER_BASE_COOLDOWN_MS;
+        assert!(!restarted.is_open("slowapp", expiry));
+    }
+
+    #[tokio::test]
+    async fn corrupt_state_row_is_dropped_with_a_warning() {
+        let store = SqliteStore::open_in_memory().expect("in-memory store");
+        store
+            .set_setting(UIA_BREAKER_STATE_KEY, "{not json")
+            .await
+            .expect("write corrupt row");
+        let loaded = load_breaker_state(&store, T0).await;
+        assert_eq!(
+            loaded.to_json(),
+            "{}",
+            "a corrupt row starts a fresh breaker"
+        );
+        assert_eq!(
+            store
+                .get_setting(UIA_BREAKER_STATE_KEY)
+                .await
+                .expect("read row"),
+            None,
+            "the corrupt row is deleted"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_row_is_a_fresh_breaker() {
+        let store = SqliteStore::open_in_memory().expect("in-memory store");
+        assert_eq!(load_breaker_state(&store, T0).await.to_json(), "{}");
     }
 }
 
@@ -2862,7 +3109,13 @@ struct UiaWithOcrFallback {
     /// to OCR for a cooldown, so a heavy *native* app isn't re-hammered every frame. Chromium/
     /// Electron windows never reach it — they're skipped to OCR up front (`07` #93) — so it now
     /// only backstops native apps and any browser whose class lookup failed.
-    breaker: StdMutex<uia::breaker::AppBreaker>,
+    breaker: Arc<StdMutex<uia::breaker::AppBreaker>>,
+    /// Where the breaker state persists (`uia.breaker_state`), set once the store is open
+    /// ([`Self::attach_breaker_store`]). Unset in a store-less run: the breaker stays in memory.
+    breaker_store: std::sync::OnceLock<Arc<dyn Store>>,
+    /// Serializes the spawned `uia.breaker_state` writes; each write snapshots the breaker
+    /// when it runs, so the last write always carries the newest state.
+    breaker_persist_gate: Arc<tokio::sync::Mutex<()>>,
     /// `app_hint`s for which we've already logged the "Chromium → OCR" skip, so the info line is
     /// emitted once per app rather than once per frame (`07` #93).
     chromium_skip_logged: StdMutex<HashSet<String>>,
@@ -2876,11 +3129,54 @@ impl UiaWithOcrFallback {
             config: StdMutex::new(config),
             respawn_gate: tokio::sync::Mutex::new(()),
             spawn_failed: std::sync::atomic::AtomicBool::new(false),
-            breaker: StdMutex::new(uia::breaker::AppBreaker::new(
+            breaker: Arc::new(StdMutex::new(uia::breaker::AppBreaker::new(
                 uia::breaker::BREAKER_CONSECUTIVE_BAD,
-                uia::breaker::BREAKER_COOLDOWN_MS,
-            )),
+            ))),
+            breaker_store: std::sync::OnceLock::new(),
+            breaker_persist_gate: Arc::new(tokio::sync::Mutex::new(())),
             chromium_skip_logged: StdMutex::new(HashSet::new()),
+        }
+    }
+
+    /// Loads the persisted breaker state (`uia.breaker_state`) and persists every later
+    /// transition to `store`. Call once at startup, before capture starts (a brief synchronous
+    /// settings read on the setup thread, like the tray marker).
+    fn attach_breaker_store(&self, store: Arc<dyn Store>) {
+        let now = now_ms().max(0) as u64;
+        let loaded = tauri::async_runtime::block_on(load_breaker_state(store.as_ref(), now));
+        *self.breaker.lock().expect("breaker lock") = loaded;
+        let _ = self.breaker_store.set(store);
+    }
+
+    /// Logs one breaker transition and persists the state behind it (a spawned write: never
+    /// blocks the capture path).
+    fn on_breaker_transition(&self, app: &str, transition: uia::breaker::BreakerTransition) {
+        log_breaker_transition(app, transition);
+        let Some(store) = self.breaker_store.get().cloned() else {
+            return;
+        };
+        let breaker = self.breaker.clone();
+        let gate = self.breaker_persist_gate.clone();
+        tauri::async_runtime::spawn(async move {
+            let _serialized = gate.lock().await;
+            let json = breaker.lock().expect("breaker lock").to_json();
+            persist_breaker_state(store.as_ref(), &json).await;
+        });
+    }
+
+    /// Opens the breaker for every app the worker reported a walk of at least
+    /// `ONE_STRIKE_BUDGET_MULTIPLE` × the budget for since the last frame (`03 §8`).
+    fn apply_one_strikes(&self, provider: &uia::UiaTextProvider, now: u64) {
+        for app in provider.take_one_strike_apps() {
+            let key = app.to_ascii_lowercase();
+            let transition = self
+                .breaker
+                .lock()
+                .expect("breaker lock")
+                .record_one_strike(&key, now);
+            if let Some(t) = transition {
+                self.on_breaker_transition(&key, t);
+            }
         }
     }
 
@@ -3050,9 +3346,15 @@ impl OcrProvider for UiaWithOcrFallback {
                     return self.ocr.recognize(frame).await;
                 }
             }
-            // `now_ms` is an i64 epoch-ms; the breaker only does relative comparisons, so a
-            // non-negative `u64` is all it needs (clamp guards a pre-1970 clock).
+            // Wall-clock epoch ms: the breaker state persists across restarts, so its times
+            // must be absolute (the clamp guards a pre-1970 clock).
             let now = now_ms().max(0) as u64;
+            // Very long walks are reported after the fact (the hard timeout returned long
+            // before they ended): apply them before this frame's breaker check.
+            let connected = self.uia.read().expect("uia slot lock").clone();
+            if let Some(provider) = connected {
+                self.apply_one_strikes(&provider, now);
+            }
             // Key the breaker on the frame's foreground app; `None` app can't be attributed,
             // so it bypasses the breaker (it still runs UIA, just uncounted).
             let app_key = frame.app_hint.as_deref().map(|s| s.to_ascii_lowercase());
@@ -3070,7 +3372,7 @@ impl OcrProvider for UiaWithOcrFallback {
                             .expect("breaker lock")
                             .record(k, signal, now);
                         if let Some(t) = transition {
-                            log_breaker_transition(k, t);
+                            self.on_breaker_transition(k, t);
                         }
                     }
                     match outcome.result {

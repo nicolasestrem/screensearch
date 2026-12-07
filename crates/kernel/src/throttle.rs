@@ -11,17 +11,27 @@
 //! usage from `GlobalMemoryStatusEx` with system commit from `GetPerformanceInfo`.
 //! An unavailable memory reading contributes nothing (`mem_monitored = false`).
 //!
-//! Reaching L2 additionally asks the [`PressureRelief`] hook to free the resident
-//! inference model — VRAM and committed RAM are the resources a memory-starved machine
-//! actually needs back, and the paused lanes alone release nothing. Relief is
-//! **edge-triggered** on the transition into L2, not per tick, so a long starvation window
-//! cannot turn into a kill/reload loop.
+//! **Self-load (`03 §5`, `06` #161).** The CPU arm compares *external* busy % — the machine
+//! figure minus ScreenSearch's own processes (the app and its `llama-server` child) over the
+//! same interval, floored at 0 — so the app's own vision batches cannot throttle themselves.
+//! An unmeasured own figure (`self_cpu_pct = None`) falls back to the machine figure. The GPU
+//! arm has no per-process attribution and is unchanged; the memory arms stay whole-machine,
+//! because memory the sidecar keeps resident is real pressure on the user's machine.
+//!
+//! Level 2 can additionally ask the [`PressureRelief`] hook to free the resident inference
+//! model — VRAM and committed RAM are the resources a memory-starved machine actually needs
+//! back. Relief comes from the **memory arm only**: on the transition into L2 when the memory
+//! arm is hot in that sample, or, while L2 holds without relief, on the first sample in which
+//! the memory arm turns hot. At most one relief per level-2 episode (entry into L2 until the
+//! level leaves L2), so a long starvation window cannot become a kill/reload loop. After a
+//! relief that released a model, background `vision_tag` and `session_summarize` claims stay
+//! closed for [`RELIEF_COOLDOWN_MS`] (the worker pool reads the shared deadline).
 //!
 //! Like `capture::trigger`, the [`ThrottleMachine`] is the testable core: **no Win32, no
 //! `unsafe`, no real clock** — the [`PressureSample`] and `now_ms` are passed in. The
 //! [`PressureProbe`] (Win32 in `sysmon`) and the timer live in the governor loop.
 
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -30,6 +40,12 @@ use tokio::task::JoinHandle;
 use traits::{PressureProbe, PressureRelief, PressureSample, ThrottleAdvanced, ThrottleStatus};
 
 use crate::events::KernelEvent;
+
+/// How long background `vision_tag` and `session_summarize` claims stay closed after a
+/// relief that released a model (`03 §5`, `06` #161), so a self-inflicted
+/// load → relief → reload cycle cannot repeat faster than this. A named kernel constant, not
+/// a setting. It never delays a relief and never gates Ask or report generation.
+pub const RELIEF_COOLDOWN_MS: i64 = 600_000;
 
 /// How throttled enrichment currently is. The `u8` value is what the worker pool reads
 /// from the shared atomic: `0` claims everything, `>= 1` pauses `vision_tag`, `2` also
@@ -98,14 +114,22 @@ impl ThrottleMachine {
         self.level
     }
 
-    /// `true` when **any** arm is at/above its enter threshold (an unmonitored arm never
-    /// contributes — the truthful CPU/GPU-only path on a machine that reports no memory).
+    /// Which arms are at/above their enter threshold in `s` (an unmonitored arm never
+    /// contributes — the truthful CPU/GPU-only path on a machine that reports no memory). The
+    /// CPU arm reads [`external_cpu_pct`].
+    pub(crate) fn hot_arms(&self, s: &PressureSample) -> HotArms {
+        HotArms {
+            cpu: external_cpu_pct(s) >= self.cfg.cpu_enter_pct,
+            gpu: s.gpu_monitored && s.gpu_pct.is_some_and(|g| g >= self.cfg.gpu_enter_pct),
+            mem: s.mem_monitored
+                && (s.mem_used_pct >= self.cfg.mem_enter_pct
+                    || s.commit_pct >= self.cfg.commit_enter_pct),
+        }
+    }
+
+    /// `true` when **any** arm is at/above its enter threshold.
     fn over_enter(&self, s: &PressureSample) -> bool {
-        let gpu_hot = s.gpu_monitored && s.gpu_pct.is_some_and(|g| g >= self.cfg.gpu_enter_pct);
-        let mem_hot = s.mem_monitored
-            && (s.mem_used_pct >= self.cfg.mem_enter_pct
-                || s.commit_pct >= self.cfg.commit_enter_pct);
-        s.cpu_pct >= self.cfg.cpu_enter_pct || gpu_hot || mem_hot
+        self.hot_arms(s).any()
     }
 
     /// `true` only when **every** arm is below its exit threshold (an unmonitored arm
@@ -114,7 +138,7 @@ impl ThrottleMachine {
     /// describe the same exhausted resource, and either one staying hot means the machine
     /// is still short.
     fn under_exit(&self, s: &PressureSample) -> bool {
-        let cpu_cool = s.cpu_pct < self.cfg.cpu_exit_pct;
+        let cpu_cool = external_cpu_pct(s) < self.cfg.cpu_exit_pct;
         let gpu_cool = !s.gpu_monitored || s.gpu_pct.is_none_or(|g| g < self.cfg.gpu_exit_pct);
         let mem_cool = !s.mem_monitored
             || (s.mem_used_pct < self.cfg.mem_exit_pct && s.commit_pct < self.cfg.commit_exit_pct);
@@ -152,6 +176,101 @@ impl ThrottleMachine {
             self.under_since = None;
         }
         self.level
+    }
+}
+
+/// The CPU figure the CPU arm compares (`03 §5` self-load): machine busy % minus the busy % of
+/// ScreenSearch's own processes over the same interval, floored at 0. When the own figure was
+/// not measured this sample, the machine figure is used (the conservative reading).
+pub(crate) fn external_cpu_pct(s: &PressureSample) -> f32 {
+    match s.self_cpu_pct {
+        Some(own) => (s.cpu_pct - own).max(0.0),
+        None => s.cpu_pct,
+    }
+}
+
+/// Which arms were at/above their enter threshold in one sample. Logged on every level change
+/// so the line names the arm that drove it; the memory arm alone decides relief.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HotArms {
+    pub cpu: bool,
+    pub gpu: bool,
+    pub mem: bool,
+}
+
+impl HotArms {
+    fn any(self) -> bool {
+        self.cpu || self.gpu || self.mem
+    }
+
+    /// A fixed label for the log line (`"none"` on a step down, where every arm is cool or
+    /// inside its band).
+    pub(crate) fn label(self) -> &'static str {
+        match (self.cpu, self.gpu, self.mem) {
+            (false, false, false) => "none",
+            (true, false, false) => "cpu",
+            (false, true, false) => "gpu",
+            (false, false, true) => "memory",
+            (true, true, false) => "cpu+gpu",
+            (true, false, true) => "cpu+memory",
+            (false, true, true) => "gpu+memory",
+            (true, true, true) => "cpu+gpu+memory",
+        }
+    }
+}
+
+/// What fired a level-2 relief (logged with the relief line).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReliefTrigger {
+    /// The sample that moved the level into 2 had the memory arm hot.
+    Transition,
+    /// Level 2 was held without relief and the memory arm turned hot.
+    MemoryEscalation,
+}
+
+impl ReliefTrigger {
+    fn label(self) -> &'static str {
+        match self {
+            ReliefTrigger::Transition => "level-2 transition",
+            ReliefTrigger::MemoryEscalation => "memory hot while level 2 held",
+        }
+    }
+}
+
+/// Per-episode relief bookkeeping (`03 §5`, `06` #161). An episode runs from entry into
+/// level 2 until the level leaves 2. Relief is due at most once per episode, and only in a
+/// sample where the memory arm is hot: on the transition itself, or on the first later sample
+/// in which memory turns hot while level 2 holds. Reaching level 2 through CPU or GPU alone
+/// pauses lanes and floors `embed_text`, and does not unload: unloading frees memory, not
+/// compute. An attempted relief spends the episode whatever the hook reports, so holding level
+/// 2 never retries.
+#[derive(Debug, Default)]
+pub(crate) struct ReliefEpisode {
+    relieved: bool,
+}
+
+impl ReliefEpisode {
+    /// Feeds one governor tick (`prev` is the level before this sample, `lvl` after it) and
+    /// returns the trigger when relief is due now.
+    pub(crate) fn due(
+        &mut self,
+        prev: u8,
+        lvl: ThrottleLevel,
+        mem_hot: bool,
+    ) -> Option<ReliefTrigger> {
+        if lvl != ThrottleLevel::Sustained {
+            self.relieved = false;
+            return None;
+        }
+        if self.relieved || !mem_hot {
+            return None;
+        }
+        self.relieved = true;
+        Some(if prev == ThrottleLevel::Sustained as u8 {
+            ReliefTrigger::MemoryEscalation
+        } else {
+            ReliefTrigger::Transition
+        })
     }
 }
 
@@ -208,6 +327,10 @@ pub(crate) struct GovernorIo {
     /// The level-2 relief hook. Held as a slot rather than a value because the governor may
     /// be started by `throttle.enabled` before inference finishes attaching (`03 §5/§6`).
     pub relief: Arc<RwLock<Option<Arc<dyn PressureRelief>>>>,
+    /// Unix ms until which background `vision_tag` and `session_summarize` claims stay closed
+    /// after a relief that released a model; written here, read by the worker pool and the
+    /// summary producer (`03 §5`, `06` #161).
+    pub relief_cooldown_until_ms: Arc<AtomicI64>,
 }
 
 /// Spawns the governor loop: sample the probe on the configured cadence, drive the
@@ -228,15 +351,6 @@ pub(crate) fn spawn(
     }
 }
 
-/// Whether the transition `prev -> lvl` is the moment to ask for memory relief: entering
-/// L2, and only then. Holding L2 deliberately does **not** retry — a machine that stays
-/// starved for a minute must not produce a kill/reload cycle, and relief has already been
-/// given every frees-able byte. Leaving L2 and coming back is a new escalation, so the
-/// machine's own hysteresis (a full exit dwell) is what rate-limits it.
-fn should_relieve(prev: u8, lvl: ThrottleLevel) -> bool {
-    prev != ThrottleLevel::Sustained as u8 && lvl == ThrottleLevel::Sustained
-}
-
 /// Floor on the sample cadence, mirroring `AdvancedConfig::sanitized`, so a bad file value
 /// can't busy-loop the probe.
 const MIN_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
@@ -253,6 +367,7 @@ async fn governor_loop(
         status,
         events,
         relief,
+        relief_cooldown_until_ms,
     } = io;
     // The thresholds are `file-only` (`03 §8`, 0.4.5 D6), so they are resolved once when the
     // governor starts; a changed `advanced.toml` applies on app restart.
@@ -260,6 +375,7 @@ async fn governor_loop(
         Duration::from_millis(u64::from(advanced.sample_interval_ms)).max(MIN_SAMPLE_INTERVAL);
     embed_text_floor.store(advanced.embed_text_floor.max(1) as usize, Ordering::Relaxed);
     let mut machine = ThrottleMachine::new(config_from_advanced(&advanced));
+    let mut episode = ReliefEpisode::default();
     loop {
         if wait_or_stop(&mut stop, interval).await {
             break;
@@ -267,6 +383,7 @@ async fn governor_loop(
         let sample = probe.sample();
         let lvl = machine.observe(&sample, sample.sampled_at);
         let prev = level.swap(lvl as u8, Ordering::Relaxed);
+        let hot = machine.hot_arms(&sample);
 
         let snapshot = {
             let mut st = status.write().expect("throttle status lock poisoned");
@@ -283,10 +400,16 @@ async fn governor_loop(
         if prev != lvl as u8 {
             // The sample that drove the decision is the cause. An unmonitored arm is logged
             // as absent (an empty `Option` records no field), never as its `0.0` sentinel.
+            // `arms` names the arms at/above enter in that sample (`none` on a step down); the
+            // CPU arm decides on `external_cpu_pct`, the machine figure minus own load.
             tracing::info!(
                 from = prev,
                 to = lvl as u8,
+                arms = hot.label(),
                 cpu_pct = f64::from(sample.cpu_pct),
+                external_cpu_pct = f64::from(external_cpu_pct(&sample)),
+                self_cpu_pct = sample.self_cpu_pct.map(f64::from),
+                self_private_mb = sample.self_private_mb,
                 gpu_pct = sample.gpu_pct.map(f64::from),
                 mem_used_pct = sample.mem_monitored.then(|| f64::from(sample.mem_used_pct)),
                 commit_pct = sample.mem_monitored.then(|| f64::from(sample.commit_pct)),
@@ -295,10 +418,11 @@ async fn governor_loop(
                 "enrichment throttle level changed"
             );
         }
-        // Free the resident model on entering L2. Awaited inline: the release drains an
-        // in-flight request and kills the child before returning, and letting the loop
-        // sample through it would only publish levels for a machine that is mid-release.
-        if should_relieve(prev, lvl) {
+        // Free the resident model when the memory arm is hot at level 2, once per episode.
+        // Awaited inline: the release drains an in-flight request and kills the child before
+        // returning, and letting the loop sample through it would only publish levels for a
+        // machine that is mid-release.
+        if let Some(trigger) = episode.due(prev, lvl, hot.mem) {
             let hook = relief
                 .read()
                 .expect("pressure relief lock poisoned")
@@ -306,9 +430,23 @@ async fn governor_loop(
             match hook {
                 Some(relief) => {
                     let released = relief.release_memory().await;
-                    tracing::info!(released, "level-2 memory relief requested");
+                    if released {
+                        // Stamped after the release returns, on the clock the worker pool
+                        // compares against.
+                        relief_cooldown_until_ms.store(
+                            crate::worker_pool::now_ms().saturating_add(RELIEF_COOLDOWN_MS),
+                            Ordering::Relaxed,
+                        );
+                    }
+                    tracing::info!(
+                        released,
+                        trigger = trigger.label(),
+                        cooldown_ms = if released { RELIEF_COOLDOWN_MS } else { 0 },
+                        "level-2 memory relief requested"
+                    );
                 }
                 None => tracing::warn!(
+                    trigger = trigger.label(),
                     "level-2 memory relief unavailable: no relief hook attached (nothing to release)"
                 ),
             }
@@ -357,8 +495,45 @@ mod tests {
             commit_charge_mb: 0,
             commit_limit_mb: 0,
             mem_monitored: false,
+            self_cpu_pct: None,
+            self_private_mb: 0,
             sampled_at,
         }
+    }
+
+    /// A CPU-only sample whose machine figure includes `own` busy % from ScreenSearch itself.
+    fn with_own(cpu: f32, own: Option<f32>, sampled_at: i64) -> PressureSample {
+        PressureSample {
+            self_cpu_pct: own,
+            ..sample(cpu, None, sampled_at)
+        }
+    }
+
+    /// CPU pinned (external) with the memory arm monitored at `(physical, commit)` %.
+    fn cpu_and_mem(cpu: f32, mem: f32, sampled_at: i64) -> PressureSample {
+        PressureSample {
+            cpu_pct: cpu,
+            ..mem_sample(mem, mem, sampled_at)
+        }
+    }
+
+    /// Replays the governor's per-tick decision (observe → publish → relief rule) without a
+    /// clock or a tokio runtime, returning the per-tick levels and the trigger of each relief.
+    fn replay(script: &[PressureSample]) -> (Vec<u8>, Vec<(usize, ReliefTrigger)>) {
+        let mut m = ThrottleMachine::new(cfg());
+        let mut episode = ReliefEpisode::default();
+        let mut prev = 0u8;
+        let mut levels = Vec::new();
+        let mut reliefs = Vec::new();
+        for (i, s) in script.iter().enumerate() {
+            let lvl = m.observe(s, s.sampled_at);
+            if let Some(trigger) = episode.due(prev, lvl, m.hot_arms(s).mem) {
+                reliefs.push((i, trigger));
+            }
+            prev = lvl as u8;
+            levels.push(prev);
+        }
+        (levels, reliefs)
     }
 
     fn sample(cpu: f32, gpu: Option<f32>, sampled_at: i64) -> PressureSample {
@@ -621,52 +796,153 @@ mod tests {
     }
 
     #[test]
-    fn relief_fires_once_per_escalation() {
-        // Replays the governor's per-tick decision (observe → publish → relieve) without a
-        // clock or a tokio runtime: relief must fire on entering L2 only, and again after a
-        // full recovery, never on every tick that L2 is held.
+    fn own_load_is_discounted_from_the_cpu_arm() {
+        // Machine 95 % of which ScreenSearch's own processes are 40 %: external 55 %, which
+        // is below the 85 % enter threshold, so the app's own batch does not throttle itself.
         let mut m = ThrottleMachine::new(cfg());
-        let mut prev = 0u8; // the shared level atomic starts at Normal
-        let mut reliefs = 0u32;
-        let script: [(PressureSample, i64); 12] = [
-            (mem_sample(95.0, 95.0, 0), 0),
-            (mem_sample(95.0, 95.0, 5_000), 5_000),
-            (mem_sample(95.0, 95.0, 10_000), 10_000),
-            (mem_sample(95.0, 95.0, 15_000), 15_000),
-            (mem_sample(95.0, 95.0, 30_000), 30_000),
-            (mem_sample(10.0, 10.0, 40_000), 40_000),
-            (mem_sample(10.0, 10.0, 48_000), 48_000),
-            (mem_sample(10.0, 10.0, 56_000), 56_000),
-            (mem_sample(95.0, 95.0, 57_000), 57_000),
-            (mem_sample(95.0, 95.0, 62_000), 62_000),
-            (mem_sample(95.0, 95.0, 67_000), 67_000),
-            (mem_sample(95.0, 95.0, 72_000), 72_000),
-        ];
-        let mut levels = Vec::new();
-        for (sample, now) in script {
-            let lvl = m.observe(&sample, now);
-            if should_relieve(prev, lvl) {
-                reliefs += 1;
-            }
-            prev = lvl as u8;
-            levels.push(lvl as u8);
+        for t in (0..30_000).step_by(1000) {
+            assert_eq!(
+                m.observe(&with_own(95.0, Some(40.0), t), t),
+                ThrottleLevel::Normal
+            );
         }
-        assert_eq!(reliefs, 2, "one per escalation into L2: {levels:?}");
-        assert_eq!(levels[2], 2, "the first escalation reaches L2");
-        assert_eq!(levels[7], 0, "the machine fully recovered in between");
+        assert_eq!(external_cpu_pct(&with_own(95.0, Some(40.0), 0)), 55.0);
+        // Own load above the machine figure (counter granularity) floors at 0, never negative.
+        assert_eq!(external_cpu_pct(&with_own(10.0, Some(12.0), 0)), 0.0);
     }
 
     #[test]
-    fn relief_is_not_due_on_any_transition_other_than_into_sustained() {
-        // The matrix the governor's edge trigger must satisfy (including the skip straight
-        // from 0 to 2 that a future "jump" policy would introduce).
-        assert!(!should_relieve(0, ThrottleLevel::Normal));
-        assert!(!should_relieve(0, ThrottleLevel::High));
-        assert!(!should_relieve(1, ThrottleLevel::High));
-        assert!(!should_relieve(1, ThrottleLevel::Normal));
-        assert!(!should_relieve(2, ThrottleLevel::High));
-        assert!(!should_relieve(2, ThrottleLevel::Sustained));
-        assert!(should_relieve(1, ThrottleLevel::Sustained));
-        assert!(should_relieve(0, ThrottleLevel::Sustained));
+    fn external_load_at_enter_held_for_the_dwell_reaches_level_one() {
+        // Machine 99 %, own 10 %: external 89 % ≥ 85 %, held for the 5 s dwell → L1.
+        let mut m = ThrottleMachine::new(cfg());
+        assert_eq!(
+            m.observe(&with_own(99.0, Some(10.0), 0), 0),
+            ThrottleLevel::Normal
+        );
+        assert_eq!(
+            m.observe(&with_own(99.0, Some(10.0), 5_000), 5_000),
+            ThrottleLevel::High
+        );
+        // External load inside the band blocks the exit dwell just as machine load did.
+        for t in (6_000..30_000).step_by(1000) {
+            assert_eq!(
+                m.observe(&with_own(95.0, Some(20.0), t), t),
+                ThrottleLevel::High,
+                "external 75 % sits in the 65..85 band"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unmeasured_own_figure_uses_the_machine_reading() {
+        // `None` (first sample, a changed pid set, a failed read) is the conservative
+        // reading: the whole machine figure counts.
+        let mut m = ThrottleMachine::new(cfg());
+        m.observe(&with_own(90.0, None, 0), 0);
+        assert_eq!(
+            m.observe(&with_own(90.0, None, 5_000), 5_000),
+            ThrottleLevel::High
+        );
+    }
+
+    #[test]
+    fn level_two_through_cpu_alone_is_not_relieved() {
+        let script: Vec<_> = (0..12)
+            .map(|i| cpu_and_mem(99.0, 40.0, i * 5_000))
+            .collect();
+        let (levels, reliefs) = replay(&script);
+        assert_eq!(levels[2], 2, "CPU alone reaches level 2: {levels:?}");
+        assert!(
+            reliefs.is_empty(),
+            "CPU pressure frees no memory by unloading: {reliefs:?}"
+        );
+    }
+
+    #[test]
+    fn level_two_with_the_memory_arm_hot_is_relieved_on_the_transition() {
+        let script: Vec<_> = (0..6).map(|i| mem_sample(95.0, 95.0, i * 5_000)).collect();
+        let (levels, reliefs) = replay(&script);
+        assert_eq!(levels[2], 2);
+        assert_eq!(
+            reliefs,
+            vec![(2, ReliefTrigger::Transition)],
+            "exactly one relief, on the sample that entered level 2"
+        );
+    }
+
+    #[test]
+    fn memory_turning_hot_while_level_two_holds_relieves_exactly_once() {
+        let mut script: Vec<_> = (0..4).map(|i| cpu_and_mem(99.0, 40.0, i * 5_000)).collect();
+        // Level 2 holds on CPU; then memory climbs past its enter threshold and stays there.
+        script.extend((4..12).map(|i| cpu_and_mem(99.0, 95.0, i * 5_000)));
+        let (levels, reliefs) = replay(&script);
+        assert!(levels[2..].iter().all(|l| *l == 2), "{levels:?}");
+        assert_eq!(
+            reliefs,
+            vec![(4, ReliefTrigger::MemoryEscalation)],
+            "the first hot-memory sample relieves, and holding it never retries"
+        );
+    }
+
+    #[test]
+    fn leaving_level_two_and_reentering_starts_a_new_episode() {
+        let mut script = Vec::new();
+        let mut t = 0;
+        let mut push = |s: fn(f32, f32, i64) -> PressureSample, a: f32, b: f32, n: usize| {
+            for _ in 0..n {
+                script.push(s(a, b, t));
+                t += 5_000;
+            }
+        };
+        push(mem_sample, 95.0, 95.0, 5); // escalate to 2 on memory and hold
+        push(mem_sample, 10.0, 10.0, 6); // full recovery (exit dwell 8 s per step)
+        push(mem_sample, 95.0, 95.0, 5); // a fresh escalation
+        let (levels, reliefs) = replay(&script);
+        assert!(
+            levels.contains(&0),
+            "the machine recovered between: {levels:?}"
+        );
+        assert_eq!(
+            reliefs.len(),
+            2,
+            "one relief per episode, and a new episode may relieve again: {reliefs:?}"
+        );
+        assert!(reliefs
+            .iter()
+            .all(|(_, trigger)| *trigger == ReliefTrigger::Transition));
+    }
+
+    #[test]
+    fn stepping_down_from_two_to_one_ends_the_episode() {
+        // 2 → 1 → 2 is a new episode even without reaching 0: the episode ends when the level
+        // leaves 2.
+        let mut e = ReliefEpisode::default();
+        assert_eq!(
+            e.due(1, ThrottleLevel::Sustained, true),
+            Some(ReliefTrigger::Transition)
+        );
+        assert_eq!(e.due(2, ThrottleLevel::Sustained, true), None);
+        assert_eq!(e.due(2, ThrottleLevel::High, true), None);
+        assert_eq!(
+            e.due(1, ThrottleLevel::Sustained, true),
+            Some(ReliefTrigger::Transition)
+        );
+        // Below level 2 relief is never due, whatever memory does.
+        let mut e = ReliefEpisode::default();
+        assert_eq!(e.due(0, ThrottleLevel::High, true), None);
+        assert_eq!(e.due(0, ThrottleLevel::Normal, true), None);
+    }
+
+    #[test]
+    fn hot_arm_labels_name_the_cause() {
+        let m = ThrottleMachine::new(cfg());
+        assert_eq!(m.hot_arms(&with_own(99.0, Some(40.0), 0)).label(), "none");
+        assert_eq!(m.hot_arms(&with_own(99.0, Some(5.0), 0)).label(), "cpu");
+        assert_eq!(m.hot_arms(&mem_sample(95.0, 10.0, 0)).label(), "memory");
+        assert_eq!(
+            m.hot_arms(&cpu_and_mem(99.0, 95.0, 0)).label(),
+            "cpu+memory"
+        );
+        assert_eq!(m.hot_arms(&sample(10.0, Some(95.0), 0)).label(), "gpu");
     }
 }

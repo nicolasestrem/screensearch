@@ -15,6 +15,8 @@ use tokio::sync::{Mutex, Notify};
 use traits::*;
 use uuid::Uuid;
 
+#[path = "memory_retry.rs"]
+mod auto_retry;
 #[path = "memory_weekly.rs"]
 mod weekly;
 
@@ -27,6 +29,10 @@ pub struct MemoryRuntime {
     wake: Notify,
     stopping: AtomicBool,
     cancel: Arc<AtomicBool>,
+    /// Set when the claimed run reached `reports.run_deadline_secs` (`03 §8b` Bounds).
+    /// Distinct from `cancel`/`stopping`: a deadline settles FAILED and never requeues;
+    /// cleared at every claim by [`arm_cancel_for_claim`].
+    deadline_hit: AtomicBool,
     active: AtomicBool,
     inference_settled: AtomicBool,
     join: StdMutex<Option<tokio::task::JoinHandle<()>>>,
@@ -39,6 +45,7 @@ impl MemoryRuntime {
             wake: Notify::new(),
             stopping: AtomicBool::new(false),
             cancel: Arc::new(AtomicBool::new(false)),
+            deadline_hit: AtomicBool::new(false),
             active: AtomicBool::new(false),
             inference_settled: AtomicBool::new(false),
             join: StdMutex::new(None),
@@ -97,6 +104,7 @@ fn shutdown_requested(runtime: &MemoryRuntime) -> bool {
 /// the reset cannot erase a `stop()` that raced the claim and generation still stops
 /// cooperatively.
 fn arm_cancel_for_claim(runtime: &MemoryRuntime) {
+    runtime.deadline_hit.store(false, Ordering::Release);
     runtime.cancel.store(false, Ordering::Release);
     if runtime.stopping.load(Ordering::Acquire) {
         runtime.cancel.store(true, Ordering::Release);
@@ -355,7 +363,15 @@ struct RunSnapshot {
     /// configuration.
     #[serde(default)]
     advanced: Option<RunAdvancedSnapshot>,
+    /// The coverage rule the run is generated under (`03 §8c` Coverage outcome): `2` for
+    /// every run enqueued since sampling stopped counting as loss. Absent in older
+    /// snapshots; the saved note's frontmatter carries it when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    coverage_rule: Option<u32>,
 }
+
+/// The `03 §8c` coverage rule stamped on new runs: PARTIAL means real loss, never sampling.
+pub(crate) const COVERAGE_RULE: u32 = 2;
 
 /// The `file-only` slice a saved report depends on (`03 §8`, 0.4.5 D6): report depth and
 /// the answer sidecar launch parameters. Captured at enqueue so Retry/restart keeps the
@@ -368,6 +384,12 @@ struct RunAdvancedSnapshot {
     weekly_top_k: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     map_reduce_min_frames: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reply_budget: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_token_timeout_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run_deadline_secs: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ngl: Option<u32>,
     /// Captured device selector. The outer option is "was it captured", the inner one is
@@ -402,6 +424,9 @@ impl RunAdvancedSnapshot {
         Self {
             weekly_top_k: Some(advanced.reports.weekly_top_k),
             map_reduce_min_frames: Some(advanced.reports.map_reduce_min_frames),
+            reply_budget: Some(advanced.reports.reply_budget),
+            first_token_timeout_secs: Some(advanced.reports.first_token_timeout_secs),
+            run_deadline_secs: Some(advanced.reports.run_deadline_secs),
             ngl: Some(advanced.sidecar.ngl),
             device: Some(advanced.sidecar.device.clone()),
             ctx_size: Some(advanced.sidecar.ctx_size),
@@ -419,6 +444,15 @@ impl RunAdvancedSnapshot {
         }
         if let Some(value) = self.map_reduce_min_frames {
             effective.reports.map_reduce_min_frames = value;
+        }
+        if let Some(value) = self.reply_budget {
+            effective.reports.reply_budget = value;
+        }
+        if let Some(value) = self.first_token_timeout_secs {
+            effective.reports.first_token_timeout_secs = value;
+        }
+        if let Some(value) = self.run_deadline_secs {
+            effective.reports.run_deadline_secs = value;
         }
         if let Some(value) = self.ngl {
             effective.sidecar.ngl = value;
@@ -497,6 +531,10 @@ fn legacy_advanced(snapshot: &str) -> Option<RunAdvancedSnapshot> {
     Some(RunAdvancedSnapshot {
         weekly_top_k: legacy.reports_weekly_top_k,
         map_reduce_min_frames: legacy.reports_map_reduce_min_frames,
+        // Keys that never lived in the typed settings: the startup values apply.
+        reply_budget: None,
+        first_token_timeout_secs: None,
+        run_deadline_secs: None,
         ngl: legacy.sidecar_ngl,
         device,
         ctx_size: legacy.sidecar_ctx_size,
@@ -519,6 +557,7 @@ async fn snapshot(state: &AppState, config: MemorySettings) -> Result<String, Re
         report_settings,
         model_at_enqueue,
         advanced: Some(RunAdvancedSnapshot::capture(&state.advanced)),
+        coverage_rule: Some(COVERAGE_RULE),
     })
     .map_err(storage)
 }
@@ -561,6 +600,7 @@ async fn enqueue(
         config_snapshot: snapshot(state, config).await?,
         created_at: now,
         updated_at: now,
+        auto_retry: None,
     };
     let run = store.create_report_run(run).await.map_err(storage)?;
     tracing::info!(run_id=%run.run_id, window_start=run.window_start, window_end=run.window_end, explicit_range=run.requested_range.is_some(), "memory report enqueued");
@@ -825,12 +865,7 @@ pub async fn retry_memory_report(
             update_delivery(store.as_ref(), &mut item, ReportDeliveryState::Failed).await?;
         }
     }
-    run.phase = ReportRunPhase::Queued;
-    run.error = None;
-    if run.result.is_none() {
-        run.outcome = None;
-    }
-    run.updated_at = now_ms();
+    reopen_for_manual_retry(&mut run, now_ms());
     store
         .update_report_run(run.clone())
         .await
@@ -838,6 +873,19 @@ pub async fn retry_memory_report(
     runtime.wake.notify_one();
     notify(&app);
     Ok(run)
+}
+
+/// The `03 §8c` Retry transition: the same run back to queued with the failure cleared.
+/// Manual Retry requeues immediately, so it clears a pending automatic retry and keeps
+/// its attempt count.
+fn reopen_for_manual_retry(run: &mut ReportRun, now: i64) {
+    run.phase = ReportRunPhase::Queued;
+    run.error = None;
+    if run.result.is_none() {
+        run.outcome = None;
+    }
+    auto_retry::clear_pending(run);
+    run.updated_at = now;
 }
 #[tauri::command]
 pub async fn regenerate_memory_report(
@@ -891,6 +939,8 @@ pub async fn regenerate_memory_report(
         prior.requested_range.clone(),
     )
     .await?;
+    // `03 §8c`: Regenerate cancels the base run's pending automatic retry.
+    auto_retry::cancel_for_regenerate(store.as_ref(), &prior, now_ms()).await?;
     runtime.wake.notify_one();
     notify(&app);
     Ok(run)
@@ -1047,7 +1097,45 @@ fn run_advanced(
         .unwrap_or_else(|| state_advanced.clone())
 }
 
-async fn generate(state: &AppState, run: &mut ReportRun) -> Result<(), ReportError> {
+/// The `03 §8b` run deadline message: no new error code, the deadline named in the text.
+fn run_deadline_error(deadline_secs: u32) -> ReportError {
+    fail(
+        "GENERATION_FAILED",
+        &format!(
+            "Report generation did not finish within its {deadline_secs} s run deadline (reports.run_deadline_secs); retry after checking the local model."
+        ),
+    )
+}
+
+/// Bounds one claimed daily or weekly generation by its run deadline (`03 §8b` Bounds).
+/// On expiry the generation future is dropped — which aborts the in-flight report pass
+/// and its sidecar stream — `deadline_hit` is set and the run fails with
+/// [`run_deadline_error`]. The shared `cancel` flag is left alone, so a deadline is never
+/// mistaken for shutdown and never requeues; a `stop()` that races it still wins.
+async fn with_run_deadline<T>(
+    runtime: &MemoryRuntime,
+    deadline: tokio::time::Instant,
+    deadline_secs: u32,
+    generation: impl std::future::Future<Output = Result<T, ReportError>>,
+) -> Result<T, ReportError> {
+    match tokio::time::timeout_at(deadline, generation).await {
+        Ok(result) => result,
+        Err(_) => {
+            runtime.deadline_hit.store(true, Ordering::Release);
+            tracing::warn!(
+                deadline_secs,
+                "memory report run reached its run deadline; the generation was stopped"
+            );
+            Err(run_deadline_error(deadline_secs))
+        }
+    }
+}
+
+async fn generate(
+    state: &AppState,
+    run: &mut ReportRun,
+    claimed_at: tokio::time::Instant,
+) -> Result<(), ReportError> {
     if run.result.is_some() {
         return Ok(());
     }
@@ -1061,31 +1149,35 @@ async fn generate(state: &AppState, run: &mut ReportRun) -> Result<(), ReportErr
     // when neither is present does the startup configuration apply.
     let advanced = run_advanced(&state.advanced, &config, &run.config_snapshot);
     let answer = state.answer.lock().expect("answer slot").clone();
-    let report_config = ReportConfig {
-        daily_top_k: settings.reports_daily_top_k,
-        weekly_top_k: advanced.reports.weekly_top_k,
-        map_reduce_min_frames: advanced.reports.map_reduce_min_frames,
-        reply_budget: crate::REPORT_REPLY_BUDGET,
-    };
+    let report_config =
+        ReportConfig::from_settings(settings.reports_daily_top_k, &advanced.reports);
+    let deadline_secs = advanced.reports.run_deadline_secs;
+    let deadline = claimed_at + Duration::from_secs(u64::from(deadline_secs));
+    let runtime = &state.memory_runtime;
     let resolve = move || {
         let advanced = advanced.clone();
         async move { resolve_answer(answer.clone(), settings, &advanced) }
     };
     match run.kind {
         ReportRunKind::Daily => {
-            let execution = kernel::report_service::execute(
-                store.as_ref(),
-                kernel::report_service::ReportExecutionRequest {
-                    range: ReportRange::MemoryDaily,
-                    start: run.window_start,
-                    end: run.window_end,
-                    prompt: None,
-                    timezone: Some(run.timezone.as_str()),
-                    config: report_config,
-                },
-                resolve,
-                None,
-                &state.memory_runtime.cancel,
+            let execution = with_run_deadline(
+                runtime,
+                deadline,
+                deadline_secs,
+                kernel::report_service::execute(
+                    store.as_ref(),
+                    kernel::report_service::ReportExecutionRequest {
+                        range: ReportRange::MemoryDaily,
+                        start: run.window_start,
+                        end: run.window_end,
+                        prompt: None,
+                        timezone: Some(run.timezone.as_str()),
+                        config: report_config,
+                    },
+                    resolve,
+                    None,
+                    &state.memory_runtime.cancel,
+                ),
             )
             .await?;
             let evidence = store
@@ -1095,17 +1187,22 @@ async fn generate(state: &AppState, run: &mut ReportRun) -> Result<(), ReportErr
             save_execution(run, execution, evidence)
         }
         ReportRunKind::WeeklySynthesis => {
-            let execution = kernel::report_service::execute_weekly(
-                store.as_ref(),
-                kernel::report_service::WeeklyExecutionRequest {
-                    start: run.window_start,
-                    end: run.window_end,
-                    timezone: run.timezone.as_str(),
-                    config: report_config,
-                },
-                resolve,
-                None,
-                &state.memory_runtime.cancel,
+            let execution = with_run_deadline(
+                runtime,
+                deadline,
+                deadline_secs,
+                kernel::report_service::execute_weekly(
+                    store.as_ref(),
+                    kernel::report_service::WeeklyExecutionRequest {
+                        start: run.window_start,
+                        end: run.window_end,
+                        timezone: run.timezone.as_str(),
+                        config: report_config,
+                    },
+                    resolve,
+                    None,
+                    &state.memory_runtime.cancel,
+                ),
             )
             .await?;
             let evidence = store
@@ -1124,9 +1221,9 @@ fn save_execution(
 ) -> Result<(), ReportError> {
     let out = execution.output;
     let in_progress = requested_range_in_progress(run)?;
-    let partial = out.truncated
-        || !evidence.missing_frame_ids.is_empty()
-        || (in_progress && out.mode != ReportMode::Empty);
+    let missing_evidence = !evidence.missing_frame_ids.is_empty();
+    let partial =
+        out.truncated || missing_evidence || (in_progress && out.mode != ReportMode::Empty);
     let as_of = if in_progress {
         format!("**In-progress coverage:** Selected dates are covered only as of {} (UTC); the final selected day was still in progress at enqueue time.\n\n", chrono::DateTime::<chrono::Utc>::from_timestamp_millis(run.window_end).ok_or_else(||fail("INVALID_CONFIG","Invalid saved cutoff."))?.to_rfc3339())
     } else {
@@ -1140,11 +1237,15 @@ fn save_execution(
         ReportOutcome::Ok
     });
     run.result = Some(SavedReport {
-        markdown: if partial {
-            format!("{as_of}**Partial coverage:** This report uses sampled evidence and does not cover all requested activity.\n\n{}",out.markdown)
-        } else {
-            format!("{as_of}{}", out.markdown)
-        },
+        markdown: format!(
+            "{as_of}{}{}",
+            if partial {
+                loss_banner(engine_loss_causes(&out, missing_evidence))
+            } else {
+                String::new()
+            },
+            out.markdown
+        ),
         model: execution.model,
         frame_ids: out.frame_ids,
         session_ids: evidence.session_ids,
@@ -1163,11 +1264,48 @@ fn save_execution(
     Ok(())
 }
 
-/// The weekly PARTIAL lead names the concrete gaps (`03 §8e`) — days without complete
-/// saved daily coverage, bounded sampling or deleted evidence — instead of reusing the
-/// daily sampled-evidence sentence, which would misstate a week whose gap is specific days.
+/// The losses a PARTIAL report names (`03 §8c` Coverage outcome): sampled frames left
+/// unsummarized, the pass limit, a pass still blank after its retry and recorded evidence no
+/// longer retained. Sampling is never named — it is not loss. A `truncated` output with no
+/// specific engine cause still names a loss rather than an empty banner.
+fn engine_loss_causes(out: &ReportOutput, missing_evidence: bool) -> Vec<String> {
+    let mut causes: Vec<String> = Vec::new();
+    if out.frames_unsummarized > 0 {
+        causes.push(format!(
+            "{} of {} sampled frames could not be summarized",
+            out.frames_unsummarized, out.frames_sampled
+        ));
+    }
+    if out.pass_ceiling_reached {
+        causes.push("the pass limit was reached".into());
+    }
+    if out.blank_passes > 0 {
+        causes.push("a summary pass returned no text".into());
+    }
+    if missing_evidence || out.evidence_unreadable {
+        causes.push("some recorded evidence is no longer retained".into());
+    }
+    if out.truncated && causes.is_empty() {
+        causes.push("some planned evidence could not be summarized".into());
+    }
+    causes
+}
+
+/// `**Partial coverage:** cause; cause.` — empty when no loss is named (an in-progress
+/// range is explained by its own as-of lead).
+fn loss_banner(causes: Vec<String>) -> String {
+    if causes.is_empty() {
+        String::new()
+    } else {
+        format!("**Partial coverage:** {}.\n\n", causes.join("; "))
+    }
+}
+
+/// The weekly PARTIAL lead names the concrete gaps (`03 §8e`): days without complete saved
+/// daily coverage, then the engine's own losses (`03 §8c` Coverage outcome). Sampling is
+/// never named.
 fn weekly_partial_banner(
-    truncated: bool,
+    out: &ReportOutput,
     missing_evidence: bool,
     missing_local_dates: &[String],
 ) -> String {
@@ -1178,15 +1316,8 @@ fn weekly_partial_banner(
             missing_local_dates.join(", ")
         ));
     }
-    if truncated {
-        causes.push("sampling was bounded below the week's observed activity".into());
-    }
-    if missing_evidence {
-        causes.push(
-            "some evidence recorded by the week's daily reports has since been deleted".into(),
-        );
-    }
-    format!("**Partial coverage:** {}.\n\n", causes.join("; "))
+    causes.extend(engine_loss_causes(out, missing_evidence));
+    loss_banner(causes)
 }
 
 /// Saves a weekly synthesis with the `03 §8e` truthful statuses: `NO_DATA` for a week
@@ -1211,7 +1342,7 @@ fn save_weekly_execution(
         ReportOutcome::Ok
     });
     let banner = if partial && out.mode != ReportMode::Empty {
-        weekly_partial_banner(out.truncated, missing_evidence, &missing_local_dates)
+        weekly_partial_banner(&out, missing_evidence, &missing_local_dates)
     } else {
         String::new()
     };
@@ -1966,14 +2097,33 @@ fn settle_failed_generation(
     }
 }
 
-async fn process_run(state: &AppState, mut run: ReportRun) -> Result<(), ReportError> {
+/// The `03 §8c` automatic-retry step of a settle: only a settled FAILED run can schedule
+/// one; a shutdown requeue is never an attempt and leaves `auto_retry` untouched.
+fn auto_retry_on_settle(
+    run: &mut ReportRun,
+    settled: &FailedGeneration,
+    now: i64,
+) -> auto_retry::SettledRetry {
+    match settled {
+        FailedGeneration::Settled => auto_retry::after_settle(run, now),
+        FailedGeneration::Requeued => auto_retry::SettledRetry::NotEligible,
+    }
+}
+
+async fn process_run(
+    state: &AppState,
+    mut run: ReportRun,
+    claimed_at: tokio::time::Instant,
+) -> Result<(), ReportError> {
     let store = db(state)?;
     let config: RunSnapshot = serde_json::from_str(&run.config_snapshot).map_err(storage)?;
-    let settled = match generate(state, &mut run).await {
+    let settled = match generate(state, &mut run, claimed_at).await {
         Err(error) => {
             // Only `stop()` sets these flags. A genuine failure (e.g. model unavailable) that
             // coincides with a quit is requeued too, on purpose: the next start retries the run
             // and settles BLOCKED/FAILED then if the cause persists, so nothing is lost.
+            // A run deadline is not shutdown (`03 §8b`): it settles FAILED. A `stop()` that
+            // lands during or after it still wins and requeues.
             let interrupted = shutdown_requested(&state.memory_runtime);
             settle_failed_generation(&mut run, error, interrupted)
         }
@@ -1983,21 +2133,36 @@ async fn process_run(state: &AppState, mut run: ReportRun) -> Result<(), ReportE
             FailedGeneration::Settled
         }
     };
-    run.updated_at = now_ms();
+    let settled_at = now_ms();
+    // `03 §8c` automatic retry: the pending retry is written in the same store write as
+    // the FAILED settle, so the weekly missed-week sweep never sees one without the other.
+    // A shutdown requeue is not an attempt and never reaches this.
+    let retry = auto_retry_on_settle(&mut run, &settled, settled_at);
+    run.updated_at = settled_at;
     store
         .update_report_run(run.clone())
         .await
         .map_err(storage)?;
+    auto_retry::log_settled(&run, retry);
     if settled == FailedGeneration::Requeued {
         tracing::info!(run_id=%run.run_id, kind=?run.kind, "memory report run interrupted by shutdown; requeued for the next start");
         return Ok(());
     }
     // Error codes and messages are product-authored (no report text, OCR or chat_id), `03 §8c`.
-    tracing::info!(run_id=%run.run_id, kind=?run.kind, outcome=?run.outcome, frames_summarized=run.result.as_ref().map(|r|r.frames_summarized), error_code=run.error.as_ref().map(|e|e.code.as_str()), error_message=run.error.as_ref().map(|e|e.message.as_str()), "memory report generation finished");
+    tracing::info!(run_id=%run.run_id, kind=?run.kind, outcome=?run.outcome, frames_summarized=run.result.as_ref().map(|r|r.frames_summarized), run_deadline_hit=state.memory_runtime.deadline_hit.load(Ordering::Acquire), error_code=run.error.as_ref().map(|e|e.code.as_str()), error_message=run.error.as_ref().map(|e|e.message.as_str()), "memory report generation finished");
     let file_result = write_files(store.as_ref(), &run, &config).await;
     let telegram_result = deliver_telegram(state, &run, &config).await;
     file_result?;
     telegram_result?;
+    Ok(())
+}
+
+/// Fires due `03 §8c` automatic retries under the control lock, like the schedulers.
+async fn fire_due_auto_retries(state: &AppState) -> Result<(), ReportError> {
+    let store = db(state)?;
+    let _guard = state.memory_runtime.control.lock().await;
+    check_open(&state.memory_runtime)?;
+    auto_retry::fire_due(store.as_ref(), now_ms()).await?;
     Ok(())
 }
 
@@ -2038,6 +2203,9 @@ pub fn start(app: &AppHandle) {
             let result=async{
                 let mut batch_error = schedule_due(&state).await.err();
                 if let Err(error) = weekly::schedule_due(&state).await { batch_error.get_or_insert(error); }
+                // `03 §8c` automatic retry: after both cursors advanced (the catch-up cap
+                // check reads them), before listing, so a requeued run is claimed this pass.
+                if let Err(error) = fire_due_auto_retries(&state).await { batch_error.get_or_insert(error); }
                 let store=db(&state)?;
                 let mut runs=store.list_pending_report_runs().await.map_err(storage)?;
                 order_pending_runs(&mut runs);
@@ -2055,7 +2223,8 @@ pub fn start(app: &AppHandle) {
                     };
                     if claimed{
                         arm_cancel_for_claim(&runtime);notify(&handle);
-                        let result=process_run(&state,run).await;
+                        let claimed_at=tokio::time::Instant::now();
+                        let result=process_run(&state,run,claimed_at).await;
                         runtime.active.store(false,Ordering::Release);notify(&handle);
                         if let Err(error) = result { batch_error.get_or_insert(error); }
                     }else if run.result.is_some(){
@@ -2247,12 +2416,15 @@ fn telegram_enabled(config: &MemorySettings, kind: ReportRunKind) -> bool {
     }
 }
 
-async fn deliver_telegram(
-    state: &AppState,
+/// Records the `03 §8d` Telegram receipts of a settled run without sending: a skip
+/// receipt (disabled, not OK/PARTIAL, or blocked by an earlier revision) or the full
+/// immutable chunk intents in one transaction. Returns the run's receipts when chunks
+/// remain to send, `None` when there is nothing to send.
+async fn record_telegram_intents(
+    store: &dyn Store,
     run: &ReportRun,
     config: &RunSnapshot,
-) -> Result<(), ReportError> {
-    let store = db(state)?;
+) -> Result<Option<Vec<ReportDelivery>>, ReportError> {
     let mut receipts = store
         .list_report_deliveries(&run.run_id)
         .await
@@ -2282,7 +2454,7 @@ async fn deliver_telegram(
         ) {
             Some("No digest is sent for a no-data, blocked or failed report.")
         } else {
-            ancestor_delivery_block(store.as_ref(), run).await?
+            ancestor_delivery_block(store, run).await?
         };
         if let Some(reason) = skip {
             // A revisited run records its skip once, like `skip_delivery` does for files.
@@ -2292,7 +2464,7 @@ async fn deliver_telegram(
                     && d.state == ReportDeliveryState::Skipped
                     && d.error.as_ref().map(|error| error.message.as_str()) == Some(reason)
             }) {
-                return Ok(());
+                return Ok(None);
             }
             let mut item = delivery(
                 run,
@@ -2303,15 +2475,15 @@ async fn deliver_telegram(
             item.error = Some(fail("DELIVERY_FAILED", reason));
             store.create_report_delivery(item).await.map_err(storage)?;
             tracing::info!(run_id=%run.run_id, destination="telegram", state="skipped", outcome=?run.outcome, reason, "memory delivery skipped");
-            return Ok(());
+            return Ok(None);
         }
         let chat_id = config
             .memory
             .telegram_chat_id
             .clone()
             .ok_or_else(|| fail("INVALID_CONFIG", "Saved Telegram destination is missing."))?;
-        let Some(chunks) = saved_digest_chunks(store.as_ref(), run, &chat_id).await? else {
-            return Ok(());
+        let Some(chunks) = saved_digest_chunks(store, run, &chat_id).await? else {
+            return Ok(None);
         };
         let count = chunks.len() as u32;
         // One transaction persists the full immutable digest before any send.
@@ -2340,6 +2512,18 @@ async fn deliver_telegram(
             .await
             .map_err(storage)?;
     }
+    Ok(Some(receipts))
+}
+
+async fn deliver_telegram(
+    state: &AppState,
+    run: &ReportRun,
+    config: &RunSnapshot,
+) -> Result<(), ReportError> {
+    let store = db(state)?;
+    let Some(receipts) = record_telegram_intents(store.as_ref(), run, config).await? else {
+        return Ok(());
+    };
     let current = settings(store.as_ref()).await?;
     if !telegram_enabled(&current, run.kind)
         || state.memory_runtime.stopping.load(Ordering::Acquire)
@@ -2417,6 +2601,9 @@ async fn deliver_telegram(
         {
             break;
         }
+        // In flight from `sending` until the outcome is written: a session end in that window
+        // shows a shutdown block reason (`03 §7d`, `06` #168).
+        let in_flight = crate::session_end::TelegramSendInFlight::begin();
         let prior = item.state;
         item.state = ReportDeliveryState::Sending;
         item.attempt += 1;
@@ -2452,6 +2639,7 @@ async fn deliver_telegram(
         }
         let succeeded = item.state == ReportDeliveryState::Succeeded;
         update_delivery(store.as_ref(), &mut item, ReportDeliveryState::Sending).await?;
+        drop(in_flight);
         if !succeeded {
             break;
         }
@@ -3028,6 +3216,7 @@ mod tests {
             config_snapshot: "{}".into(),
             created_at: 1,
             updated_at: 1,
+            auto_retry: None,
         }
     }
     #[tokio::test]
@@ -3103,6 +3292,11 @@ mod tests {
                 frames_summarized: 1,
                 passes: 1,
                 truncated,
+                pass_ceiling_reached: false,
+                blank_passes: 0,
+                pass_retries: 0,
+                frames_unsummarized: 0,
+                evidence_unreadable: false,
             },
             model: Some("local-model".into()),
         };
@@ -3181,6 +3375,7 @@ mod tests {
             report_settings: Settings::default(),
             model_at_enqueue: None,
             advanced: None,
+            coverage_rule: None,
         };
         let mut first = run_fixture();
         first.run_id = uuid();
@@ -3243,6 +3438,7 @@ mod tests {
             report_settings: Settings::default(),
             model_at_enqueue: None,
             advanced: None,
+            coverage_rule: None,
         }
     }
 
@@ -3263,6 +3459,7 @@ mod tests {
             report_settings: Settings::default(),
             model_at_enqueue: None,
             advanced: Some(RunAdvancedSnapshot::capture(&advanced)),
+            coverage_rule: None,
         };
         let json = serde_json::to_string(&snapshot).unwrap();
         let restored: RunSnapshot = serde_json::from_str(&json).unwrap();
@@ -3294,6 +3491,199 @@ mod tests {
             effective.sidecar.idle_ttl_secs,
             startup.sidecar.idle_ttl_secs
         );
+    }
+
+    // ---- A160 (`03 §8b` Bounds, `03 §8c` Coverage outcome): run deadline, stamp, knobs ----
+
+    fn running_run() -> ReportRun {
+        let mut run = run_fixture();
+        run.phase = ReportRunPhase::Running;
+        run.outcome = None;
+        run.result = None;
+        run
+    }
+
+    #[tokio::test]
+    async fn run_deadline_settles_failed_with_deadline_message() {
+        let runtime = MemoryRuntime::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(50);
+        let error = with_run_deadline(
+            &runtime,
+            deadline,
+            3_600,
+            std::future::pending::<Result<(), ReportError>>(),
+        )
+        .await
+        .expect_err("a generation past its deadline fails");
+        assert_eq!(error.code, "GENERATION_FAILED");
+        assert!(
+            error.message.contains("3600 s run deadline"),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("reports.run_deadline_secs"));
+        assert!(runtime.deadline_hit.load(Ordering::Acquire));
+        assert!(
+            !runtime.cancel.load(Ordering::Acquire),
+            "a deadline never raises the shutdown flag"
+        );
+        // A generation that finishes in time is untouched.
+        let finished = with_run_deadline(
+            &MemoryRuntime::new(),
+            tokio::time::Instant::now() + Duration::from_secs(60),
+            3_600,
+            async { Ok::<u32, ReportError>(7) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(finished, 7);
+    }
+
+    #[tokio::test]
+    async fn run_deadline_is_failed_not_requeued() {
+        let runtime = MemoryRuntime::new();
+        let error = with_run_deadline(
+            &runtime,
+            tokio::time::Instant::now() + Duration::from_millis(20),
+            600,
+            std::future::pending::<Result<(), ReportError>>(),
+        )
+        .await
+        .unwrap_err();
+        let mut run = running_run();
+        let interrupted = shutdown_requested(&runtime);
+        assert!(!interrupted, "a deadline is not shutdown");
+        assert_eq!(
+            settle_failed_generation(&mut run, error, interrupted),
+            FailedGeneration::Settled
+        );
+        assert_eq!(run.phase, ReportRunPhase::Finished);
+        assert_eq!(run.outcome, Some(ReportOutcome::Failed));
+        let error = run.error.expect("deadline error is persisted");
+        assert_eq!(error.code, "GENERATION_FAILED");
+        assert!(error.message.contains("run deadline"));
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_a_deadline_still_requeues() {
+        let runtime = MemoryRuntime::new();
+        let error = with_run_deadline(
+            &runtime,
+            tokio::time::Instant::now() + Duration::from_millis(20),
+            600,
+            std::future::pending::<Result<(), ReportError>>(),
+        )
+        .await
+        .unwrap_err();
+        // `stop()` lands while the deadline settles: shutdown wins.
+        runtime.stopping.store(true, Ordering::Release);
+        runtime.cancel.store(true, Ordering::Release);
+        let mut run = running_run();
+        assert_eq!(
+            settle_failed_generation(&mut run, error, shutdown_requested(&runtime)),
+            FailedGeneration::Requeued
+        );
+        assert_eq!(run.phase, ReportRunPhase::Queued);
+        assert_eq!(run.error, None);
+    }
+
+    #[test]
+    fn deadline_flag_is_cleared_at_the_next_claim() {
+        let runtime = MemoryRuntime::new();
+        runtime.deadline_hit.store(true, Ordering::Release);
+        arm_cancel_for_claim(&runtime);
+        assert!(!runtime.deadline_hit.load(Ordering::Acquire));
+        assert!(!runtime.cancel.load(Ordering::Acquire));
+        // A shutdown that already began is still re-asserted at the claim.
+        runtime.deadline_hit.store(true, Ordering::Release);
+        runtime.stopping.store(true, Ordering::Release);
+        arm_cancel_for_claim(&runtime);
+        assert!(!runtime.deadline_hit.load(Ordering::Acquire));
+        assert!(runtime.cancel.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn new_runs_carry_coverage_rule_2_and_old_runs_parse_without_it() {
+        let snapshot = RunSnapshot {
+            version: 1,
+            memory: MemorySettings::default(),
+            report_settings: Settings::default(),
+            model_at_enqueue: None,
+            advanced: Some(RunAdvancedSnapshot::capture(&AdvancedConfig::default())),
+            coverage_rule: Some(COVERAGE_RULE),
+        };
+        let json = serde_json::to_string(&snapshot).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["coverage_rule"], 2);
+        // The note frontmatter reads the stamp from the run's snapshot.
+        let mut run = run_fixture();
+        run.config_snapshot = json;
+        run.outcome = Some(ReportOutcome::Ok);
+        let note = crate::memory_files::daily_note(&run, None).unwrap();
+        let metadata = crate::memory_files::parse_frontmatter(&note).unwrap();
+        assert_eq!(metadata.coverage_rule, Some(2));
+        assert_eq!(metadata.schema, 1, "an additive key needs no schema bump");
+        // A snapshot written before the stamp still parses and carries none.
+        let mut old_value = value.clone();
+        old_value
+            .as_object_mut()
+            .unwrap()
+            .remove("coverage_rule")
+            .expect("the stamp was written");
+        let old = old_value.to_string();
+        let parsed: RunSnapshot = serde_json::from_str(&old).unwrap();
+        assert_eq!(parsed.coverage_rule, None);
+        let mut legacy = run_fixture();
+        legacy.config_snapshot = old;
+        legacy.outcome = Some(ReportOutcome::Ok);
+        let note = crate::memory_files::daily_note(&legacy, None).unwrap();
+        assert!(!note.contains("coverage_rule"));
+        assert_eq!(
+            crate::memory_files::parse_frontmatter(&note)
+                .unwrap()
+                .coverage_rule,
+            None
+        );
+    }
+
+    #[test]
+    fn reply_budget_setting_replaces_the_constant_for_daily_weekly_and_recall() {
+        let mut enqueued = AdvancedConfig::default();
+        enqueued.reports.reply_budget = 4_096;
+        enqueued.reports.first_token_timeout_secs = 45;
+        enqueued.reports.run_deadline_secs = 900;
+        let snapshot = RunSnapshot {
+            version: 1,
+            memory: MemorySettings::default(),
+            report_settings: Settings::default(),
+            model_at_enqueue: None,
+            advanced: Some(RunAdvancedSnapshot::capture(&enqueued)),
+            coverage_rule: Some(COVERAGE_RULE),
+        };
+        let json = serde_json::to_string(&snapshot).unwrap();
+        let restored: RunSnapshot = serde_json::from_str(&json).unwrap();
+        // A later `advanced.toml` edit does not change a resumed daily/weekly run.
+        let mut startup = AdvancedConfig::default();
+        startup.reports.reply_budget = 1_024;
+        startup.reports.first_token_timeout_secs = 300;
+        startup.reports.run_deadline_secs = 7_200;
+        let effective = run_advanced(&startup, &restored, &json);
+        let daily_and_weekly = ReportConfig::from_settings(40, &effective.reports);
+        assert_eq!(daily_and_weekly.reply_budget, 4_096);
+        assert_eq!(daily_and_weekly.first_token_timeout_secs, 45);
+        assert_eq!(effective.reports.run_deadline_secs, 900);
+        // On-demand Recall reads the startup configuration directly.
+        let recall = ReportConfig::from_settings(40, &startup.reports);
+        assert_eq!(recall.reply_budget, 1_024);
+        assert_eq!(recall.first_token_timeout_secs, 300);
+        // A snapshot captured before these keys existed follows the startup values.
+        let mut older = RunAdvancedSnapshot::capture(&enqueued);
+        older.reply_budget = None;
+        older.first_token_timeout_secs = None;
+        older.run_deadline_secs = None;
+        let resolved = older.resolve(&startup);
+        assert_eq!(resolved.reports.reply_budget, 1_024);
+        assert_eq!(resolved.reports.run_deadline_secs, 7_200);
     }
 
     #[test]
@@ -3345,6 +3735,7 @@ mod tests {
             report_settings: Settings::default(),
             model_at_enqueue: None,
             advanced: Some(RunAdvancedSnapshot::capture(&captured)),
+            coverage_rule: None,
         };
         let json = serde_json::to_string(&snapshot).unwrap();
         let effective = run_advanced(&startup, &snapshot, &json);
@@ -3496,6 +3887,11 @@ mod tests {
                 frames_summarized: 2,
                 passes: 2,
                 truncated,
+                pass_ceiling_reached: false,
+                blank_passes: 0,
+                pass_retries: 0,
+                frames_unsummarized: 0,
+                evidence_unreadable: false,
             },
             model: Some("local-model".into()),
             daily_run_ids: vec!["daily-run-a".into(), "daily-run-b".into()],
@@ -3519,7 +3915,8 @@ mod tests {
                     daily_top_k: 24,
                     weekly_top_k: 200,
                     map_reduce_min_frames: 24,
-                    reply_budget: crate::REPORT_REPLY_BUDGET,
+                    reply_budget: traits::ReportsAdvanced::default().reply_budget,
+                    first_token_timeout_secs: 120,
                 },
             },
             || async {
@@ -3707,7 +4104,8 @@ mod tests {
             session_ids: vec![7],
             missing_frame_ids: vec![],
         };
-        // Truncated output is PARTIAL with a bounded-sampling banner naming no dates.
+        // Truncated output is PARTIAL with a loss banner naming no dates and never sampling
+        // (`03 §8c` Coverage outcome).
         let mut truncated = weekly_run_fixture();
         save_weekly_execution(
             &mut truncated,
@@ -3717,7 +4115,8 @@ mod tests {
         .unwrap();
         assert_eq!(truncated.outcome, Some(ReportOutcome::Partial));
         let saved = truncated.result.as_ref().unwrap();
-        assert!(saved.markdown.contains("sampling was bounded"));
+        assert!(saved.markdown.contains("could not be summarized"));
+        assert!(!saved.markdown.contains("sampl"));
         assert!(!saved
             .markdown
             .contains("missing complete saved daily coverage"));
@@ -3738,7 +4137,7 @@ mod tests {
             .as_ref()
             .unwrap()
             .markdown
-            .contains("has since been deleted"));
+            .contains("some recorded evidence is no longer retained"));
         // Complete measured coverage is OK, with no banner at all.
         let mut complete = weekly_run_fixture();
         save_weekly_execution(
@@ -3756,39 +4155,71 @@ mod tests {
         assert_eq!(saved.frames_summarized, 2);
     }
 
-    #[test]
-    fn daily_run_partial_wording_is_unchanged() {
-        // The daily save path keeps its exact sampled-evidence wording (`03 §8c`);
-        // the weekly banner change must not leak into daily output.
+    fn daily_output(frames_sampled: u32, frames_summarized: u32) -> ReportOutput {
+        ReportOutput {
+            markdown: "Observed activity".into(),
+            frame_ids: (1..=i64::from(frames_summarized)).collect(),
+            cited_frame_ids: (1..=i64::from(frames_summarized)).collect(),
+            mode: ReportMode::MapReduce,
+            periods_total: 1,
+            periods_covered: 1,
+            frames_sampled,
+            frames_summarized,
+            passes: 3,
+            truncated: frames_summarized < frames_sampled,
+            pass_ceiling_reached: false,
+            blank_passes: 0,
+            pass_retries: 0,
+            frames_unsummarized: frames_sampled - frames_summarized,
+            evidence_unreadable: false,
+        }
+    }
+
+    fn save_daily(output: ReportOutput, missing_frame_ids: Vec<i64>) -> ReportRun {
         let mut run = run_fixture();
         save_execution(
             &mut run,
             kernel::report_service::ReportExecution {
-                output: ReportOutput {
-                    markdown: "Observed activity".into(),
-                    frame_ids: vec![1],
-                    cited_frame_ids: vec![1],
-                    mode: ReportMode::SinglePass,
-                    periods_total: 1,
-                    periods_covered: 1,
-                    frames_sampled: 1,
-                    frames_summarized: 1,
-                    passes: 1,
-                    truncated: true,
-                },
+                output,
                 model: Some("local-model".into()),
             },
             ReportEvidence {
                 session_ids: vec![],
-                missing_frame_ids: vec![],
+                missing_frame_ids,
             },
         )
         .unwrap();
+        run
+    }
+
+    #[test]
+    fn daily_partial_banner_names_the_loss() {
+        // `03 §8c` Coverage outcome: the banner names the loss that occurred, never
+        // "sampled evidence".
+        let run = save_daily(daily_output(40, 31), vec![]);
         assert_eq!(run.outcome, Some(ReportOutcome::Partial));
         assert_eq!(
             run.result.as_ref().unwrap().markdown,
-            "**Partial coverage:** This report uses sampled evidence and does not cover all requested activity.\n\nObserved activity"
+            "**Partial coverage:** 9 of 40 sampled frames could not be summarized.\n\nObserved activity"
         );
+        let mut output = daily_output(40, 40);
+        output.truncated = true;
+        output.pass_ceiling_reached = true;
+        output.blank_passes = 1;
+        let run = save_daily(output, vec![7]);
+        assert_eq!(
+            run.result.as_ref().unwrap().markdown,
+            "**Partial coverage:** the pass limit was reached; a summary pass returned no text; some recorded evidence is no longer retained.\n\nObserved activity"
+        );
+    }
+
+    #[test]
+    fn daily_sampling_alone_is_ok_without_a_banner() {
+        // 40 sampled frames of a much denser day, all summarized: OK, no banner.
+        let run = save_daily(daily_output(40, 40), vec![]);
+        assert_eq!(run.outcome, Some(ReportOutcome::Ok));
+        assert_eq!(run.result.as_ref().unwrap().markdown, "Observed activity");
+        assert!(!run.result.as_ref().unwrap().truncated);
     }
 
     #[tokio::test]
@@ -4183,5 +4614,590 @@ mod tests {
         duplicate.run_id = uuid();
         let reused = store.create_report_run(duplicate).await.unwrap();
         assert_eq!(reused.run_id, base.run_id);
+    }
+
+    // ---- A157 (`03 §8c` Automatic retry): bounded requeue of failed scheduled runs ----
+
+    const DAILY_SCHEDULE: &str = "daily-schedule";
+    /// A fixed settle instant for the time seam (UTC ms); every retry decision takes `now`.
+    const SETTLED_AT: i64 = 1_800_000_000_000;
+
+    fn scheduled_running(kind: ReportRunKind) -> ReportRun {
+        let mut run = run_fixture();
+        run.run_id = format!("scheduled-{kind:?}");
+        run.kind = kind;
+        run.schedule_id = Some(DAILY_SCHEDULE.into());
+        run.phase = ReportRunPhase::Running;
+        run.outcome = None;
+        run.result = None;
+        run
+    }
+
+    /// The real settle path of `process_run`: classification, then the retry step.
+    fn settle(
+        run: &mut ReportRun,
+        code: &str,
+        interrupted: bool,
+        now: i64,
+    ) -> (FailedGeneration, auto_retry::SettledRetry) {
+        let settled = settle_failed_generation(run, fail(code, "fixture failure"), interrupted);
+        let retry = auto_retry_on_settle(run, &settled, now);
+        run.updated_at = now;
+        (settled, retry)
+    }
+
+    async fn enable_daily_schedule(store: &SqliteStore, schedule_id: &str, cursor_end: i64) {
+        store
+            .set_setting("memory.schedule.enabled", "true")
+            .await
+            .unwrap();
+        let state = ReportScheduleState {
+            schedule_id: schedule_id.into(),
+            activated_at: 0,
+            last_window_end: Some(cursor_end),
+            gap_start: None,
+            gap_end: None,
+        };
+        store
+            .set_setting(SCHEDULE_STATE, &serde_json::to_string(&state).unwrap())
+            .await
+            .unwrap();
+    }
+
+    fn pending_at(run: &ReportRun) -> Option<i64> {
+        run.auto_retry.and_then(|retry| retry.next_attempt_at)
+    }
+
+    #[tokio::test]
+    async fn scheduled_failed_daily_requeued_after_backoff() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut run = scheduled_running(ReportRunKind::Daily);
+        enable_daily_schedule(&store, DAILY_SCHEDULE, run.window_end).await;
+        store.create_report_run(run.clone()).await.unwrap();
+        let (settled, retry) = settle(&mut run, "GENERATION_FAILED", false, SETTLED_AT);
+        assert_eq!(settled, FailedGeneration::Settled);
+        let due = SETTLED_AT + auto_retry::AUTO_RETRY_DELAYS_MS[0];
+        assert_eq!(
+            retry,
+            auto_retry::SettledRetry::Scheduled {
+                attempt: 1,
+                at: due
+            }
+        );
+        // FAILED and the pending retry land in one write.
+        store.update_report_run(run.clone()).await.unwrap();
+        let stored = store.get_report_run(&run.run_id).await.unwrap().unwrap();
+        assert_eq!(stored.outcome, Some(ReportOutcome::Failed));
+        assert_eq!(pending_at(&stored), Some(due));
+        assert!(stored.auto_retry_pending());
+
+        // Not before the 15 min backoff.
+        assert_eq!(auto_retry::fire_due(&store, due - 1).await.unwrap(), 0);
+        let waiting = store.get_report_run(&run.run_id).await.unwrap().unwrap();
+        assert_eq!(waiting.phase, ReportRunPhase::Finished);
+        assert_eq!(waiting.outcome, Some(ReportOutcome::Failed));
+
+        // At the backoff the same run is requeued: same identity, window and snapshot.
+        assert_eq!(auto_retry::fire_due(&store, due).await.unwrap(), 1);
+        let requeued = store.get_report_run(&run.run_id).await.unwrap().unwrap();
+        assert_eq!(requeued.phase, ReportRunPhase::Queued);
+        assert_eq!(requeued.outcome, None);
+        assert_eq!(requeued.error, None);
+        assert_eq!(
+            requeued.auto_retry,
+            Some(ReportAutoRetry {
+                attempts: 1,
+                next_attempt_at: None
+            })
+        );
+        assert_eq!(
+            (
+                requeued.window_start,
+                requeued.window_end,
+                &requeued.config_snapshot
+            ),
+            (run.window_start, run.window_end, &run.config_snapshot)
+        );
+        assert!(store
+            .list_pending_report_runs()
+            .await
+            .unwrap()
+            .iter()
+            .any(|pending| pending.run_id == run.run_id));
+        assert!(store.claim_report_run(&run.run_id, due).await.unwrap());
+        // A requeued run is no longer due.
+        assert_eq!(auto_retry::fire_due(&store, due * 2).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn auto_retry_bounded_and_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("retry.db");
+        let mut run = scheduled_running(ReportRunKind::Daily);
+        let mut now = SETTLED_AT;
+        {
+            let store = SqliteStore::open_path(&db_path).unwrap();
+            enable_daily_schedule(&store, DAILY_SCHEDULE, run.window_end).await;
+            store.create_report_run(run.clone()).await.unwrap();
+            settle(&mut run, "GENERATION_FAILED", false, now);
+            store.update_report_run(run.clone()).await.unwrap();
+        }
+        let mut attempts_seen = Vec::new();
+        for (index, delay) in auto_retry::AUTO_RETRY_DELAYS_MS.iter().enumerate() {
+            // The pending UTC time is read back from disk by a fresh store (a restart).
+            let store = SqliteStore::open_path(&db_path).unwrap();
+            store.recover_report_work(now).await.unwrap();
+            let stored = store.get_report_run(&run.run_id).await.unwrap().unwrap();
+            assert_eq!(pending_at(&stored), Some(now + delay));
+            assert_eq!(
+                auto_retry::fire_due(&store, now + delay - 1).await.unwrap(),
+                0
+            );
+            now += delay;
+            assert_eq!(auto_retry::fire_due(&store, now).await.unwrap(), 1);
+            assert!(store.claim_report_run(&run.run_id, now).await.unwrap());
+            run = store.get_report_run(&run.run_id).await.unwrap().unwrap();
+            attempts_seen.push(run.auto_retry.unwrap().attempts);
+            assert_eq!(run.auto_retry.unwrap().attempts as usize, index + 1);
+            // A restart while the retried attempt runs keeps the attempt count.
+            store.recover_report_work(now).await.unwrap();
+            let recovered = store.get_report_run(&run.run_id).await.unwrap().unwrap();
+            assert_eq!(recovered.phase, ReportRunPhase::Queued);
+            assert_eq!(recovered.auto_retry, run.auto_retry);
+            assert!(store.claim_report_run(&run.run_id, now).await.unwrap());
+            run = store.get_report_run(&run.run_id).await.unwrap().unwrap();
+            let (_, retry) = settle(&mut run, "STORE_ERROR", false, now);
+            store.update_report_run(run.clone()).await.unwrap();
+            if index + 1 < auto_retry::AUTO_RETRY_MAX as usize {
+                assert!(matches!(
+                    retry,
+                    auto_retry::SettledRetry::Scheduled { attempt, .. } if attempt as usize == index + 2
+                ));
+            } else {
+                assert_eq!(
+                    retry,
+                    auto_retry::SettledRetry::Exhausted {
+                        attempts: auto_retry::AUTO_RETRY_MAX
+                    }
+                );
+            }
+        }
+        assert_eq!(attempts_seen, vec![1, 2]);
+        // Exhausted: terminal FAILED, never due again.
+        let store = SqliteStore::open_path(&db_path).unwrap();
+        let terminal = store.get_report_run(&run.run_id).await.unwrap().unwrap();
+        assert_eq!(terminal.outcome, Some(ReportOutcome::Failed));
+        assert!(!terminal.auto_retry_pending());
+        assert_eq!(auto_retry::fire_due(&store, i64::MAX).await.unwrap(), 0);
+    }
+
+    #[test]
+    fn manual_range_and_revision_runs_not_auto_retried() {
+        let mut manual = scheduled_running(ReportRunKind::Daily);
+        manual.schedule_id = None;
+        let mut range = scheduled_running(ReportRunKind::Daily);
+        range.schedule_id = None;
+        range.requested_range = Some(MemoryReportRange {
+            start_date: "1970-01-01".into(),
+            end_date: "1970-01-01".into(),
+        });
+        let mut revision = scheduled_running(ReportRunKind::WeeklySynthesis);
+        revision.revision_of = Some("base".into());
+        for mut run in [manual, range, revision] {
+            let (_, retry) = settle(&mut run, "GENERATION_FAILED", false, SETTLED_AT);
+            assert_eq!(
+                retry,
+                auto_retry::SettledRetry::NotEligible,
+                "{}",
+                run.run_id
+            );
+            assert_eq!(run.outcome, Some(ReportOutcome::Failed));
+            assert_eq!(run.auto_retry, None);
+        }
+    }
+
+    #[test]
+    fn blocked_and_invalid_config_not_auto_retried() {
+        for code in ["MODEL_UNAVAILABLE", "SOURCE_UNAVAILABLE", "INVALID_CONFIG"] {
+            let mut run = scheduled_running(ReportRunKind::Daily);
+            let (_, retry) = settle(&mut run, code, false, SETTLED_AT);
+            assert_eq!(retry, auto_retry::SettledRetry::NotEligible, "{code}");
+            assert_eq!(run.auto_retry, None, "{code}");
+        }
+        // Both approved codes are retried, for either kind.
+        for (code, kind) in [
+            ("GENERATION_FAILED", ReportRunKind::Daily),
+            ("STORE_ERROR", ReportRunKind::WeeklySynthesis),
+        ] {
+            let mut run = scheduled_running(kind);
+            let (_, retry) = settle(&mut run, code, false, SETTLED_AT);
+            assert!(
+                matches!(
+                    retry,
+                    auto_retry::SettledRetry::Scheduled { attempt: 1, .. }
+                ),
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn shutdown_cancel_requeues_without_consuming_attempt() {
+        let mut run = scheduled_running(ReportRunKind::Daily);
+        run.auto_retry = Some(ReportAutoRetry {
+            attempts: 1,
+            next_attempt_at: None,
+        });
+        let (settled, retry) = settle(&mut run, "GENERATION_FAILED", true, SETTLED_AT);
+        assert_eq!(settled, FailedGeneration::Requeued);
+        assert_eq!(retry, auto_retry::SettledRetry::NotEligible);
+        assert_eq!(run.phase, ReportRunPhase::Queued);
+        assert_eq!(run.outcome, None);
+        assert_eq!(
+            run.auto_retry,
+            Some(ReportAutoRetry {
+                attempts: 1,
+                next_attempt_at: None
+            }),
+            "a shutdown is not an attempt"
+        );
+    }
+
+    #[test]
+    fn deadline_failure_consumes_an_attempt() {
+        // A run deadline (`03 §8b`) settles FAILED/GENERATION_FAILED, not a shutdown
+        // requeue, so it uses one automatic retry.
+        let mut run = scheduled_running(ReportRunKind::Daily);
+        let settled = settle_failed_generation(&mut run, run_deadline_error(3_600), false);
+        let retry = auto_retry_on_settle(&mut run, &settled, SETTLED_AT);
+        assert_eq!(settled, FailedGeneration::Settled);
+        assert_eq!(
+            retry,
+            auto_retry::SettledRetry::Scheduled {
+                attempt: 1,
+                at: SETTLED_AT + auto_retry::AUTO_RETRY_DELAYS_MS[0]
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn disabled_schedule_cancels_pending_retry() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut run = scheduled_running(ReportRunKind::Daily);
+        store.create_report_run(run.clone()).await.unwrap();
+        settle(&mut run, "GENERATION_FAILED", false, SETTLED_AT);
+        store.update_report_run(run.clone()).await.unwrap();
+        // The daily schedule is off when the retry falls due (R4: the retry stops).
+        let due = SETTLED_AT + auto_retry::AUTO_RETRY_DELAYS_MS[0];
+        assert_eq!(auto_retry::fire_due(&store, due).await.unwrap(), 0);
+        let cancelled = store.get_report_run(&run.run_id).await.unwrap().unwrap();
+        assert_eq!(cancelled.phase, ReportRunPhase::Finished);
+        assert_eq!(cancelled.outcome, Some(ReportOutcome::Failed));
+        assert_eq!(
+            cancelled.auto_retry,
+            Some(ReportAutoRetry {
+                attempts: 0,
+                next_attempt_at: None
+            })
+        );
+        // Re-enabling later does not revive a cancelled retry.
+        enable_daily_schedule(&store, DAILY_SCHEDULE, run.window_end).await;
+        assert_eq!(auto_retry::fire_due(&store, due * 2).await.unwrap(), 0);
+
+        // A schedule re-enabled under a new id does not own the old run either.
+        let mut other = scheduled_running(ReportRunKind::Daily);
+        other.run_id = "replaced-schedule-run".into();
+        other.schedule_id = Some("previous-schedule".into());
+        store.create_report_run(other.clone()).await.unwrap();
+        settle(&mut other, "GENERATION_FAILED", false, SETTLED_AT);
+        store.update_report_run(other.clone()).await.unwrap();
+        assert_eq!(
+            auto_retry::due_action(
+                &other,
+                Some(&auto_retry::ScheduleOwner {
+                    schedule_id: DAILY_SCHEDULE.into(),
+                    cursor_end: Some(other.window_end)
+                })
+            ),
+            auto_retry::DueAction::Cancel("the owning schedule was replaced")
+        );
+        assert_eq!(auto_retry::fire_due(&store, due).await.unwrap(), 0);
+        assert!(!store
+            .get_report_run(&other.run_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .auto_retry_pending());
+    }
+
+    #[test]
+    fn window_older_than_cap_not_retried() {
+        let day = 24 * 60 * 60 * 1000;
+        let owner = |cursor_end| auto_retry::ScheduleOwner {
+            schedule_id: DAILY_SCHEDULE.into(),
+            cursor_end: Some(cursor_end),
+        };
+        let mut daily = scheduled_running(ReportRunKind::Daily);
+        settle(&mut daily, "GENERATION_FAILED", false, SETTLED_AT);
+        // Six newer windows behind the cursor: still one of the 7 most recent.
+        assert_eq!(
+            auto_retry::due_action(&daily, Some(&owner(daily.window_end + 6 * day))),
+            auto_retry::DueAction::Requeue { attempt: 1 }
+        );
+        // A DST-shortened day still counts as a whole window.
+        assert_eq!(
+            auto_retry::due_action(&daily, Some(&owner(daily.window_end + 6 * day + 3_600_000))),
+            auto_retry::DueAction::Requeue { attempt: 1 }
+        );
+        assert_eq!(
+            auto_retry::due_action(&daily, Some(&owner(daily.window_end + 7 * day))),
+            auto_retry::DueAction::Cancel("the window is older than the catch-up cap")
+        );
+        let mut weekly = scheduled_running(ReportRunKind::WeeklySynthesis);
+        settle(&mut weekly, "GENERATION_FAILED", false, SETTLED_AT);
+        assert_eq!(
+            auto_retry::due_action(&weekly, Some(&owner(weekly.window_end + 3 * 7 * day))),
+            auto_retry::DueAction::Requeue { attempt: 1 }
+        );
+        assert_eq!(
+            auto_retry::due_action(&weekly, Some(&owner(weekly.window_end + 4 * 7 * day))),
+            auto_retry::DueAction::Cancel("the window is older than the catch-up cap")
+        );
+        assert_eq!(
+            auto_retry::due_action(&weekly, None),
+            auto_retry::DueAction::Cancel("the owning schedule is disabled")
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_retry_clears_pending_auto_retry() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut run = scheduled_running(ReportRunKind::Daily);
+        enable_daily_schedule(&store, DAILY_SCHEDULE, run.window_end).await;
+        store.create_report_run(run.clone()).await.unwrap();
+        run.auto_retry = Some(ReportAutoRetry {
+            attempts: 1,
+            next_attempt_at: None,
+        });
+        settle(&mut run, "GENERATION_FAILED", false, SETTLED_AT);
+        assert!(run.auto_retry_pending());
+        store.update_report_run(run.clone()).await.unwrap();
+        reopen_for_manual_retry(&mut run, SETTLED_AT + 1);
+        store.update_report_run(run.clone()).await.unwrap();
+        let reopened = store.get_report_run(&run.run_id).await.unwrap().unwrap();
+        assert_eq!(reopened.phase, ReportRunPhase::Queued);
+        assert_eq!(reopened.outcome, None);
+        assert_eq!(reopened.error, None);
+        assert_eq!(
+            reopened.auto_retry,
+            Some(ReportAutoRetry {
+                attempts: 1,
+                next_attempt_at: None
+            }),
+            "manual Retry keeps the attempt count"
+        );
+        assert_eq!(auto_retry::fire_due(&store, i64::MAX).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn regenerate_cancels_base_auto_retry() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut base = scheduled_running(ReportRunKind::Daily);
+        store.create_report_run(base.clone()).await.unwrap();
+        settle(&mut base, "GENERATION_FAILED", false, SETTLED_AT);
+        store.update_report_run(base.clone()).await.unwrap();
+        let mut revision = base.clone();
+        revision.run_id = "revision".into();
+        revision.revision_of = Some(base.run_id.clone());
+        revision.auto_retry = None;
+        store.create_report_run(revision.clone()).await.unwrap();
+        // Regenerating from the base or from a later revision cancels the base's retry.
+        for prior in [&revision, &base] {
+            let mut pending = store.get_report_run(&base.run_id).await.unwrap().unwrap();
+            pending.auto_retry = Some(ReportAutoRetry {
+                attempts: 0,
+                next_attempt_at: Some(SETTLED_AT + 1),
+            });
+            store.update_report_run(pending).await.unwrap();
+            auto_retry::cancel_for_regenerate(&store, prior, SETTLED_AT + 2)
+                .await
+                .unwrap();
+            let cancelled = store.get_report_run(&base.run_id).await.unwrap().unwrap();
+            assert!(!cancelled.auto_retry_pending(), "{}", prior.run_id);
+            assert_eq!(cancelled.outcome, Some(ReportOutcome::Failed));
+        }
+        assert_eq!(auto_retry::fire_due(&store, i64::MAX).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn retried_success_writes_note_and_sends_eligible_telegram() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut config = file_config(&dir);
+        config.memory.telegram_enabled = true;
+        config.memory.telegram_chat_id = Some("fixture-chat".into());
+        let mut run = scheduled_running(ReportRunKind::Daily);
+        enable_daily_schedule(&store, DAILY_SCHEDULE, run.window_end).await;
+        store.create_report_run(run.clone()).await.unwrap();
+        // The failed attempt records its honest skips (no result, no digest).
+        settle(&mut run, "GENERATION_FAILED", false, SETTLED_AT);
+        store.update_report_run(run.clone()).await.unwrap();
+        write_files(&store, &run, &config).await.unwrap();
+        assert_eq!(
+            record_telegram_intents(&store, &run, &config)
+                .await
+                .unwrap(),
+            None
+        );
+        let skipped = store.list_report_deliveries(&run.run_id).await.unwrap();
+        assert_eq!(skipped.len(), 3);
+        assert!(skipped
+            .iter()
+            .all(|item| item.state == ReportDeliveryState::Skipped));
+
+        // The automatic retry requeues the same run, which then succeeds.
+        let due = SETTLED_AT + auto_retry::AUTO_RETRY_DELAYS_MS[0];
+        assert_eq!(auto_retry::fire_due(&store, due).await.unwrap(), 1);
+        assert!(store.claim_report_run(&run.run_id, due).await.unwrap());
+        let mut retried = store.get_report_run(&run.run_id).await.unwrap().unwrap();
+        save_execution(
+            &mut retried,
+            kernel::report_service::ReportExecution {
+                output: daily_output(4, 4),
+                model: Some("local-model".into()),
+            },
+            ReportEvidence {
+                session_ids: vec![],
+                missing_frame_ids: vec![],
+            },
+        )
+        .unwrap();
+        retried.phase = ReportRunPhase::Finished;
+        retried.error = None;
+        let retry = auto_retry_on_settle(&mut retried, &FailedGeneration::Settled, due + 1);
+        assert_eq!(retry, auto_retry::SettledRetry::NotEligible);
+        store.update_report_run(retried.clone()).await.unwrap();
+        assert_eq!(retried.outcome, Some(ReportOutcome::Ok));
+
+        // Delivery follows the run's original config snapshot: a fresh linked vault and
+        // index attempt replaces each skip, and the digest is queued for sending.
+        write_files(&store, &retried, &config).await.unwrap();
+        let receipts = record_telegram_intents(&store, &retried, &config)
+            .await
+            .unwrap()
+            .expect("an OK retried run has a digest to send");
+        let note = dir
+            .path()
+            .join("ScreenSearch")
+            .join("Daily")
+            .join(format!("{}.md", retried.local_date));
+        let written = std::fs::read_to_string(&note).expect("the daily note was written");
+        assert!(written.contains("Observed activity"));
+        for destination in [ReportDestination::Vault, ReportDestination::Index] {
+            let attempt = receipts
+                .iter()
+                .find(|item| {
+                    item.destination == destination && item.state == ReportDeliveryState::Succeeded
+                })
+                .unwrap_or_else(|| panic!("{destination:?} succeeded"));
+            let skip = skipped
+                .iter()
+                .find(|item| item.destination == destination)
+                .unwrap();
+            assert_eq!(attempt.revision_of.as_deref(), Some(skip.id.as_str()));
+        }
+        let chunks: Vec<_> = receipts
+            .iter()
+            .filter(|item| {
+                item.destination == ReportDestination::Telegram && item.chunk_index.is_some()
+            })
+            .collect();
+        assert!(!chunks.is_empty());
+        assert!(chunks
+            .iter()
+            .all(|item| item.state == ReportDeliveryState::Pending));
+        let snapshot: TelegramSnapshot =
+            serde_json::from_str(&chunks[0].destination_snapshot).unwrap();
+        assert_eq!(snapshot.chat_id, "fixture-chat");
+    }
+
+    #[test]
+    fn legacy_run_payload_without_auto_retry_parses() {
+        let mut legacy = serde_json::to_value(run_fixture()).unwrap();
+        legacy.as_object_mut().unwrap().remove("auto_retry");
+        let parsed: ReportRun = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.auto_retry, None);
+        assert!(!parsed.auto_retry_pending());
+        // A run never retried serializes without the field, byte-identical to before.
+        let json = serde_json::to_string(&run_fixture()).unwrap();
+        assert!(!json.contains("auto_retry"), "{json}");
+        let mut pending = run_fixture();
+        pending.auto_retry = Some(ReportAutoRetry {
+            attempts: 1,
+            next_attempt_at: Some(SETTLED_AT),
+        });
+        let round_trip: ReportRun =
+            serde_json::from_str(&serde_json::to_string(&pending).unwrap()).unwrap();
+        assert_eq!(round_trip.auto_retry, pending.auto_retry);
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturedLog(Arc<StdMutex<Vec<u8>>>);
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn captured(run: &ReportRun, retry: auto_retry::SettledRetry) -> String {
+        let log = CapturedLog::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || auto_retry::log_settled(run, retry));
+        let bytes = log.0.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn exhausted_run_logs_warn_with_run_id_attempt_and_code() {
+        let mut run = scheduled_running(ReportRunKind::Daily);
+        run.auto_retry = Some(ReportAutoRetry {
+            attempts: auto_retry::AUTO_RETRY_MAX,
+            next_attempt_at: None,
+        });
+        let (_, retry) = settle(&mut run, "STORE_ERROR", false, SETTLED_AT);
+        assert_eq!(
+            retry,
+            auto_retry::SettledRetry::Exhausted {
+                attempts: auto_retry::AUTO_RETRY_MAX
+            }
+        );
+        let line = captured(&run, retry);
+        assert!(line.contains("WARN"), "{line}");
+        assert!(line.contains(&format!("run_id={}", run.run_id)), "{line}");
+        assert!(line.contains("attempt=2"), "{line}");
+        assert!(
+            line.contains("error_code=\"STORE_ERROR\"") || line.contains("error_code=STORE_ERROR"),
+            "{line}"
+        );
+        assert!(
+            !line.contains("fixture failure"),
+            "the error message is not logged: {line}"
+        );
+        // A scheduled retry logs at info with the same fields.
+        let mut first = scheduled_running(ReportRunKind::Daily);
+        let (_, scheduled) = settle(&mut first, "GENERATION_FAILED", false, SETTLED_AT);
+        let line = captured(&first, scheduled);
+        assert!(line.contains("INFO"), "{line}");
+        assert!(line.contains("attempt=1"), "{line}");
+        assert!(line.contains("GENERATION_FAILED"), "{line}");
     }
 }

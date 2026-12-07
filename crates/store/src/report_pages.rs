@@ -345,7 +345,7 @@ impl SqliteStore {
         &self,
         request: ReportPageRequest,
     ) -> Result<StoredReportPage, HistoryReadError> {
-        self.with_conn(move |conn| Ok(report_page(conn, request)))
+        self.with_reader(move |conn| Ok(report_page(conn, request)))
             .await
             .map_err(HistoryReadError::Storage)?
     }
@@ -356,7 +356,7 @@ impl SqliteStore {
         run_id: &str,
     ) -> Result<Option<ReportDetail>, HistoryReadError> {
         let run_id = run_id.to_owned();
-        self.with_conn(move |conn| Ok(report_detail(conn, &run_id)))
+        self.with_reader(move |conn| Ok(report_detail(conn, &run_id)))
             .await
             .map_err(HistoryReadError::Storage)?
     }
@@ -390,6 +390,7 @@ mod tests {
             config_snapshot: "{\"private\":\"secret-config\"}".to_owned(),
             created_at,
             updated_at: created_at,
+            auto_retry: None,
         }
     }
 
@@ -438,6 +439,71 @@ mod tests {
             .update_report_run(run)
             .await
             .expect("update report run");
+    }
+
+    #[tokio::test]
+    async fn failed_run_with_pending_retry_projects_unchanged() {
+        // `03 §7f.5`: retry state is not projected; a FAILED run with a pending automatic
+        // retry is listed and detailed exactly like any other FAILED run.
+        let store = SqliteStore::open_in_memory().unwrap();
+        let failed = |run_id: &str, window: (i64, i64), auto_retry| {
+            let mut run = base_run(run_id, 10, window);
+            run.requested_range = None;
+            run.schedule_id = Some("schedule".to_owned());
+            run.phase = ReportRunPhase::Finished;
+            run.outcome = Some(ReportOutcome::Failed);
+            run.error = Some(traits::ReportError {
+                code: "GENERATION_FAILED".to_owned(),
+                message: "fixture".to_owned(),
+            });
+            run.auto_retry = auto_retry;
+            run
+        };
+        insert(
+            &store,
+            failed(
+                "pending",
+                (0, 50),
+                Some(traits::ReportAutoRetry {
+                    attempts: 1,
+                    next_attempt_at: Some(7_200_000),
+                }),
+            ),
+        )
+        .await;
+        insert(&store, failed("plain", (50, 100), None)).await;
+        let mut filtered = request(0, 100, 100);
+        filtered.filters.outcome = Some(ReportOutcome::Failed);
+        let page = store.report_page(filtered).await.unwrap();
+        let mut listed = ids(&page);
+        listed.sort();
+        assert_eq!(listed, vec!["pending", "plain"]);
+        let summary = |id: &str| {
+            page.items
+                .iter()
+                .find(|item| item.run_id == id)
+                .cloned()
+                .unwrap()
+        };
+        let (pending, plain) = (summary("pending"), summary("plain"));
+        assert_eq!(pending.phase, plain.phase);
+        assert_eq!(pending.outcome, plain.outcome);
+        assert_eq!(pending.error_code, plain.error_code);
+        let as_json = |value: serde_json::Value| {
+            value
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let pending_keys = as_json(serde_json::to_value(&pending).unwrap());
+        assert_eq!(pending_keys, as_json(serde_json::to_value(&plain).unwrap()));
+        assert!(!pending_keys.iter().any(|key| key.contains("retry")));
+        let detail = store.report_detail("pending").await.unwrap().unwrap();
+        let detail_json = serde_json::to_string(&detail).unwrap();
+        assert!(!detail_json.contains("auto_retry"), "{detail_json}");
+        assert!(!detail_json.contains("next_attempt_at"), "{detail_json}");
     }
 
     #[tokio::test]

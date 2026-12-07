@@ -53,6 +53,23 @@ impl CaptureSource for FakeCapture {
     }
 }
 
+/// A source that shuts down at once on the first build; every later build fails, so the
+/// capture supervisor (`03 §7k`) stays in its rebuild backoff and the test observes the loss
+/// itself rather than a rebuilt loop.
+fn shutdown_once_factory() -> CaptureFactory {
+    let built = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    Arc::new(move |_cfg, _rx| {
+        anyhow::ensure!(
+            !built.swap(true, std::sync::atomic::Ordering::SeqCst),
+            "scripted rebuild failure"
+        );
+        Ok(Box::new(FakeCapture {
+            frames: VecDeque::new(),
+            after_frames: AfterFrames::Shutdown,
+        }) as Box<dyn CaptureSource>)
+    })
+}
+
 /// A capture source that services `capture_now` demands (`03 §7b`, D8): it waits on the
 /// demand channel and, per demand, either emits one `demanded` Manual frame + acks `Ok`
 /// (the happy path), or denies with a reason (`deny`). Timer/event cycles are inert — it
@@ -202,6 +219,7 @@ async fn capture_loop_stores_frames_ocr_jpegs_and_enqueues_embed_jobs() {
         chrome_protect_min_chars: 48,
         chrome_region_buckets: 8,
         pending_demand: Arc::new(std::sync::Mutex::new(None)),
+        ocr_timeout: kernel::ocr_backstop(&traits::CaptureAdvanced::default()),
     };
 
     run_capture_loop(
@@ -287,6 +305,7 @@ async fn capture_loop_skips_embed_jobs_when_disabled() {
         chrome_protect_min_chars: 48,
         chrome_region_buckets: 8,
         pending_demand: Arc::new(std::sync::Mutex::new(None)),
+        ocr_timeout: kernel::ocr_backstop(&traits::CaptureAdvanced::default()),
     };
 
     run_capture_loop(
@@ -406,12 +425,7 @@ async fn source_shutdown_notifies_ocr_provider() {
         stopped: stopped.clone(),
     });
 
-    let factory: CaptureFactory = Arc::new(|_cfg, _rx| {
-        Ok(Box::new(FakeCapture {
-            frames: VecDeque::new(),
-            after_frames: AfterFrames::Shutdown,
-        }) as Box<dyn CaptureSource>)
-    });
+    let factory: CaptureFactory = shutdown_once_factory();
 
     let kernel = Kernel::new(
         store.clone(),
@@ -445,12 +459,7 @@ async fn kernel_clears_capture_and_marks_error_when_source_shuts_down() {
     let store: Arc<dyn Store> = Arc::new(SqliteStore::open_in_memory().unwrap());
     let ocr: Arc<dyn OcrProvider> = Arc::new(FakeOcr);
 
-    let factory: CaptureFactory = Arc::new(|_cfg, _rx| {
-        Ok(Box::new(FakeCapture {
-            frames: VecDeque::new(),
-            after_frames: AfterFrames::Shutdown,
-        }) as Box<dyn CaptureSource>)
-    });
+    let factory: CaptureFactory = shutdown_once_factory();
 
     let kernel = Kernel::new(
         store,
@@ -474,7 +483,10 @@ async fn kernel_clears_capture_and_marks_error_when_source_shuts_down() {
         .capture_observations(i64::MIN, i64::MAX)
         .await
         .unwrap();
-    assert!(!enabled);
+    assert!(
+        enabled,
+        "intent stays on while the supervisor recovers (03 §7k)"
+    );
     let interruption = observations
         .intervals
         .last()
@@ -484,13 +496,20 @@ async fn kernel_clears_capture_and_marks_error_when_source_shuts_down() {
         kernel::CaptureInterruptionReason::WorkerError
     );
     assert_eq!(interruption.end, None);
+    // The supervisor tried an immediate rebuild, which failed; it is now in its backoff.
+    for _ in 0..200 {
+        if kernel.readiness().capture.detail.as_deref() == Some("recovering (attempt 2)") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     let readiness = kernel.readiness().capture;
     assert_eq!(readiness.status, ComponentStatus::Error);
-    assert!(readiness
-        .detail
-        .as_deref()
-        .unwrap_or_default()
-        .contains("source shut down"));
+    assert_eq!(
+        readiness.detail.as_deref(),
+        Some("recovering (attempt 2)"),
+        "readiness names the recovery, never a silent stall"
+    );
 }
 
 #[tokio::test]
@@ -736,12 +755,7 @@ async fn stop_capture_after_source_shutdown_does_not_relabel_worker_error() {
     // observed, never inferred; actual observed endpoints are preserved).
     let tmp = tempfile::tempdir().unwrap();
     let db = Arc::new(SqliteStore::open_in_memory().unwrap());
-    let factory: CaptureFactory = Arc::new(|_cfg, _rx| {
-        Ok(Box::new(FakeCapture {
-            frames: VecDeque::new(),
-            after_frames: AfterFrames::Shutdown,
-        }) as Box<dyn CaptureSource>)
-    });
+    let factory: CaptureFactory = shutdown_once_factory();
     let kernel = Kernel::new(
         db.clone(),
         Arc::new(FakeOcr),
@@ -778,8 +792,13 @@ async fn stop_capture_after_source_shutdown_does_not_relabel_worker_error() {
         .capture_observations(i64::MIN, i64::MAX)
         .await
         .unwrap();
+    assert!(
+        before.0,
+        "intent stays on while the supervisor recovers (03 §7k)"
+    );
+    assert!(!after.0, "the stop ends intent");
     assert_eq!(
-        after, before,
+        after.1, before.1,
         "a no-handle stop must not fabricate a capture_stopped observation"
     );
     let last = after.1.intervals.last().unwrap();
@@ -938,6 +957,52 @@ async fn add_mark_capture_now_fails_when_capture_off() {
         store.list_marks().await.unwrap().is_empty(),
         "no mark inserted"
     );
+}
+
+/// Below `storage.min_free_gb` (A166) a `capture_now` mark fails at once with the reason and
+/// inserts nothing (`03 §7b`), instead of waiting out the capture timeout.
+#[tokio::test]
+async fn add_mark_capture_now_fails_honestly_on_low_disk() {
+    struct FullDisk;
+    impl traits::DiskProbe for FullDisk {
+        fn free_bytes(&self, _: &std::path::Path) -> Option<u64> {
+            Some(0)
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let store: Arc<dyn Store> = db.clone();
+    let ocr: Arc<dyn OcrProvider> = Arc::new(FakeOcr);
+    let factory: CaptureFactory = Arc::new(|_cfg, rx| {
+        Ok(Box::new(DemandCapture {
+            rx,
+            next_at: 7_000,
+            deny: None,
+        }) as Box<dyn CaptureSource>)
+    });
+    let kernel = Kernel::new(
+        store.clone(),
+        ocr,
+        factory,
+        tmp.path().join("frames"),
+        Readiness::default(),
+    );
+    kernel.start_capture().await.unwrap();
+    kernel.start_health_heartbeat(Some(Arc::new(FullDisk)));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while kernel.readiness().capture.detail.as_deref() != Some(kernel::LOW_DISK_DETAIL) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the heartbeat's first reading pauses capture");
+
+    let started = std::time::Instant::now();
+    let err = kernel.add_mark(None, true, None).await.unwrap_err();
+    assert!(err.to_string().contains("low disk space"), "got: {err}");
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    assert!(store.list_marks().await.unwrap().is_empty(), "no mark");
+    kernel.stop_capture().await;
 }
 
 /// A privacy-gate / device denial from the capture source propagates its reason and

@@ -42,6 +42,10 @@ pub trait CaptureSource: Send + Sync {
     fn monitors(&self) -> Vec<MonitorInfo>;
     /// Yields the next *changed* frame (diff-gated) or `None` on shutdown.
     async fn next_frame(&mut self) -> Result<Option<CapturedFrame>>;
+    /// Installs the observer that receives every cycle's per-monitor outcome or gate skip,
+    /// and topology changes (`03 §3`, `§7k`, `§9`). Default no-op, so a source that reports
+    /// nothing (test fakes) keeps compiling; the kernel then sees only the frames it yields.
+    fn set_cycle_observer(&mut self, _observer: Arc<dyn crate::CaptureCycleObserver>) {}
 }
 
 /// Text recognition over a captured frame (WinRT `Media.Ocr` impl in `ocr`).
@@ -55,6 +59,24 @@ pub trait OcrProvider: Send + Sync {
     /// user stops capture. Default no-op — the plain OCR provider holds nothing to release.
     fn on_capture_stopped(&self) {}
 }
+
+/// Typed marker an [`OcrProvider`] returns (inside the `anyhow::Error`) when recognition
+/// exceeded `capture.ocr_timeout_ms` (`03 §8`, A166). The kernel finds it with
+/// `downcast_ref::<OcrTimedOut>()` to count the frame as `ocr_timeout` instead of a generic
+/// processing error; no string matching. Carries no frame content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OcrTimedOut {
+    /// The timeout that elapsed, in milliseconds.
+    pub timeout_ms: u64,
+}
+
+impl std::fmt::Display for OcrTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "OCR did not answer within {} ms", self.timeout_ms)
+    }
+}
+
+impl std::error::Error for OcrTimedOut {}
 
 /// Dense embeddings (fastembed impl in `embeddings`, `03 §3`).
 #[async_trait]
@@ -140,6 +162,35 @@ pub trait AnswerProvider: Send + Sync {
             return Err(anyhow::anyhow!(message));
         }
         Ok((text, cited))
+    }
+
+    /// One recall-report pass (map, reduce or final; `03 §8b`). Report passes differ from
+    /// every other [`Self::summarize`] caller (graph normalization, session summaries) in
+    /// three ways the provider applies only here: the reply reservation is
+    /// `reports.reply_budget`, the pass fails with [`crate::FirstDataTimeout`] when no
+    /// response data arrives within `pass.first_token_timeout`, and reasoning is requested
+    /// off where the loaded answer template honours it. The prompt budget reserves
+    /// [`crate::report_pass_reserve`], which the kernel planner uses too.
+    ///
+    /// The default delegates to [`Self::summarize`] with `thinking: false`, so a provider
+    /// without a real sidecar (test fakes) keeps working; it applies no first-data bound.
+    async fn summarize_report_pass(
+        &self,
+        system_prompt: &str,
+        instruction: &str,
+        context: &[RetrievedChunk],
+        pass: crate::ReportPassOpts,
+    ) -> Result<(String, Vec<i64>)> {
+        self.summarize(
+            system_prompt,
+            instruction,
+            context,
+            AnswerOpts {
+                thinking: false,
+                max_tokens: pass.max_tokens,
+            },
+        )
+        .await
     }
 
     /// A cheap, human-facing label for the active answer model (the report footer's
@@ -348,6 +399,14 @@ pub trait Store: Send + Sync {
     async fn report_evidence(&self, _frame_ids: Vec<i64>) -> Result<crate::ReportEvidence> {
         anyhow::bail!("durable report storage is unsupported")
     }
+    /// FAILED scheduled base runs whose `03 §8c` automatic retry is due at `now` (UTC ms),
+    /// oldest window first. Unsupported stores fail explicitly.
+    async fn list_report_runs_due_for_auto_retry(
+        &self,
+        _now: i64,
+    ) -> Result<Vec<crate::ReportRun>> {
+        anyhow::bail!("durable report storage is unsupported")
+    }
     /// Durable reports (`03 §8c`); unsupported stores fail explicitly.
     async fn prune_report_runs(&self, _before: i64) -> Result<u64> {
         anyhow::bail!("durable report storage is unsupported")
@@ -372,6 +431,28 @@ pub trait Store: Send + Sync {
         _ctx: TextFilterContext,
     ) -> Result<()> {
         self.insert_ocr(frame_id, ocr).await
+    }
+    /// Capture's write (`03 §4` Connections, A166): the frame row, its filtered OCR text and,
+    /// when `embed_job` is given, that job with `frame_id` set to the new frame, committed
+    /// in **one** writer transaction by production stores, so a failure leaves nothing
+    /// behind. The default runs the three calls in sequence (not atomic) for fakes.
+    async fn insert_captured_frame(
+        &self,
+        f: NewFrame,
+        ocr: OcrResult,
+        ctx: TextFilterContext,
+        embed_job: Option<NewJob>,
+    ) -> Result<i64> {
+        let id = self.insert_frame(f).await?;
+        self.insert_ocr_filtered(id, ocr, ctx).await?;
+        if let Some(job) = embed_job {
+            self.enqueue_job(NewJob {
+                frame_id: Some(id),
+                ..job
+            })
+            .await?;
+        }
+        Ok(id)
     }
     async fn insert_vision(&self, frame_id: i64, v: VisionAnalysis) -> Result<()>;
 
@@ -478,6 +559,13 @@ pub trait Store: Send + Sync {
     async fn complete_job(&self, id: i64) -> Result<()>;
     async fn fail_job(&self, id: i64, err: &str, retry_at: Option<i64>) -> Result<()>;
     async fn job_stats(&self) -> Result<JobStats>;
+    /// The heartbeat's one store read (`03 §9`): `pending`/`running`/`dead` counts per kind
+    /// (`WHERE state IN (...) GROUP BY kind, state`), the newest report run by `updated_at`
+    /// and the database's logical size, in one connection use. Default fails, which the
+    /// heartbeat treats as a failed refresh (it keeps the previous snapshot).
+    async fn health_store_read(&self) -> Result<crate::HealthStoreRead> {
+        anyhow::bail!("health store read is unsupported")
+    }
     /// Count of `vision_tag` jobs currently `pending` or `running`. The idle backfill
     /// uses it as a low-watermark — it refills the queue only when in-flight vision work
     /// has drained below a threshold, rather than piling batches on top of each other.
@@ -696,6 +784,14 @@ pub trait Store: Send + Sync {
         Ok(false)
     }
 
+    /// Ids of **frozen** sessions whose `title`, `summary` or `summary_model` is still NULL,
+    /// newest `ended_at` first (ties by id, newest first), bounded by `limit`: the background
+    /// summary producer's candidates (`03 §7e`, amended 2026-12, `06` #162). Unfrozen sessions
+    /// are never returned; their boundaries can still change. Default returns nothing.
+    async fn session_summary_candidates(&self, _limit: u32) -> Result<Vec<i64>> {
+        Ok(Vec::new())
+    }
+
     /// Injects (or replaces) the query-embedding provider that lights up the vector
     /// arm of [`Self::hybrid_search`]. Set once the model has finished loading off
     /// the launch thread (`03 §5`). Default is a no-op for stores that never embed.
@@ -837,6 +933,28 @@ pub trait Store: Send + Sync {
         &self,
         _proposals: &[crate::NormalizationProposal],
     ) -> Result<crate::NormalizationOutcome> {
+        anyhow::bail!("work-graph storage is unsupported")
+    }
+
+    /// The one-time rules-versioned rebuild (`03 §7h.6`, `06` #164), in **one** transaction.
+    /// When the stored [`crate::GRAPH_RULES_VERSION_KEY`] (missing = 1) is below `version`, it
+    /// records the queue cursor as [`crate::GRAPH_REBUILD_TARGET_KEY`], deletes every
+    /// `session_entities` link, every `source='heuristic'` alias, every heuristic entity left
+    /// without an alias and every `graph_extract` job row, and writes `version`. It keeps
+    /// `llm` entities, `llm`/`user` aliases (and the heuristic entities they name), and every
+    /// `threads`, `thread_sessions` and `thread_overrides` row. Returns `None` when the stored
+    /// version is already current. Default fails: a store without a work graph cannot rebuild.
+    async fn graph_rules_rebuild(
+        &self,
+        _version: u32,
+    ) -> Result<Option<crate::GraphRebuildCounts>> {
+        anyhow::bail!("work-graph storage is unsupported")
+    }
+
+    /// Ends a rules rebuild after its first cluster pass (`03 §7h.6`), in one transaction:
+    /// marks the graph-derived insights stale (`03 §7j.5`) and deletes
+    /// [`crate::GRAPH_REBUILD_TARGET_KEY`]. Returns the number of insights newly marked.
+    async fn graph_finish_rebuild(&self) -> Result<u64> {
         anyhow::bail!("work-graph storage is unsupported")
     }
 
@@ -1251,6 +1369,16 @@ pub trait PressureRelief: Send + Sync {
     /// resident process was actually released, `false` when nothing was resident or the
     /// model is pinned by an explicit user load (`03 §6`).
     async fn release_memory(&self) -> bool;
+}
+
+/// The process ids that count as ScreenSearch's own load for the throttle's self-load
+/// discount (`03 §5`, `06` #161): the app process plus the inference supervisor's
+/// **current** `llama-server` child. Implemented by the composition root, which owns both
+/// handles, and read by the `sysmon` probe on **every** sample: the sidecar is recycled
+/// every 100 to 120 vision frames, so a pid captured once would go stale.
+pub trait OwnProcessIds: Send + Sync {
+    /// The current own pids. Order is irrelevant; a missing sidecar is simply absent.
+    fn pids(&self) -> Vec<u32>;
 }
 
 /// Reads instantaneous system CPU/GPU/memory pressure for the enrichment throttle

@@ -379,6 +379,7 @@ mod tests {
                 truncated: true,
                 daily_run_ids: Vec::new(),
             }),
+            auto_retry: None,
         }
     }
     #[test]

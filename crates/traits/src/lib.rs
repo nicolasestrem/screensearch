@@ -13,6 +13,7 @@
 //! - [`ask_ipc`] — the Ask v2 scope overrides the kernel takes (`03 §7i.4`; not wire types).
 //! - [`jobs`] — durable job-queue types (`03 §5`).
 //! - [`privacy`] — the pure excluded-apps matcher shared by `capture` + `kernel`.
+//! - [`stall`] — the pure capture-stall evidence and probe verdict (`03 §7k` trigger 4).
 
 #![forbid(unsafe_code)]
 
@@ -22,6 +23,7 @@ pub mod contracts;
 pub mod domain;
 pub mod graph;
 pub mod graph_ipc;
+pub mod health;
 pub mod history;
 pub mod insights;
 pub mod ipc;
@@ -31,16 +33,18 @@ pub mod privacy;
 pub mod promotion;
 pub mod reports;
 pub mod sessions;
+pub mod stall;
 
 pub use advanced::*;
 pub use ask_ipc::*;
 pub use contracts::{
-    AnswerProvider, BackfillControl, CaptureSource, EmbeddingProvider, OcrProvider, PressureProbe,
-    PressureRelief, SessionSegmenter, Store, VisionProvider,
+    AnswerProvider, BackfillControl, CaptureSource, EmbeddingProvider, OcrProvider, OcrTimedOut,
+    OwnProcessIds, PressureProbe, PressureRelief, SessionSegmenter, Store, VisionProvider,
 };
 pub use domain::*;
 pub use graph::*;
 pub use graph_ipc::*;
+pub use health::*;
 pub use history::*;
 pub use insights::*;
 pub use ipc::*;
@@ -50,6 +54,7 @@ pub use privacy::is_excluded;
 pub use promotion::*;
 pub use reports::*;
 pub use sessions::*;
+pub use stall::{ProbeVerdict, StallClock, StallWatch, STALL_INPUT_FRESH_MS};
 
 /// Workspace-wide fallible result type (`03 §3`).
 ///

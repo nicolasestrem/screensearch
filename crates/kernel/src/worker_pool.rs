@@ -14,7 +14,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -102,6 +102,9 @@ struct CompletedJobInfo {
     job_id: i64,
     kind: JobKind,
     frame_id: Option<i64>,
+    /// Whether the job reported a data change (a background summary that wrote one refreshes
+    /// session views through `sessions_changed`, `03 §7e`).
+    changed_data: bool,
 }
 
 /// Everything a worker needs, shared (via `Arc`) across the pool.
@@ -125,6 +128,23 @@ pub(crate) struct Shared {
     /// `embed_text` to `embed_text_floor`. Stays `0` when the throttle is off, so behavior
     /// is unchanged. Read on every claim — no pool restart on a change.
     pub throttle_level: Arc<AtomicU8>,
+    /// Unix ms until which `vision_tag` and `session_summarize` claims stay closed after a
+    /// level-2 relief released the model (`03 §5`, `06` #161), written by the governor. Read
+    /// on every claim; it gates only these background claims, never `embed_text` or the
+    /// user-initiated Ask/report paths.
+    pub relief_cooldown_until_ms: Arc<AtomicI64>,
+    /// Serializes every worker's claim step (`03 §7e`, `06` #162), so the summary gate's
+    /// "no `vision_tag` pending or running" read and the claim it guards cannot interleave
+    /// with another worker's `vision_tag` claim. Claims are single SQLite writes, already
+    /// serialized by the store, so this costs no parallelism.
+    pub claim_lock: Arc<tokio::sync::Mutex<()>>,
+    /// `true` while a `session_summarize` job is claimed or running in this pool (`03 §7e`,
+    /// `06` #162). Set under [`Self::claim_lock`] in the same step that claims the summary;
+    /// cleared when that job finishes. While it is set no worker claims `vision_tag` or a
+    /// second summary (one sidecar serves both lanes).
+    pub summary_running: Arc<AtomicBool>,
+    /// Sessions whose background summary failed terminally this run; shared with the producer.
+    pub summary_skip: crate::session_summaries::SkipSet,
     /// Minimum concurrent `embed_text` jobs at level 2 (clamped `>= 1`), so text indexing
     /// never fully stalls under sustained pressure. Shared live with the governor, which
     /// rewrites it from settings each tick — so a floor edit hot-applies seamlessly, the
@@ -264,8 +284,20 @@ impl Drop for EmbedTextGuard {
 /// is attached and paused by the same throttle. `insight_generate` is additive the same way
 /// (`03 §7j.3`, 0.4.5 P8/D10) but needs **no** provider at all — a pass is pure store reads
 /// and arithmetic — so it stays claimable at level 0 whichever slots are attached.
-/// `embed_text` and `vision_tag` keep their exact previous conditions.
-fn claim_kinds(shared: &Shared, level: u8, allow_embed_text: bool) -> ([JobKind; 8], usize) {
+/// `embed_text` keeps its exact previous conditions. `vision_tag` additionally waits out the
+/// relief cooldown (`03 §5`, `06` #161): after a level-2 relief released the model,
+/// reclaiming vision at once would reload it and repeat the cycle. It also waits while a
+/// `session_summarize` holds the sidecar (`03 §7e`, `06` #162).
+///
+/// `session_summarize` is never in this set: it is claimed by [`claim_next`]'s second step,
+/// only when nothing here was claimable (see [`summary_claimable`]).
+fn claim_kinds(shared: &Shared, gate: ClaimGate) -> ([JobKind; 8], usize) {
+    let ClaimGate {
+        level,
+        allow_embed_text,
+        cooldown_active,
+        summary_running,
+    } = gate;
     let embedder_ready = shared
         .embedder
         .read()
@@ -278,8 +310,9 @@ fn claim_kinds(shared: &Shared, level: u8, allow_embed_text: bool) -> ([JobKind;
         kinds[len] = JobKind::EmbedText;
         len += 1;
     }
-    // vision_tag (sidecar) is paused once throttling engages (level >= 1).
-    if vision_ready && level == 0 {
+    // vision_tag (sidecar) is paused once throttling engages (level >= 1), while the relief
+    // cooldown runs, and while a background summary holds the sidecar.
+    if vision_ready && level == 0 && !cooldown_active && !summary_running {
         kinds[len] = JobKind::VisionTag;
         len += 1;
     }
@@ -318,6 +351,92 @@ fn claim_kinds(shared: &Shared, level: u8, allow_embed_text: bool) -> ([JobKind;
     (kinds, len)
 }
 
+/// One worker's view of the claim gates, read once per claim attempt.
+#[derive(Clone, Copy, Debug, Default)]
+struct ClaimGate {
+    level: u8,
+    allow_embed_text: bool,
+    cooldown_active: bool,
+    /// A `session_summarize` is claimed or running somewhere in the pool.
+    summary_running: bool,
+}
+
+/// Whether a `session_summarize` may be claimed now (`03 §7e`, `06` #162): throttle level 0,
+/// no relief cooldown, the answer provider attached, no other summary running, and no
+/// `vision_tag` job pending or running (`vision_busy`). Pure, so the gate is unit-tested
+/// apart from the store read that feeds it.
+fn summary_claimable(shared: &Shared, gate: ClaimGate, vision_busy: bool) -> bool {
+    gate.level == 0
+        && !gate.cooldown_active
+        && !gate.summary_running
+        && !vision_busy
+        && shared.answer.read().expect("answer slot lock").is_some()
+}
+
+/// Claims the next job for one worker, under the pool's claim lock.
+///
+/// Step 1 claims from [`claim_kinds`] by priority, as before. Step 2 runs only when step 1
+/// found nothing: if [`summary_claimable`] holds, it claims one `session_summarize` and marks
+/// the summary slot taken before the lock is released. So a summary never starts while any
+/// other claimable work is queued, never while a `vision_tag` is pending or running, and never
+/// alongside another summary; and a `vision_tag` is never claimed while a summary runs. The
+/// `vision_tag` count is read only in step 2, i.e. only when the pool is otherwise idle.
+async fn claim_next(shared: &Shared, level: u8, allow_embed_text: bool) -> Option<Job> {
+    let _claim = shared.claim_lock.lock().await;
+    let gate = ClaimGate {
+        level,
+        allow_embed_text,
+        cooldown_active: now_ms() < shared.relief_cooldown_until_ms.load(Ordering::Relaxed),
+        summary_running: shared.summary_running.load(Ordering::Acquire),
+    };
+    let (kinds_arr, len) = claim_kinds(shared, gate);
+    if let Some(job) = claim_one(shared, &kinds_arr[..len]).await {
+        return Some(job);
+    }
+    // Cheap gates first, so the vision count is read only when a summary could run.
+    if !summary_claimable(shared, gate, false) {
+        return None;
+    }
+    let vision_busy = match shared.store.pending_vision_job_count().await {
+        Ok(count) => count > 0,
+        Err(e) => {
+            tracing::warn!(error = %e, "worker: vision count read failed; summaries wait");
+            return None;
+        }
+    };
+    if !summary_claimable(shared, gate, vision_busy) {
+        return None;
+    }
+    let job = claim_one(shared, &[JobKind::SessionSummarize]).await?;
+    shared.summary_running.store(true, Ordering::Release);
+    Some(job)
+}
+
+async fn claim_one(shared: &Shared, kinds: &[JobKind]) -> Option<Job> {
+    if kinds.is_empty() {
+        return None;
+    }
+    match shared.store.claim_jobs(kinds, 1, now_ms()).await {
+        Ok(mut jobs) => jobs.pop(),
+        Err(e) => {
+            tracing::warn!(error = %e, "worker: claim failed");
+            None
+        }
+    }
+}
+
+/// Releases the pool's summary slot when the claimed `session_summarize` job finishes,
+/// however it finishes.
+struct SummarySlotGuard {
+    running: Arc<AtomicBool>,
+}
+
+impl Drop for SummarySlotGuard {
+    fn drop(&mut self) {
+        self.running.store(false, Ordering::Release);
+    }
+}
+
 /// One worker: claim a job, process it, emit progress; back off when the queue is
 /// empty; stop promptly when signalled.
 async fn worker_loop(shared: Arc<Shared>, mut stop: watch::Receiver<bool>) {
@@ -333,21 +452,13 @@ async fn worker_loop(shared: Arc<Shared>, mut stop: watch::Receiver<bool>) {
         let allow_embed_text = level < 2
             || shared.active_embed_text.load(Ordering::Relaxed)
                 < shared.embed_text_floor.load(Ordering::Relaxed);
-        let (kinds_arr, len) = claim_kinds(&shared, level, allow_embed_text);
-        let kinds = &kinds_arr[..len];
-        let claimed = if kinds.is_empty() {
-            None
-        } else {
-            match shared.store.claim_jobs(kinds, 1, now_ms()).await {
-                Ok(mut jobs) => jobs.pop(),
-                Err(e) => {
-                    tracing::warn!(error = %e, "worker: claim failed");
-                    None
-                }
-            }
-        };
+        let claimed = claim_next(&shared, level, allow_embed_text).await;
         match claimed {
             Some(job) => {
+                let _summary_slot =
+                    (job.kind == JobKind::SessionSummarize).then(|| SummarySlotGuard {
+                        running: shared.summary_running.clone(),
+                    });
                 let _active = ActiveJobGuard::new(shared.active_jobs.clone(), job.id);
                 // Track in-flight embed_text for the level-2 concurrency floor.
                 let _embed_text = (job.kind == JobKind::EmbedText)
@@ -360,10 +471,13 @@ async fn worker_loop(shared: Arc<Shared>, mut stop: watch::Receiver<bool>) {
                 let answer = shared.answer.read().expect("answer slot lock").clone();
                 let completed = match process_job_with_providers(
                     &shared.store,
-                    embedder.as_ref(),
-                    vision.as_ref(),
-                    answer.as_ref(),
+                    Providers {
+                        embedder: embedder.as_ref(),
+                        vision: vision.as_ref(),
+                        answer: answer.as_ref(),
+                    },
                     Some(&shared.cluster_progress),
+                    Some(&shared.summary_skip),
                     &shared.data_dir,
                     job,
                 )
@@ -375,7 +489,7 @@ async fn worker_loop(shared: Arc<Shared>, mut stop: watch::Receiver<bool>) {
                         None
                     }
                 };
-                emit_progress(&shared, completed).await;
+                announce_completion(&shared, completed).await;
                 backoff = IDLE_MIN;
             }
             None => {
@@ -402,20 +516,43 @@ pub async fn process_job(
     data_dir: &Path,
     job: Job,
 ) -> Result<()> {
-    process_job_with_providers(store, Some(embedder), vision, None, None, data_dir, job)
-        .await
-        .map(|_| ())
+    process_job_with_providers(
+        store,
+        Providers {
+            embedder: Some(embedder),
+            vision,
+            answer: None,
+        },
+        None,
+        None,
+        data_dir,
+        job,
+    )
+    .await
+    .map(|_| ())
+}
+
+/// The provider snapshot one job runs with (taken out of the shared slots before the await).
+#[derive(Clone, Copy)]
+struct Providers<'a> {
+    embedder: Option<&'a Arc<dyn EmbeddingProvider>>,
+    vision: Option<&'a Arc<dyn VisionProvider>>,
+    answer: Option<&'a Arc<dyn AnswerProvider>>,
 }
 
 async fn process_job_with_providers(
     store: &Arc<dyn Store>,
-    embedder: Option<&Arc<dyn EmbeddingProvider>>,
-    vision: Option<&Arc<dyn VisionProvider>>,
-    answer: Option<&Arc<dyn AnswerProvider>>,
+    providers: Providers<'_>,
     cluster_progress: Option<&crate::graph_cluster::ClusterProgress>,
+    summary_skip: Option<&crate::session_summaries::SkipSet>,
     data_dir: &Path,
     job: Job,
 ) -> Result<Option<CompletedJobInfo>> {
+    let Providers {
+        embedder,
+        vision,
+        answer,
+    } = providers;
     let job_id = job.id;
     let kind = job.kind;
     let frame_id = job.frame_id;
@@ -439,6 +576,19 @@ async fn process_job_with_providers(
         // Insights (`03 §7j.3`, 0.4.5 P8/D10): model-free, so the arm never looks at a
         // provider slot — the pass derives every row from the store's own history.
         JobKind::InsightGenerate => crate::insights::run_insight_generate(store, now_ms()).await,
+        // Background summaries (`03 §7e`, `06` #162): the in-app generator, bounded batch. A
+        // job run outside a pool (the public test seam) gets a fresh skip set.
+        JobKind::SessionSummarize => {
+            let fresh;
+            let skip = match summary_skip {
+                Some(skip) => skip,
+                None => {
+                    fresh = crate::session_summaries::new_skip_set();
+                    &fresh
+                }
+            };
+            crate::session_summaries::run_session_summarize(store, answer, skip).await
+        }
     };
     match outcome {
         Outcome::Complete { changed_data } => {
@@ -511,6 +661,7 @@ fn completion_info(
             job_id,
             kind,
             frame_id,
+            changed_data,
         })
     } else {
         None
@@ -537,6 +688,16 @@ async fn sweep_loop(shared: Arc<Shared>, mut stop: watch::Receiver<bool>) {
             }
         }
     }
+}
+
+/// Announces a finished job: a background summary that wrote one refreshes open session
+/// views through the existing `sessions_changed` event and nothing else (`03 §7e`: silent,
+/// D11); then the usual progress and completion events.
+async fn announce_completion(shared: &Shared, completed: Option<CompletedJobInfo>) {
+    if completed.is_some_and(|c| c.kind == JobKind::SessionSummarize && c.changed_data) {
+        let _ = shared.events.send(KernelEvent::SessionsChanged);
+    }
+    emit_progress(shared, completed).await;
 }
 
 async fn emit_progress(shared: &Shared, completed: Option<CompletedJobInfo>) {
@@ -708,6 +869,10 @@ mod tests {
             events,
             concurrency: 1,
             throttle_level: Arc::new(AtomicU8::new(0)),
+            relief_cooldown_until_ms: Arc::new(AtomicI64::new(0)),
+            claim_lock: Arc::new(tokio::sync::Mutex::new(())),
+            summary_running: Arc::new(AtomicBool::new(false)),
+            summary_skip: crate::session_summaries::new_skip_set(),
             embed_text_floor: Arc::new(AtomicUsize::new(1)),
             active_embed_text: Arc::new(AtomicUsize::new(0)),
             graph_enabled: Arc::new(AtomicBool::new(false)),
@@ -719,6 +884,14 @@ mod tests {
 
     fn test_store() -> Arc<dyn Store> {
         Arc::new(store::SqliteStore::open_in_memory().expect("in-memory store"))
+    }
+
+    fn gate(level: u8, allow_embed_text: bool) -> ClaimGate {
+        ClaimGate {
+            level,
+            allow_embed_text,
+            ..ClaimGate::default()
+        }
     }
 
     struct FixedEmbedder;
@@ -755,11 +928,11 @@ mod tests {
         let shared = test_shared(test_store());
         // Insights (`03 §7j.3`) need no provider, so they are the one kind claimable on a
         // bare pool — the graph lane is still gated on its producer.
-        let (kinds, len) = claim_kinds(&shared, 0, true);
+        let (kinds, len) = claim_kinds(&shared, gate(0, true));
         assert_eq!(&kinds[..len], &[JobKind::InsightGenerate]);
 
         shared.graph_enabled.store(true, Ordering::Relaxed);
-        let (kinds, len) = claim_kinds(&shared, 0, true);
+        let (kinds, len) = claim_kinds(&shared, gate(0, true));
         assert_eq!(
             &kinds[..len],
             &[
@@ -773,7 +946,7 @@ mod tests {
         );
 
         shared.graph_ready.store(false, Ordering::Relaxed);
-        let (kinds, len) = claim_kinds(&shared, 0, true);
+        let (kinds, len) = claim_kinds(&shared, gate(0, true));
         assert_eq!(
             &kinds[..len],
             &[JobKind::InsightGenerate],
@@ -781,7 +954,7 @@ mod tests {
         );
         shared.graph_ready.store(true, Ordering::Relaxed);
 
-        let (_, len) = claim_kinds(&shared, 1, true);
+        let (_, len) = claim_kinds(&shared, gate(1, true));
         assert_eq!(len, 0, "the enrichment throttle pauses the graph lane");
     }
 
@@ -792,7 +965,7 @@ mod tests {
         *shared.vision.write().expect("vision slot lock") = Some(Arc::new(UnusedVision));
         shared.graph_enabled.store(true, Ordering::Relaxed);
 
-        let (kinds, len) = claim_kinds(&shared, 0, true);
+        let (kinds, len) = claim_kinds(&shared, gate(0, true));
         assert_eq!(
             &kinds[..len],
             &[
@@ -811,11 +984,130 @@ mod tests {
 
         // Level 1 drops vision and session vectors but keeps embed_text, exactly as before
         // the graph lane.
-        let (kinds, len) = claim_kinds(&shared, 1, true);
+        let (kinds, len) = claim_kinds(&shared, gate(1, true));
         assert_eq!(&kinds[..len], &[JobKind::EmbedText]);
         // Level 2 with the floor reached also drops embed_text.
-        let (_, len) = claim_kinds(&shared, 2, false);
+        let (_, len) = claim_kinds(&shared, gate(2, false));
         assert_eq!(len, 0);
+    }
+
+    #[test]
+    fn the_relief_cooldown_closes_only_the_vision_claim() {
+        let shared = test_shared(test_store());
+        *shared.embedder.write().expect("embedder slot lock") = Some(Arc::new(FixedEmbedder));
+        *shared.vision.write().expect("vision slot lock") = Some(Arc::new(UnusedVision));
+        let (kinds, len) = claim_kinds(
+            &shared,
+            ClaimGate {
+                cooldown_active: true,
+                ..gate(0, true)
+            },
+        );
+        assert!(
+            !kinds[..len].contains(&JobKind::VisionTag),
+            "vision waits out the cooldown: {:?}",
+            &kinds[..len]
+        );
+        assert!(
+            kinds[..len].contains(&JobKind::EmbedText),
+            "text indexing is never gated by the cooldown"
+        );
+        let (kinds, len) = claim_kinds(&shared, gate(0, true));
+        assert!(kinds[..len].contains(&JobKind::VisionTag));
+    }
+
+    /// Claim order on the real queue (`03 §5` ladder, `06` #161): a fresh frame's
+    /// `embed_text` (20) is claimed before an on-demand `vision_tag` (10), which is claimed
+    /// before background work (0), whatever the insertion order.
+    #[tokio::test]
+    async fn the_priority_ladder_orders_claims() {
+        let store = test_store();
+        for (kind, priority) in [
+            (JobKind::VisionTag, crate::PRIO_BACKGROUND),
+            (JobKind::VisionTag, crate::PRIO_VISION_ONDEMAND),
+            (JobKind::EmbedText, crate::PRIO_EMBED_TEXT),
+        ] {
+            store
+                .enqueue_job(NewJob {
+                    kind,
+                    // Claim order only: no frame is read, so no frame row is needed.
+                    frame_id: None,
+                    priority,
+                    max_attempts: 3,
+                    not_before: 0,
+                })
+                .await
+                .expect("enqueue");
+        }
+        let mut order = Vec::new();
+        while let Some(job) = store
+            .claim_jobs(&[JobKind::EmbedText, JobKind::VisionTag], 1, now_ms())
+            .await
+            .expect("claim")
+            .pop()
+        {
+            order.push((job.kind, job.priority));
+        }
+        assert_eq!(
+            order,
+            vec![
+                (JobKind::EmbedText, 20),
+                (JobKind::VisionTag, 10),
+                (JobKind::VisionTag, 0),
+            ]
+        );
+        const { assert!(crate::PRIO_EMBED_TEXT > crate::PRIO_VISION_ONDEMAND) };
+        const { assert!(crate::PRIO_VISION_ONDEMAND > crate::PRIO_BACKGROUND) };
+    }
+
+    /// Trap 16: `embed_text` rows enqueued before the upgrade keep priority 0. They queue
+    /// behind on-demand vision, but nothing strands them: once higher work drains they are
+    /// claimed like any other job (no data migration).
+    #[tokio::test]
+    async fn existing_priority_zero_embed_jobs_still_drain() {
+        let store = test_store();
+        let legacy = store
+            .enqueue_job(NewJob {
+                kind: JobKind::EmbedText,
+                frame_id: None,
+                priority: 0,
+                max_attempts: 3,
+                not_before: 0,
+            })
+            .await
+            .expect("enqueue legacy embed");
+        store
+            .enqueue_job(NewJob {
+                kind: JobKind::VisionTag,
+                frame_id: None,
+                priority: crate::PRIO_VISION_ONDEMAND,
+                max_attempts: 3,
+                not_before: 0,
+            })
+            .await
+            .expect("enqueue on-demand vision");
+        let kinds = [JobKind::EmbedText, JobKind::VisionTag];
+        let first = store
+            .claim_jobs(&kinds, 1, now_ms())
+            .await
+            .expect("claim")
+            .pop()
+            .expect("a job");
+        assert_eq!(
+            first.kind,
+            JobKind::VisionTag,
+            "on-demand vision outranks a legacy 0"
+        );
+        store.complete_job(first.id).await.expect("complete");
+        let second = store
+            .claim_jobs(&kinds, 1, now_ms())
+            .await
+            .expect("claim")
+            .pop()
+            .expect("the legacy embed job is still claimable");
+        assert_eq!(second.id, legacy);
+        store.complete_job(second.id).await.expect("complete");
+        assert_eq!(store.job_stats().await.expect("stats").pending, 0);
     }
 
     #[tokio::test]
@@ -905,6 +1197,7 @@ mod tests {
                 job_id: 1,
                 kind: JobKind::EmbedText,
                 frame_id: Some(7),
+                changed_data: true,
             })
         );
         // A frame-bound no-op stays silent: nothing to refetch.
@@ -917,6 +1210,7 @@ mod tests {
                 job_id: 2,
                 kind: JobKind::GraphCluster,
                 frame_id: None,
+                changed_data: false,
             })
         );
         assert_eq!(
@@ -925,6 +1219,7 @@ mod tests {
                 job_id: 3,
                 kind: JobKind::InsightGenerate,
                 frame_id: None,
+                changed_data: false,
             })
         );
         // Changed data with no frame (a defensive case: a frame-less job that did report a change)
@@ -935,8 +1230,201 @@ mod tests {
                 job_id: 4,
                 kind: JobKind::GraphNormalize,
                 frame_id: None,
+                changed_data: true,
             })
         );
+    }
+
+    /// A pool with vision and answer attached, so `vision_tag` and `session_summarize` are both
+    /// provider-ready and only the A162 gates decide (`03 §7e`, `06` #162).
+    fn summary_shared() -> Shared {
+        let shared = test_shared(test_store());
+        *shared.vision.write().unwrap() = Some(Arc::new(UnusedVision));
+        *shared.answer.write().unwrap() = Some(Arc::new(
+            crate::graph_normalize::test_support::FakeAnswerProvider::failing(),
+        ));
+        shared
+    }
+
+    async fn enqueue_kind(store: &Arc<dyn Store>, kind: JobKind) -> i64 {
+        store
+            .enqueue_job(NewJob {
+                kind,
+                frame_id: None,
+                priority: crate::PRIO_BACKGROUND,
+                max_attempts: 3,
+                not_before: 0,
+            })
+            .await
+            .unwrap()
+    }
+
+    fn claimed_kind(job: &Option<Job>) -> Option<JobKind> {
+        job.as_ref().map(|job| job.kind)
+    }
+
+    /// A162 claim gate, case 1: a summary is queued, then a `vision_tag` arrives before any
+    /// claim. The vision job is claimed, and the summary is not claimable until no vision job
+    /// is pending or running.
+    #[tokio::test]
+    async fn vision_arriving_after_a_queued_summary_is_claimed_first() {
+        let shared = summary_shared();
+        let summary = enqueue_kind(&shared.store, JobKind::SessionSummarize).await;
+        let vision = enqueue_kind(&shared.store, JobKind::VisionTag).await;
+        assert!(summary < vision, "the summary was queued first");
+
+        let first = claim_next(&shared, 0, true).await;
+        assert_eq!(claimed_kind(&first), Some(JobKind::VisionTag));
+        assert!(!shared.summary_running.load(Ordering::Acquire));
+        // The vision job is running: the summary still waits.
+        assert_eq!(claimed_kind(&claim_next(&shared, 0, true).await), None);
+        shared.store.complete_job(vision).await.unwrap();
+        let next = claim_next(&shared, 0, true).await;
+        assert_eq!(claimed_kind(&next), Some(JobKind::SessionSummarize));
+        assert!(shared.summary_running.load(Ordering::Acquire));
+    }
+
+    /// A162 claim gate, case 2: a summary is running, then a `vision_tag` arrives. The vision
+    /// job is not claimable until the summary completes, and it is claimed before the next
+    /// summary.
+    #[tokio::test]
+    async fn a_running_summary_holds_vision_which_then_goes_before_the_next_summary() {
+        let shared = summary_shared();
+        let first_summary = enqueue_kind(&shared.store, JobKind::SessionSummarize).await;
+        enqueue_kind(&shared.store, JobKind::SessionSummarize).await;
+        let running = claim_next(&shared, 0, true)
+            .await
+            .expect("a summary is claimed");
+        assert_eq!(running.id, first_summary);
+        let slot = SummarySlotGuard {
+            running: shared.summary_running.clone(),
+        };
+
+        let vision = enqueue_kind(&shared.store, JobKind::VisionTag).await;
+        assert_eq!(
+            claimed_kind(&claim_next(&shared, 0, true).await),
+            None,
+            "neither the vision job nor a second summary runs beside a summary"
+        );
+
+        shared.store.complete_job(running.id).await.unwrap();
+        drop(slot);
+        let next = claim_next(&shared, 0, true)
+            .await
+            .expect("vision is claimed");
+        assert_eq!((next.kind, next.id), (JobKind::VisionTag, vision));
+        assert_eq!(
+            claimed_kind(&claim_next(&shared, 0, true).await),
+            None,
+            "the second summary waits for the vision job"
+        );
+        shared.store.complete_job(vision).await.unwrap();
+        assert_eq!(
+            claimed_kind(&claim_next(&shared, 0, true).await),
+            Some(JobKind::SessionSummarize)
+        );
+    }
+
+    /// A162 claim gate, case 3: several summaries queued and several idle workers claiming at
+    /// once; only one summary runs at a time.
+    #[tokio::test]
+    async fn only_one_summary_runs_at_a_time_across_workers() {
+        let shared = summary_shared();
+        for _ in 0..3 {
+            enqueue_kind(&shared.store, JobKind::SessionSummarize).await;
+        }
+        let (a, b, c, d) = tokio::join!(
+            claim_next(&shared, 0, true),
+            claim_next(&shared, 0, true),
+            claim_next(&shared, 0, true),
+            claim_next(&shared, 0, true),
+        );
+        let claimed: Vec<JobKind> = [a, b, c, d].iter().filter_map(claimed_kind).collect();
+        assert_eq!(claimed, vec![JobKind::SessionSummarize]);
+        assert_eq!(
+            shared
+                .store
+                .pending_jobs_of_kind(JobKind::SessionSummarize)
+                .await
+                .unwrap(),
+            3,
+            "one running and two still pending"
+        );
+    }
+
+    /// The summary gate's other conditions: throttle level 0, no relief cooldown, an attached
+    /// answer provider; and a summary never starts while other claimable work is queued.
+    #[tokio::test]
+    async fn summaries_wait_for_level_zero_the_cooldown_the_answer_model_and_other_work() {
+        let shared = summary_shared();
+        let summary = enqueue_kind(&shared.store, JobKind::SessionSummarize).await;
+        for level in [1, 2] {
+            assert_eq!(claimed_kind(&claim_next(&shared, level, true).await), None);
+        }
+        shared
+            .relief_cooldown_until_ms
+            .store(now_ms() + 60_000, Ordering::Relaxed);
+        assert_eq!(
+            claimed_kind(&claim_next(&shared, 0, true).await),
+            None,
+            "the relief cooldown holds summaries as well as vision"
+        );
+        shared.relief_cooldown_until_ms.store(0, Ordering::Relaxed);
+        let answer = shared.answer.write().unwrap().take();
+        assert_eq!(claimed_kind(&claim_next(&shared, 0, true).await), None);
+        *shared.answer.write().unwrap() = answer;
+
+        // Other claimable work goes first, whatever its id.
+        enqueue_kind(&shared.store, JobKind::InsightGenerate).await;
+        assert_eq!(
+            claimed_kind(&claim_next(&shared, 0, true).await),
+            Some(JobKind::InsightGenerate)
+        );
+        let next = claim_next(&shared, 0, true).await.expect("summary");
+        assert_eq!((next.kind, next.id), (JobKind::SessionSummarize, summary));
+    }
+
+    /// A background summary that wrote one is announced through `sessions_changed` before the
+    /// usual progress and completion; a batch that wrote nothing is not (`03 §7e`: silent).
+    #[tokio::test]
+    async fn a_written_background_summary_emits_sessions_changed() {
+        let (events, mut receiver) = broadcast::channel(8);
+        let shared = Shared {
+            events,
+            ..test_shared(test_store())
+        };
+        announce_completion(
+            &shared,
+            completion_info(5, JobKind::SessionSummarize, None, true),
+        )
+        .await;
+        assert!(matches!(
+            receiver.recv().await.unwrap(),
+            KernelEvent::SessionsChanged
+        ));
+        assert!(matches!(
+            receiver.recv().await.unwrap(),
+            KernelEvent::JobProgress(_)
+        ));
+        assert!(matches!(
+            receiver.recv().await.unwrap(),
+            KernelEvent::JobCompleted(_)
+        ));
+
+        announce_completion(
+            &shared,
+            completion_info(6, JobKind::SessionSummarize, None, false),
+        )
+        .await;
+        assert!(matches!(
+            receiver.recv().await.unwrap(),
+            KernelEvent::JobProgress(_)
+        ));
+        assert!(matches!(
+            receiver.recv().await.unwrap(),
+            KernelEvent::JobCompleted(_)
+        ));
+        assert!(receiver.try_recv().is_err(), "nothing else is sent");
     }
 
     /// The rule above is only useful if the frame-less completion actually reaches the channel the

@@ -28,10 +28,12 @@ pub const ADVANCED_CONFIG_FILE: &str = "advanced.toml";
 pub struct AdvancedConfig {
     pub capture: CaptureAdvanced,
     pub enrich: EnrichAdvanced,
+    pub jobs: JobsAdvanced,
     pub overlay: OverlayAdvanced,
     pub reports: ReportsAdvanced,
     pub resume: ResumeAdvanced,
     pub sidecar: SidecarAdvanced,
+    pub storage: StorageAdvanced,
     pub text: TextAdvanced,
     pub throttle: ThrottleAdvanced,
 }
@@ -48,6 +50,12 @@ impl AdvancedConfig {
             clamp_u32(self.capture.event_idle_threshold_ms, 1_000, 60_000);
         self.capture.event_min_interval_ms =
             clamp_u32(self.capture.event_min_interval_ms, 250, 60_000);
+        self.capture.stall_rebuild_secs = if self.capture.stall_rebuild_secs == 0 {
+            0
+        } else {
+            clamp_u32(self.capture.stall_rebuild_secs, 60, 3_600)
+        };
+        self.capture.ocr_timeout_ms = clamp_u32(self.capture.ocr_timeout_ms, 1_000, 120_000);
         self.capture.uia_latency_budget_ms =
             clamp_u32(self.capture.uia_latency_budget_ms, 20, 2_000);
         self.capture.uia_max_nodes = clamp_u32(self.capture.uia_max_nodes, 100, 20_000);
@@ -62,11 +70,17 @@ impl AdvancedConfig {
         self.enrich.vision_idle_secs = clamp_u32(self.enrich.vision_idle_secs, 60, 86_400);
         self.enrich.worker_concurrency = clamp_u32(self.enrich.worker_concurrency, 1, 16);
 
+        self.jobs.done_retention_days = clamp_u32(self.jobs.done_retention_days, 1, 365);
+
         self.overlay.max_results = clamp_u32(self.overlay.max_results, 1, 50);
 
         self.reports.map_reduce_min_frames =
             clamp_u32(self.reports.map_reduce_min_frames, 1, 1_000);
         self.reports.weekly_top_k = clamp_u32(self.reports.weekly_top_k, 1, 2_000);
+        self.reports.reply_budget = clamp_u32(self.reports.reply_budget, 256, 8_192);
+        self.reports.first_token_timeout_secs =
+            clamp_u32(self.reports.first_token_timeout_secs, 10, 600);
+        self.reports.run_deadline_secs = clamp_u32(self.reports.run_deadline_secs, 600, 21_600);
 
         self.resume.min_dwell_secs = clamp_u32(self.resume.min_dwell_secs, 10, 86_400);
 
@@ -91,6 +105,9 @@ impl AdvancedConfig {
             .sidecar
             .device
             .and_then(|device| (!device.trim().is_empty()).then(|| device.trim().to_string()));
+
+        self.storage.max_frames_gb = clamp_u32(self.storage.max_frames_gb, 0, 10_000);
+        self.storage.min_free_gb = clamp_u32(self.storage.min_free_gb, 1, 1_000);
 
         self.text.chrome_protect_min_chars =
             clamp_u32(self.text.chrome_protect_min_chars, 1, 4_096);
@@ -153,6 +170,13 @@ pub struct CaptureAdvanced {
     pub event_on_foreground: bool,
     /// `capture.event_on_idle` - capture when the user goes idle past the threshold.
     pub event_on_idle: bool,
+    /// `capture.stall_rebuild_secs` - stall evidence that triggers the liveness probe (and a
+    /// rebuild if the probe yields no frame, `03 §7k`); `0` disables, else 60..=3600.
+    pub stall_rebuild_secs: u32,
+    /// `capture.ocr_timeout_ms` - a frame whose OCR has not answered this long after dispatch
+    /// is dropped (skip `ocr_timeout`) and a still-unanswered WinRT worker is respawned
+    /// (`03 §8`, A166), clamp 1000..=120000.
+    pub ocr_timeout_ms: u32,
     /// `capture.uia_latency_budget_ms` - soft per-walk budget.
     pub uia_latency_budget_ms: u32,
     /// `capture.uia_max_nodes` - hard node cap per walk.
@@ -180,6 +204,8 @@ impl Default for CaptureAdvanced {
             event_min_interval_ms: 1_000,
             event_on_foreground: true,
             event_on_idle: false,
+            stall_rebuild_secs: 300,
+            ocr_timeout_ms: 15_000,
             uia_latency_budget_ms: 150,
             uia_max_nodes: 4_000,
             uia_max_textpattern_calls: 64,
@@ -218,10 +244,31 @@ impl Default for EnrichAdvanced {
             // short enough that an app left running overnight is not holding the model.
             embed_idle_ttl_secs: 900,
             embed_text: true,
-            vision_batch_size: 20,
-            vision_idle_enabled: false,
+            // `03 §5` default budget (amended 2026-12, `06` #161): idle drain on and 200 frames
+            // per timer/idle tick, so vision keeps up with capture. Idle and timer remain the
+            // only automatic triggers (no real-time vision).
+            vision_batch_size: 200,
+            vision_idle_enabled: true,
             vision_idle_secs: 300,
             worker_concurrency: 2,
+        }
+    }
+}
+
+/// `[jobs]` - job-queue housekeeping (`jobs.*`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../ui/src/bindings/")]
+#[serde(default)]
+pub struct JobsAdvanced {
+    /// `jobs.done_retention_days` - the hourly sweep deletes `done` jobs last updated longer
+    /// ago than this (`graph_extract` rows exempt, `03 §5`), clamp 1..=365.
+    pub done_retention_days: u32,
+}
+
+impl Default for JobsAdvanced {
+    fn default() -> Self {
+        Self {
+            done_retention_days: 7,
         }
     }
 }
@@ -246,16 +293,28 @@ impl Default for OverlayAdvanced {
 #[ts(export, export_to = "../../../ui/src/bindings/")]
 #[serde(default)]
 pub struct ReportsAdvanced {
+    /// `reports.first_token_timeout_secs` - a report pass with no response data this long
+    /// after dispatch fails and is retried once (`03 §8b`), clamp 10..=600. Ask is unaffected.
+    pub first_token_timeout_secs: u32,
     /// `reports.map_reduce_min_frames` - frame count above which a range uses map-reduce.
     pub map_reduce_min_frames: u32,
-    /// `reports.weekly_top_k` - weekly report frame cap.
+    /// `reports.reply_budget` - per-pass reply reservation of every report pass, clamp
+    /// 256..=8192; capped at half the answer context by `effective_reply_budget`.
+    pub reply_budget: u32,
+    /// `reports.run_deadline_secs` - a daily or weekly run not finished this long after its
+    /// claim settles FAILED/`GENERATION_FAILED` (`03 §8b`), clamp 600..=21600.
+    pub run_deadline_secs: u32,
+    /// `reports.weekly_top_k` - summed sampled-frame cap for windows of two or more periods.
     pub weekly_top_k: u32,
 }
 
 impl Default for ReportsAdvanced {
     fn default() -> Self {
         Self {
+            first_token_timeout_secs: 120,
             map_reduce_min_frames: 20,
+            reply_budget: 2_048,
+            run_deadline_secs: 3_600,
             weekly_top_k: 200,
         }
     }
@@ -312,6 +371,30 @@ impl Default for SidecarAdvanced {
             ngl: 99,
             recycle_enabled: true,
             recycle_rss_mb: 0,
+        }
+    }
+}
+
+/// `[storage]` - disk bounds for the frames folder and the data volume (`storage.*`, A166).
+/// The `UI` keys `storage.max_width` / `storage.retention_days` stay in [`crate::Settings`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../ui/src/bindings/")]
+#[serde(default)]
+pub struct StorageAdvanced {
+    /// `storage.max_frames_gb` - frames-folder cap in GiB; over it the hourly sweep degrades
+    /// the oldest screenshots to text until usage is at most 90 % of the cap. `0` = no cap.
+    /// Clamp 0..=10000.
+    pub max_frames_gb: u32,
+    /// `storage.min_free_gb` - below this much free space (GiB) on the data volume capture
+    /// stores nothing until free space is back at the threshold + 1 GiB. Clamp 1..=1000.
+    pub min_free_gb: u32,
+}
+
+impl Default for StorageAdvanced {
+    fn default() -> Self {
+        Self {
+            max_frames_gb: 100,
+            min_free_gb: 5,
         }
     }
 }

@@ -441,3 +441,71 @@ async fn session_reference_for_frame_omits_deleted_session() {
         .unwrap()
         .is_none());
 }
+
+/// `06` #162: the background summary producer reads frozen sessions still missing a title,
+/// summary or model provenance, newest `ended_at` first. Unfrozen and fully cached sessions are
+/// never candidates.
+#[tokio::test]
+async fn summary_candidates_are_frozen_uncached_sessions_newest_first() {
+    use traits::Store;
+    let temp = tempfile::tempdir().expect("tempdir");
+    let db_path = temp.path().join("summary-candidates.sqlite");
+    let store = SqliteStore::open_path(&db_path).expect("open store");
+    let frozen = |started_at: i64, ended_at: i64, key: &str| NewSession {
+        frozen: true,
+        ..session(started_at, Some(ended_at), key)
+    };
+    let older = store
+        .insert_session(frozen(1_000, 2_000, "ai:a"))
+        .await
+        .unwrap();
+    let newest = store
+        .insert_session(frozen(5_000, 9_000, "ai:b"))
+        .await
+        .unwrap();
+    let middle = store
+        .insert_session(frozen(3_000, 4_000, "ai:c"))
+        .await
+        .unwrap();
+    let cached = store
+        .insert_session(frozen(6_000, 8_000, "ai:d"))
+        .await
+        .unwrap();
+    let partial = store
+        .insert_session(frozen(7_000, 7_500, "ai:e"))
+        .await
+        .unwrap();
+    let open = store
+        .insert_session(session(10_000, Some(11_000), "ai:f"))
+        .await
+        .unwrap();
+    assert!(store
+        .set_session_title_summary(cached, "Title", "A summary that is long enough.", "m")
+        .await
+        .unwrap());
+    // A title without provenance is still incomplete, so it stays a candidate.
+    assert!(store
+        .set_session_title_summary(partial, "Title", "A summary that is long enough.", "m")
+        .await
+        .unwrap());
+    rusqlite::Connection::open(&db_path)
+        .expect("second connection")
+        .execute(
+            "UPDATE sessions SET summary_model = NULL WHERE id = ?1",
+            [partial],
+        )
+        .expect("drop the provenance");
+
+    let all = Store::session_summary_candidates(&store, 10).await.unwrap();
+    assert_eq!(all, vec![newest, partial, middle, older]);
+    assert!(
+        !all.contains(&open),
+        "an unfrozen session is summarized only on request"
+    );
+    assert!(!all.contains(&cached));
+    assert_eq!(
+        Store::session_summary_candidates(&store, 2).await.unwrap(),
+        vec![newest, partial],
+        "bounded by the limit"
+    );
+}

@@ -16,8 +16,9 @@ use anyhow::{Context, Result};
 use async_trait::async_trait;
 use tokio::sync::mpsc::{self, Sender};
 use traits::{
-    effective_reply_budget, estimate_prompt_tokens, AnswerDelta, AnswerOpts, AnswerProvider,
-    ModelTier, RetrievedChunk, SidecarParams, PROMPT_BYTES_PER_TOKEN,
+    effective_reply_budget, estimate_prompt_tokens, report_pass_reserve, AnswerDelta, AnswerOpts,
+    AnswerProvider, ModelTier, ReportPassOpts, RetrievedChunk, SidecarParams,
+    PROMPT_BYTES_PER_TOKEN, REPORT_REASONING_OFF_PREFILL, SUMMARY_TEMPLATE_OVERHEAD_TOKENS,
 };
 
 use crate::client::{ChatMessage, StreamPiece};
@@ -310,8 +311,28 @@ impl AnswerProvider for AnswerSidecar {
         let (messages, cited) =
             build_summary_messages(system_prompt, instruction, context, ctx_size, max_tokens);
         let client = lease.client().clone();
-        let text = collect_stream(&client, messages, max_tokens).await?;
+        let text = collect_stream(&client, messages, max_tokens, None).await?;
         Ok((text, cited))
+    }
+
+    /// One recall-report pass (`03 §8b`): [`Self::summarize`] plus the three report-only
+    /// controls. The reply reservation is the caller's `reports.reply_budget`; the prompt
+    /// budget reserves [`report_pass_reserve`] (the kernel planner's own reserve); a
+    /// `<think>` chat template gets the closed-think prefill that requests reasoning off;
+    /// and the pass fails with [`traits::FirstDataTimeout`] when no SSE piece arrives within
+    /// `pass.first_token_timeout`. Reasoning text is still dropped by [`collect_stream`].
+    async fn summarize_report_pass(
+        &self,
+        system_prompt: &str,
+        instruction: &str,
+        context: &[RetrievedChunk],
+        pass: ReportPassOpts,
+    ) -> Result<(String, Vec<i64>)> {
+        let spec = self.ensure_spec().await?;
+        let ctx_size = spec.ctx_size;
+        let lease = self.supervisor.acquire(spec).await?;
+        let client = lease.client().clone();
+        run_report_pass(&client, system_prompt, instruction, context, ctx_size, pass).await
     }
 
     /// The active answer model's GGUF filename for the report footer — resolved
@@ -364,7 +385,7 @@ async fn emit_segment(
 
 /// Chat-template + role-tag overhead reserved on top of the system prompt and question,
 /// so the assembled prompt leaves headroom for llama.cpp's own template tokens.
-const TEMPLATE_OVERHEAD_TOKENS: usize = 96;
+const TEMPLATE_OVERHEAD_TOKENS: usize = SUMMARY_TEMPLATE_OVERHEAD_TOKENS;
 
 /// Truncates `text` to roughly `budget_tokens` worth of UTF-8 bytes, snapped down to a
 /// char boundary (so multibyte characters are never split). Mirrors
@@ -495,27 +516,141 @@ fn build_summary_messages(
     )
 }
 
+/// One recall-report pass against a served sidecar (`03 §8b`): reply capped by
+/// [`effective_reply_budget`], the closed-think prefill only when the served template uses
+/// `<think>` ([`SidecarClient::chat_template_uses_think`]), and the first-data bound.
+async fn run_report_pass(
+    client: &crate::client::SidecarClient,
+    system_prompt: &str,
+    instruction: &str,
+    context: &[RetrievedChunk],
+    ctx_size: u32,
+    pass: ReportPassOpts,
+) -> Result<(String, Vec<i64>)> {
+    let max_tokens = effective_reply_budget(pass.max_tokens, ctx_size);
+    let prefill = client.chat_template_uses_think().await;
+    let (messages, cited) = build_report_pass_messages(
+        system_prompt,
+        instruction,
+        context,
+        ctx_size,
+        max_tokens,
+        prefill,
+    );
+    let started = std::time::Instant::now();
+    let streamed =
+        collect_stream_counted(client, messages, max_tokens, Some(pass.first_token_timeout)).await;
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    // One counts-only line per report pass for the `03 §8b` native check: whether the
+    // prefill was sent and how many reasoning vs content pieces the sidecar streamed.
+    match &streamed {
+        Ok((text, counts)) => tracing::info!(
+            reasoning_off_prefill = prefill,
+            reasoning_pieces = counts.reasoning_pieces,
+            inline_think_segments = counts.inline_think_segments,
+            content_pieces = counts.content_pieces,
+            summary_chars = text.chars().count(),
+            max_tokens,
+            elapsed_ms,
+            "report pass streamed"
+        ),
+        Err(error) => tracing::info!(
+            reasoning_off_prefill = prefill,
+            first_data_timeout = traits::is_first_data_timeout(error),
+            max_tokens,
+            elapsed_ms,
+            "report pass stream failed"
+        ),
+    }
+    let (text, _) = streamed?;
+    Ok((text, cited))
+}
+
+/// Builds the chat messages for one recall-report pass (`03 §8b`): the
+/// [`build_summary_messages`] shape with the shared [`report_pass_reserve`] budget, plus,
+/// when `reasoning_off_prefill` is set (the loaded template uses `<think>`), a trailing
+/// assistant message holding [`REPORT_REASONING_OFF_PREFILL`] so the model continues after
+/// a closed think block instead of reasoning through the whole reply.
+fn build_report_pass_messages(
+    system_prompt: &str,
+    instruction: &str,
+    context: &[RetrievedChunk],
+    ctx_size: u32,
+    max_tokens: u32,
+    reasoning_off_prefill: bool,
+) -> (Vec<ChatMessage>, Vec<i64>) {
+    let reserve = report_pass_reserve(system_prompt, instruction, max_tokens);
+    let budget = (ctx_size as usize).saturating_sub(reserve);
+    let refs: Vec<&RetrievedChunk> = context.iter().collect();
+    let (mut user, included) = pack_context("Content from my screen history:\n", &refs, budget);
+    if !instruction.trim().is_empty() {
+        user.push_str(&format!("\n{instruction}"));
+    }
+    let mut messages = vec![
+        ChatMessage::text("system", system_prompt),
+        ChatMessage::text("user", user),
+    ];
+    if reasoning_off_prefill {
+        messages.push(ChatMessage::text("assistant", REPORT_REASONING_OFF_PREFILL));
+    }
+    (messages, included)
+}
+
 /// Collects a streamed completion into a single `String`, dropping the model's
 /// `<think>` reasoning (reports have no streaming UI to show it). Mirrors
 /// [`AnswerSidecar::run`]'s stream plumbing minus the [`AnswerDelta`] bridge: the
 /// per-chunk idle timeout in [`SidecarClient::stream`] keeps a slow-but-progressing
-/// map-reduce pass from spuriously timing out.
+/// map-reduce pass from spuriously timing out. `first_data` selects the report-pass stream
+/// with its first-data bound ([`SidecarClient::stream_report`]); `None` keeps the plain
+/// stream. Dropping the returned future (a report run deadline) aborts the stream task, so
+/// the sidecar stops generating instead of streaming into the next run.
 async fn collect_stream(
     client: &crate::client::SidecarClient,
     messages: Vec<ChatMessage>,
     max_tokens: u32,
+    first_data: Option<std::time::Duration>,
 ) -> Result<String> {
+    collect_stream_counted(client, messages, max_tokens, first_data)
+        .await
+        .map(|(text, _)| text)
+}
+
+/// Piece counts of one collected stream (no text): `reasoning_content` deltas, content
+/// deltas, and inline `<think>` segments the splitter dropped from content.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct StreamCounts {
+    reasoning_pieces: u32,
+    content_pieces: u32,
+    inline_think_segments: u32,
+}
+
+/// [`collect_stream`] that also reports [`StreamCounts`].
+async fn collect_stream_counted(
+    client: &crate::client::SidecarClient,
+    messages: Vec<ChatMessage>,
+    max_tokens: u32,
+    first_data: Option<std::time::Duration>,
+) -> Result<(String, StreamCounts)> {
+    let mut counts = StreamCounts::default();
     let (ptx, mut prx) = mpsc::channel::<StreamPiece>(64);
     let c = client.clone();
-    let task = tokio::spawn(async move { c.stream(messages, max_tokens, &ptx).await });
+    let task = AbortOnDrop::new(tokio::spawn(async move {
+        match first_data {
+            Some(bound) => c.stream_report(messages, max_tokens, bound, &ptx).await,
+            None => c.stream(messages, max_tokens, &ptx).await,
+        }
+    }));
     let mut splitter = ThinkSplitter::default();
     let mut out = String::new();
     while let Some(piece) = prx.recv().await {
         match piece {
-            StreamPiece::Reasoning(_) => {}
+            StreamPiece::Reasoning(_) => counts.reasoning_pieces += 1,
             StreamPiece::Content(text) => {
+                counts.content_pieces += 1;
                 for (is_thinking, chunk) in splitter.push(&text) {
-                    if !is_thinking {
+                    if is_thinking {
+                        counts.inline_think_segments += 1;
+                    } else {
                         out.push_str(&chunk);
                     }
                 }
@@ -524,13 +659,16 @@ async fn collect_stream(
         }
     }
     if let Some((is_thinking, rest)) = splitter.flush() {
-        if !is_thinking {
+        if is_thinking {
+            counts.inline_think_segments += 1;
+        } else {
             out.push_str(&rest);
         }
     }
-    task.await
+    task.into_inner()
+        .await
         .unwrap_or_else(|e| Err(anyhow::anyhow!("report stream task panicked: {e}")))?;
-    Ok(out)
+    Ok((out, counts))
 }
 
 /// The report footer's model provenance: the answer-lane GGUF filename
@@ -993,5 +1131,312 @@ mod tests {
             }
         }
         assert!(got_token, "content forwarded as a Token delta");
+    }
+
+    // ---- `03 §8b` report-pass controls (reasoning prefill, shared reserve, first data) ----
+
+    use crate::client::SidecarClient;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    fn report_chunks(n: i64, text: &str) -> Vec<RetrievedChunk> {
+        (0..n)
+            .map(|i| RetrievedChunk {
+                frame_id: i,
+                text: text.to_string(),
+                score: 0.0,
+                captured_at: i,
+                session: None,
+            })
+            .collect()
+    }
+
+    fn report_pass(first_token_secs: u64) -> ReportPassOpts {
+        ReportPassOpts {
+            max_tokens: 2_048,
+            first_token_timeout: std::time::Duration::from_secs(first_token_secs),
+        }
+    }
+
+    const SSE_ANSWER: &str = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hidden\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"The summary.\"}}]}\n\ndata: [DONE]\n\n";
+
+    async fn sidecar_with_template(template: &str) -> MockServer {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/props"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "chat_template": template,
+                "total_slots": 1
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_raw(SSE_ANSWER.as_bytes().to_vec(), "text/event-stream"),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn sent_bodies(server: &MockServer) -> Vec<serde_json::Value> {
+        server
+            .received_requests()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|request| request.url.path() == "/v1/chat/completions")
+            .map(|request| serde_json::from_slice(&request.body).expect("json body"))
+            .collect()
+    }
+
+    fn last_message(body: &serde_json::Value) -> (String, String) {
+        let last = body["messages"]
+            .as_array()
+            .expect("messages")
+            .last()
+            .cloned()
+            .expect("one");
+        (
+            last["role"].as_str().unwrap_or_default().to_string(),
+            last["content"].as_str().unwrap_or_default().to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn report_request_carries_reasoning_off() {
+        let server = sidecar_with_template("{% if x %}<think>\n{% endif %}{{ messages }}").await;
+        let client = SidecarClient::new(server.uri());
+        let (text, cited) = run_report_pass(
+            &client,
+            "map system",
+            "Summarize day 1 of this range.",
+            &report_chunks(2, "evidence"),
+            8_192,
+            report_pass(120),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            text, "The summary.",
+            "reasoning text never counts as summary text"
+        );
+        assert_eq!(cited, vec![0, 1]);
+        let bodies = sent_bodies(&server).await;
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(
+            last_message(&bodies[0]),
+            (
+                "assistant".to_string(),
+                REPORT_REASONING_OFF_PREFILL.to_string()
+            )
+        );
+        // The per-pass log counts the pieces (never their text).
+        let (_, counts) = collect_stream_counted(
+            &client,
+            vec![ChatMessage::text("user", "x")],
+            64,
+            Some(std::time::Duration::from_secs(120)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            counts,
+            StreamCounts {
+                reasoning_pieces: 1,
+                content_pieces: 1,
+                inline_think_segments: 0
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn report_request_without_think_template_sends_no_prefill() {
+        let server =
+            sidecar_with_template("[SYSTEM_PROMPT]{{ system }}[/SYSTEM_PROMPT][THINK]").await;
+        let client = SidecarClient::new(server.uri());
+        run_report_pass(
+            &client,
+            "map system",
+            "Summarize day 1 of this range.",
+            &report_chunks(1, "evidence"),
+            8_192,
+            report_pass(120),
+        )
+        .await
+        .unwrap();
+        let bodies = sent_bodies(&server).await;
+        let (role, _) = last_message(&bodies[0]);
+        assert_eq!(role, "user");
+        assert!(!bodies[0]
+            .to_string()
+            .contains("I will write the summary directly"));
+    }
+
+    #[tokio::test]
+    async fn unreadable_props_sends_no_prefill_and_is_not_cached() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/props"))
+            .respond_with(ResponseTemplate::new(503))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let client = SidecarClient::new(server.uri());
+        assert!(!client.chat_template_uses_think().await);
+        assert!(
+            !client.chat_template_uses_think().await,
+            "a failed read is retried"
+        );
+    }
+
+    #[tokio::test]
+    async fn template_read_is_cached_per_client() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/props"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "chat_template": "<think>" })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = SidecarClient::new(server.uri());
+        assert!(client.chat_template_uses_think().await);
+        assert!(
+            client.clone().chat_template_uses_think().await,
+            "clones share the cache"
+        );
+    }
+
+    #[test]
+    fn ask_messages_never_carry_the_prefill() {
+        let (messages, _) = build_messages("what did I do?", &report_chunks(2, "x"), 8_192, 2_048);
+        assert!(messages.iter().all(|m| m.role != "assistant"));
+        let (summary, _) = build_summary_messages(
+            "system",
+            "instruction",
+            &report_chunks(2, "x"),
+            8_192,
+            2_048,
+        );
+        assert!(
+            summary.iter().all(|m| m.role != "assistant"),
+            "non-report summaries (graph, session) get no prefill"
+        );
+    }
+
+    #[test]
+    fn report_pass_packs_every_chunk_within_the_shared_reserve() {
+        // Content sized to exactly the shared reserve's budget: the packer keeps all of it,
+        // and one more chunk no longer fits (the kernel planner budgets with the same
+        // `report_pass_reserve`).
+        let system = "map system prompt";
+        let instruction = "Summarize day 1 (part 2 of 3) of this range.";
+        let reserve = report_pass_reserve(system, instruction, 1_024);
+        let chunk = report_chunks(1, &"y".repeat(200))[0].clone();
+        let per = chunk.prompt_cost();
+        let fits = (4_096 - reserve) / per;
+        let chunks = report_chunks(fits as i64, &"y".repeat(200));
+        let (_, included) =
+            build_report_pass_messages(system, instruction, &chunks, 4_096, 1_024, true);
+        assert_eq!(included.len(), fits);
+        let more = report_chunks(fits as i64 + 1, &"y".repeat(200));
+        let (_, included) =
+            build_report_pass_messages(system, instruction, &more, 4_096, 1_024, true);
+        assert_eq!(included.len(), fits);
+    }
+
+    /// A sidecar that accepts the request and never sends a byte back.
+    async fn silent_sidecar() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::AsyncReadExt;
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 8192];
+            let _ = socket.read(&mut request).await;
+            tokio::time::sleep(std::time::Duration::from_secs(3_600)).await;
+            drop(socket);
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_token_timeout_fails_pass() {
+        let base = silent_sidecar().await;
+        let client = SidecarClient::new(base);
+        let started = tokio::time::Instant::now();
+        let error = collect_stream(
+            &client,
+            vec![ChatMessage::text("user", "x")],
+            64,
+            Some(std::time::Duration::from_secs(120)),
+        )
+        .await
+        .expect_err("no first data within the bound fails the pass");
+        assert!(traits::is_first_data_timeout(&error), "{error:#}");
+        assert!(started.elapsed() >= std::time::Duration::from_secs(120));
+        assert!(started.elapsed() < std::time::Duration::from_secs(3_600));
+    }
+
+    /// Headers at once, the first SSE piece after `delay`, then `[DONE]`.
+    async fn slow_first_piece_sidecar(delay: std::time::Duration) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut request = vec![0; 8192];
+                    let _ = socket.read(&mut request).await;
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n")
+                        .await;
+                    tokio::time::sleep(delay).await;
+                    let _ = socket
+                        .write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\ndata: [DONE]\n\n")
+                        .await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn first_token_bound_does_not_shorten_ask() {
+        let delay = std::time::Duration::from_millis(400);
+        let base = slow_first_piece_sidecar(delay).await;
+        let client = SidecarClient::new(base);
+        // A report pass with a tighter first-data bound fails ...
+        let error = collect_stream(
+            &client,
+            vec![ChatMessage::text("user", "x")],
+            64,
+            Some(std::time::Duration::from_millis(100)),
+        )
+        .await
+        .expect_err("report pass bound");
+        assert!(traits::is_first_data_timeout(&error));
+        // ... while the Ask stream on the same sidecar keeps its own connect/idle bounds.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        client
+            .stream(vec![ChatMessage::text("user", "x")], 64, &tx)
+            .await
+            .expect("Ask stream is not shortened by the report bound");
+        drop(tx);
+        let mut content = String::new();
+        while let Some(piece) = rx.recv().await {
+            if let StreamPiece::Content(text) = piece {
+                content.push_str(&text);
+            }
+        }
+        assert_eq!(content, "late");
     }
 }

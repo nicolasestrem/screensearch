@@ -27,3 +27,9 @@ pub mod normalize;
 pub mod overrides;
 
 pub use extraction::{extract, normalized_key, ExtractionInput};
+
+/// The version of the extraction rule table (`03 §7h.2`). Bump it whenever a rule change
+/// would make already-stored links wrong: the kernel then rebuilds the extractor-derived graph
+/// rows once and re-extracts history (`03 §7h.6`). Version 1 is the P5 table; version 2 is the
+/// 2026-12 amendment (`06` #164: exclusion lists, whole-span terminal paths, `#n` at 0.60).
+pub const GRAPH_RULES_VERSION: u32 = 2;

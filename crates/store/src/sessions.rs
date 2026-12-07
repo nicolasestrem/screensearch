@@ -611,6 +611,26 @@ impl SqliteStore {
         .await
     }
 
+    /// Frozen sessions still missing a title, summary or model provenance, newest `ended_at`
+    /// first (`03 §7e`, `06` #162). Read-only; served by the `sessions` primary key scan, which
+    /// is bounded by the session count (no new index, `schema_version` unchanged).
+    pub async fn session_summary_candidates(&self, limit: u32) -> Result<Vec<i64>> {
+        self.with_conn(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id FROM sessions
+                 WHERE frozen = 1
+                   AND (title IS NULL OR summary IS NULL OR summary_model IS NULL)
+                 ORDER BY ended_at DESC, id DESC
+                 LIMIT ?1",
+            )?;
+            let ids = stmt
+                .query_map([i64::from(limit)], |row| row.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(ids)
+        })
+        .await
+    }
+
     pub async fn clear_session_title_summary(&self, id: i64) -> Result<bool> {
         self.with_conn(move |conn| {
             let tx = conn.unchecked_transaction()?;

@@ -33,6 +33,58 @@ pub enum JobKind {
     /// evidence that no longer exists. Enqueued on idle and on demand, claimable only at
     /// throttle level 0, and never on the capture hot path.
     InsightGenerate,
+    /// Background session title/summary generation (`03 §7e`, amended 2026-12, `06` #162):
+    /// one bounded batch of **frozen** sessions whose title, summary or model provenance is
+    /// still NULL, newest `ended_at` first, through the same generator as the in-app path.
+    /// Enqueued only by the kernel's idle producer; claimable only at throttle level 0, while
+    /// no `vision_tag` job is pending or running and no relief cooldown is active, and never
+    /// more than one at a time (one sidecar serves both lanes). Appended last: every earlier
+    /// variant keeps its persisted string.
+    SessionSummarize,
+}
+
+impl JobKind {
+    /// Every kind in registry (declaration) order: the `GET /v1/health` queue lists one
+    /// entry per kind in this order (`03 §7f.6`). Kept honest by [`Self::registry_index`].
+    pub const ALL: [JobKind; 9] = [
+        JobKind::EmbedText,
+        JobKind::VisionTag,
+        JobKind::GraphExtract,
+        JobKind::GraphNormalize,
+        JobKind::GraphCluster,
+        JobKind::GraphBackfill,
+        JobKind::SessionEmbed,
+        JobKind::InsightGenerate,
+        JobKind::SessionSummarize,
+    ];
+
+    /// Position in [`Self::ALL`]. An exhaustive match: a new variant fails to compile here
+    /// until it is placed, and the test below fails until `ALL` lists it at that position.
+    pub const fn registry_index(self) -> usize {
+        match self {
+            JobKind::EmbedText => 0,
+            JobKind::VisionTag => 1,
+            JobKind::GraphExtract => 2,
+            JobKind::GraphNormalize => 3,
+            JobKind::GraphCluster => 4,
+            JobKind::GraphBackfill => 5,
+            JobKind::SessionEmbed => 6,
+            JobKind::InsightGenerate => 7,
+            JobKind::SessionSummarize => 8,
+        }
+    }
+}
+
+#[cfg(test)]
+mod job_kind_tests {
+    use super::JobKind;
+
+    #[test]
+    fn all_lists_every_kind_at_its_registry_index() {
+        for (i, kind) in JobKind::ALL.iter().enumerate() {
+            assert_eq!(kind.registry_index(), i, "{kind:?}");
+        }
+    }
 }
 
 /// State of a job in the queue. Serializes to the DB `state` column

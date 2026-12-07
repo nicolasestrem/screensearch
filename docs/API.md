@@ -155,9 +155,79 @@ All paths are under `http://<computer-address>:<port>`; use `127.0.0.1` locally.
 
 ### `GET /v1/health`
 
+Liveness plus an observed-health snapshot (`03 §7c`, `§7f.6`). The first three fields keep
+their old names, types and meaning; everything after them is additive, so a client that reads
+only `version`, `uptime_secs` and `capturing` keeps working.
+
 ```json
-{ "version": "0.4.2", "uptime_secs": 128, "capturing": true }
+{
+  "version": "0.4.6",
+  "uptime_secs": 3600,
+  "capturing": true,
+  "observed_at": 1765000000000,
+  "snapshot_at": 1764999990000,
+  "capture": {
+    "state": "running",
+    "last_frame_at": 1764999998000,
+    "last_cycle_at": 1764999999000,
+    "window": {
+      "window_secs": 60,
+      "grabbed": 12,
+      "stored": 12,
+      "skipped": [
+        { "reason": "locked", "count": 0 },
+        { "reason": "own_window", "count": 0 },
+        { "reason": "excluded_app", "count": 0 },
+        { "reason": "unchanged", "count": 8 },
+        { "reason": "no_frame", "count": 0 },
+        { "reason": "capture_error", "count": 0 },
+        { "reason": "process_error", "count": 0 },
+        { "reason": "ocr_timeout", "count": 0 },
+        { "reason": "low_disk", "count": 0 }
+      ]
+    },
+    "rebuilds_total": 0
+  },
+  "queue": [
+    { "kind": "embed_text", "pending": 3, "running": 1, "dead": 0 },
+    { "kind": "vision_tag", "pending": 0, "running": 0, "dead": 0 }
+  ],
+  "dead_jobs": 0,
+  "last_report": {
+    "run_id": "…", "kind": "daily", "phase": "finished", "outcome": "OK",
+    "error_code": null, "updated_at": 1764990000000
+  },
+  "disk": {
+    "data_free_bytes": 120000000000,
+    "db_bytes": 2390000000,
+    "frames_bytes": null,
+    "frames_measured_at": null
+  }
+}
 ```
+
+(The `queue` example is shortened; the response lists one entry per job kind, in registry
+order: `embed_text`, `vision_tag`, `graph_extract`, `graph_normalize`, `graph_cluster`,
+`graph_backfill`, `session_embed`, `insight_generate`.)
+
+- **Cheap and memory-only.** The handler reads live capture counters and the last heartbeat
+  snapshot. It never queries the database, walks the frames folder, or touches capture or
+  inference, so it still answers when the database is busy.
+- **`capturing`** means a capture controller exists: intent, never proof that frames are stored.
+- **`capture.state`**: `off` (no intent), `starting` (started, no cycle answered yet),
+  `running` (the source answered a cycle within 60 s, or within twice the capture interval
+  when that is longer: `capture.interval_ms` in timer mode,
+  `capture.event_fallback_interval_ms` in event-driven mode), `recovering` (the capture
+  supervisor is rebuilding the source), `error` (intent on, neither running nor recovering).
+- **`capture.window`** counts the last complete 60 s heartbeat window (`window_secs` is `0`
+  until the first window completes). Every skip reason is always listed, zeros included. Counts
+  are per process and reset when the app restarts.
+- **`snapshot_at`** dates the store-derived fields (`queue`, `dead_jobs`, `last_report`,
+  `disk.db_bytes`, `disk.data_free_bytes`), refreshed once a minute. It is `null` until the
+  first refresh; a value older than 180 s means the heartbeat itself has stalled.
+- **`disk`**: `null` means not measured, never zero. `db_bytes` is the database file's logical
+  size (the write-ahead log is not included). `frames_bytes` comes from the last storage sweep.
+- No field carries a path, an app name, a window title or any screen text.
 
 ### `GET /v1/search`
 
@@ -330,6 +400,9 @@ above that frozen maximum and seek strictly **below** the last tuple. This bound
 frozen membership snapshot: equal-millisecond lower UUIDs, backdated inserts and clock rollback can
 admit newly created rows below the frozen tuple, and `phase`/`outcome` are **current observations**
 — a filtered re-list is not a status-update feed. Re-list the window to discover transitions.
+A scheduled base run's `FAILED` outcome is not terminal while a `03 §8c` automatic retry is
+pending: it can return to `queued`/`null` and finish with another outcome. Retry state is not
+projected.
 
 Response (`ReportPage`; illustrative, not live output):
 
@@ -380,6 +453,18 @@ keys `result` carries. The persisted `SavedReport` (`traits::SavedReport`) is an
 richer shape — it also stores the weekly-consumed `daily_run_ids` provenance (`03 §8e`) — and that
 provenance is projected away, never hidden at the serializer. The report routes and MCP
 `get_report` serve only the frozen public shape, so `daily_run_ids` never appears on this surface.
+
+**Meaning of `PARTIAL` and `truncated` (`03 §8c` Coverage outcome).** Sampling is not loss:
+`frames_sampled` is the evenly spread sample the report engine planned to read, never the number
+of frames captured in the window. A run is `OK` only when every sampled frame was summarized
+(`frames_summarized == frames_sampled`), every active period with usable text is represented and
+the pass ceiling was not reached. `PARTIAL` means real loss: sampled evidence left unsummarized,
+the pass ceiling reached, a summary pass still blank after its one retry, recorded evidence no
+longer retained, or an in-progress range. `truncated` is `true` only for the engine's own losses
+(the first three) and, on the prompt-based Recall path, a hit on the search cap; sampling never
+sets it. The rule applies to runs generated after the 2026-12 reliability amendment; stored
+outcomes and `truncated` values are immutable and never recomputed, so an older run may read
+`PARTIAL`/`truncated: true` for sampling alone.
 
 **Visibility and nullability (resolved).** `result` mirrors **actual persisted saved output**,
 independent of `phase`: an immutable saved result is exposed **immediately whenever it exists**,
@@ -550,8 +635,9 @@ and `summary_model` are always `null` on this list surface (fetch a single sessi
 One session's detail plus its **exchange** artifacts. Query param: `include_summary`, set to
 `1` to reveal the session's **cached** `summary` + `summary_model` (any other value, or absent,
 serves both as `null`). It **never generates** a summary: a GET starts no inference and writes
-no row (D12); lazy summary generation is an in-app-only action. Unknown id → 404; a non-integer
-id → 400.
+no row (D12). Summaries are generated only inside the app: on request from the Session page, and
+(since 2026-12, `03 §7e`) by an idle background job for frozen sessions, so a GET now more often
+finds a cached value. Unknown id → 404; a non-integer id → 400.
 
 ```bash
 curl -s -H "Authorization: Bearer $TOKEN" \

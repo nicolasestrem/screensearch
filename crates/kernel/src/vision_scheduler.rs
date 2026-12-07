@@ -205,7 +205,7 @@ async fn enqueue_untagged(
         let job = NewJob {
             kind: JobKind::VisionTag,
             frame_id: Some(frame_id),
-            priority: 0,
+            priority: crate::PRIO_BACKGROUND,
             max_attempts: 3,
             not_before: 0,
         };

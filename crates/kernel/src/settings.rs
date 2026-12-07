@@ -243,6 +243,7 @@ pub fn capture_config(s: &Settings, advanced: &AdvancedConfig) -> CaptureConfig 
         event_min_interval_ms: advanced.capture.event_min_interval_ms,
         event_idle_threshold_ms: advanced.capture.event_idle_threshold_ms,
         event_fallback_interval_ms: advanced.capture.event_fallback_interval_ms,
+        stall_rebuild_secs: advanced.capture.stall_rebuild_secs,
     }
 }
 
@@ -414,6 +415,8 @@ pub fn load_advanced_config_with_provenance(data_dir: &Path) -> AdvancedConfigLo
         event_min_interval_ms => "event_min_interval_ms",
         event_on_foreground => "event_on_foreground",
         event_on_idle => "event_on_idle",
+        stall_rebuild_secs => "stall_rebuild_secs",
+        ocr_timeout_ms => "ocr_timeout_ms",
         uia_latency_budget_ms => "uia_latency_budget_ms",
         uia_max_nodes => "uia_max_nodes",
         uia_max_textpattern_calls => "uia_max_textpattern_calls",
@@ -430,11 +433,17 @@ pub fn load_advanced_config_with_provenance(data_dir: &Path) -> AdvancedConfigLo
         vision_idle_secs => "vision_idle_secs",
         worker_concurrency => "worker_concurrency",
     });
+    let jobs = advanced_section!(table, dirty, from_file, "jobs", defaults.jobs.clone(), {
+        done_retention_days => "done_retention_days",
+    });
     let overlay = advanced_section!(table, dirty, from_file, "overlay", defaults.overlay.clone(), {
         max_results => "max_results",
     });
     let reports = advanced_section!(table, dirty, from_file, "reports", defaults.reports.clone(), {
+        first_token_timeout_secs => "first_token_timeout_secs",
         map_reduce_min_frames => "map_reduce_min_frames",
+        reply_budget => "reply_budget",
+        run_deadline_secs => "run_deadline_secs",
         weekly_top_k => "weekly_top_k",
     });
     let resume = advanced_section!(table, dirty, from_file, "resume", defaults.resume.clone(), {
@@ -449,6 +458,10 @@ pub fn load_advanced_config_with_provenance(data_dir: &Path) -> AdvancedConfigLo
         ngl => "ngl",
         recycle_enabled => "recycle_enabled",
         recycle_rss_mb => "recycle_rss_mb",
+    });
+    let storage = advanced_section!(table, dirty, from_file, "storage", defaults.storage.clone(), {
+        max_frames_gb => "max_frames_gb",
+        min_free_gb => "min_free_gb",
     });
     let text = advanced_section!(table, dirty, from_file, "text", defaults.text.clone(), {
         chrome_protect_min_chars => "chrome_protect_min_chars",
@@ -482,10 +495,12 @@ pub fn load_advanced_config_with_provenance(data_dir: &Path) -> AdvancedConfigLo
     let config = AdvancedConfig {
         capture,
         enrich,
+        jobs,
         overlay,
         reports,
         resume,
         sidecar,
+        storage,
         text,
         throttle,
     }

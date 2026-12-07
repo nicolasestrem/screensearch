@@ -37,6 +37,9 @@ pub struct SidecarCaps {
     pub cache_type_k: bool,
     pub cache_type_v: bool,
     pub flash_attn_kind: FlashAttnKind,
+    /// `--cache-ram N` (host-RAM prompt cache size in MiB): the vision lane sets it to `0`
+    /// (`03 §6`, amended 2026-12, U7).
+    pub cache_ram: bool,
 }
 
 impl SidecarCaps {
@@ -50,6 +53,7 @@ impl SidecarCaps {
             cache_type_k: false,
             cache_type_v: false,
             flash_attn_kind: FlashAttnKind::Unsupported,
+            cache_ram: false,
         }
     }
 }
@@ -105,6 +109,7 @@ pub fn parse_caps(help: &str) -> SidecarCaps {
         cache_type_k: help.contains("--cache-type-k"),
         cache_type_v: help.contains("--cache-type-v"),
         flash_attn_kind,
+        cache_ram: help.contains("--cache-ram"),
     }
 }
 
@@ -164,6 +169,14 @@ mod tests {
         let caps = parse_caps(help);
         assert!(caps.ctx_size);
         assert_eq!(caps.flash_attn_kind, FlashAttnKind::Unsupported);
+    }
+
+    #[test]
+    fn detects_cache_ram() {
+        let help = "  -cram, --cache-ram N                    set the maximum cache size in MiB (default: 8192, 0 for decision";
+        assert!(parse_caps(help).cache_ram);
+        assert!(!parse_caps("  -c,    --ctx-size N").cache_ram);
+        assert!(!SidecarCaps::conservative().cache_ram);
     }
 
     #[test]

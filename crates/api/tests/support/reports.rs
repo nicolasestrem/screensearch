@@ -73,6 +73,7 @@ fn run(
         config_snapshot: "PRIVATE-config-snapshot".into(),
         created_at,
         updated_at: created_at + 5,
+        auto_retry: None,
     }
 }
 

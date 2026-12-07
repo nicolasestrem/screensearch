@@ -7,8 +7,14 @@
 //!
 //! Every hit carries `source='heuristic'` semantics and the confidence of the rule that
 //! produced it ([`confidence`]), never invented or smoothed. Confidence `0.60` is
-//! deliberately below the clustering threshold, so an unqualified `#123` exists as an
-//! entity but can never seed a thread.
+//! deliberately below the clustering threshold, so a text `#123` (qualified or bare: a number
+//! with no repository scope, `03 §7h.2` (d), `06` #164) exists as an entity but can never seed
+//! a thread.
+//!
+//! The rule table's exclusion lists are closed constants (`03 §7h.2`, amended 2026-12, `06`
+//! #164): [`NON_TICKET_PREFIXES`] for the `ABC-123` rule, [`NON_ARTIFACT_EXTENSIONS`] for the
+//! absolute-path `file` rule, and the terminal working-directory rule reads whole path spans
+//! ([`terminal_directory_spans`]), never whitespace tokens.
 //!
 //! The mechanism is fixed by `03 §7h.2`; the numeric values and the closed extension,
 //! host, app-stem and title lists below are P5 decisions recorded in
@@ -50,8 +56,10 @@ pub mod confidence {
     pub const TERMINAL_DIRECTORY_REPO: f64 = 0.80;
     /// Any text containing an `ABC-123` style ticket key.
     pub const TEXT_TICKET: f64 = 0.85;
-    /// `#123` with an adjacent issue/PR/ticket word.
-    pub const TEXT_HASH_QUALIFIED: f64 = 0.85;
+    /// `#123` with an adjacent issue/PR/ticket word. The number carries no repository scope,
+    /// so it is held below the clustering threshold like a bare `#123` (`03 §7h.2` (d), `06`
+    /// #164, decision U9.d). A URL `/pull/<n>` keeps [`URL_REF`].
+    pub const TEXT_HASH_QUALIFIED: f64 = 0.60;
     /// A bare `#123`. Below the 0.7 clustering threshold by design (`03 §7h.2`).
     pub const TEXT_HASH_BARE: f64 = 0.60;
 }
@@ -63,6 +71,18 @@ pub const DOCUMENT_EXTENSIONS: &[&str] = &[
     "pdf", "doc", "docx", "md", "txt", "xlsx", "xls", "pptx", "ppt", "csv", "json", "yaml", "yml",
     "toml",
 ];
+
+/// Letter prefixes the `ABC-123` ticket rule rejects (`03 §7h.2` (a), `06` #164): encodings,
+/// hashes, time zones, model names and standards (`UTF-8`, `SHA-256`, `GMT-5`, `GPT-62`), not
+/// tickets. A closed list matched against the **whole** letter prefix, so `SHAREPOINT-1` or
+/// `MDM-4` stay tickets (decision U9.e accepts the trade-off for real keys with these prefixes).
+pub const NON_TICKET_PREFIXES: &[&str] =
+    &["UTF", "UCS", "SHA", "MD", "GMT", "UTC", "GPT", "ISO", "RFC"];
+
+/// Extensions the absolute-path `file` rule rejects (`03 §7h.2` (b), `06` #164): an
+/// executable or a shortcut is an application, not a work artifact. Compared
+/// case-insensitively.
+pub const NON_ARTIFACT_EXTENSIONS: &[&str] = &["exe", "dll", "sys", "msi", "lnk"];
 
 /// Code hosts whose `<host>/<owner>/<repo>` token is a repository identity. Closed list,
 /// no guessing: the extraction rule names a "repository identity", not any three-segment path.
@@ -281,7 +301,10 @@ pub fn extract(input: &ExtractionInput<'_>) -> Vec<GraphHit> {
                     &mut hits,
                 );
             }
-            if is_windows_absolute_path(token) && path_has_extension(token) {
+            if is_windows_absolute_path(token)
+                && path_has_extension(token)
+                && !has_non_artifact_extension(token)
+            {
                 push(
                     EntityKind::File,
                     token,
@@ -365,20 +388,19 @@ pub fn extract(input: &ExtractionInput<'_>) -> Vec<GraphHit> {
     }
     if lane == Some(Lane::Terminal) {
         // The cwd is in the title (`<cwd> - <shell>`) or a prompt line in the content text
-        // (`cwd: <path>`, `PS <path>>`). A directory becomes a `repo` anchor; a path with an
-        // extension already matched the file rule above.
-        for text in terminal_context_sources(frame) {
-            for raw in text.split_whitespace() {
-                let token = clean(raw);
-                if is_windows_absolute_path(token) && !path_has_extension(token) {
-                    push(
-                        EntityKind::Repo,
-                        token,
-                        confidence::TERMINAL_DIRECTORY_REPO,
-                        Vec::new(),
-                        &mut hits,
-                    );
-                }
+        // (`cwd: <path>`, `PS <path>>`). Each is read as one whole path span, never a
+        // whitespace token, so `C:\Program Files\Foo` is never cut to `C:\Program` (`03 §7h.2`
+        // (c), `06` #164). A directory becomes a `repo` anchor; a path with an extension is a
+        // file, not a working directory.
+        for span in terminal_directory_spans(frame) {
+            if is_windows_absolute_path(span) && !path_has_extension(span) {
+                push(
+                    EntityKind::Repo,
+                    span,
+                    confidence::TERMINAL_DIRECTORY_REPO,
+                    Vec::new(),
+                    &mut hits,
+                );
             }
         }
     }
@@ -512,11 +534,37 @@ fn any_text_sources(frame: &GraphFrameInput) -> Vec<&str> {
     .collect()
 }
 
-fn terminal_context_sources(frame: &GraphFrameInput) -> Vec<&str> {
-    [frame.window_title.as_deref(), frame.content_text.as_deref()]
-        .into_iter()
-        .flatten()
-        .collect()
+/// The terminal working-directory candidates of one frame, each a whole path span
+/// (`03 §7h.2` (c)):
+///
+/// - the window title before its last ` - <shell>` segment (a title with no ` - ` is read
+///   whole: Windows Terminal often shows the bare directory as its title);
+/// - per content line, a prompt `PS <path>>`: the text after `PS ` up to the first `>`;
+/// - per content line, `cwd: <path>`: the rest of the line after `cwd:`.
+///
+/// Spans are trimmed and cleaned of edge punctuation; the caller still requires an absolute
+/// path without an extension.
+pub(crate) fn terminal_directory_spans(frame: &GraphFrameInput) -> Vec<&str> {
+    let mut spans = Vec::new();
+    if let Some(title) = frame.window_title.as_deref() {
+        let span = title.rsplit_once(" - ").map_or(title, |(head, _)| head);
+        spans.push(clean(span.trim()));
+    }
+    if let Some(text) = frame.content_text.as_deref() {
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("PS ") {
+                if let Some((path, _)) = rest.split_once('>') {
+                    spans.push(clean(path.trim()));
+                }
+            }
+            if let Some((_, rest)) = line.split_once("cwd:") {
+                spans.push(clean(rest.trim()));
+            }
+        }
+    }
+    spans.retain(|span| !span.is_empty());
+    spans
 }
 
 /// Trims the punctuation a reference token can carry at either end. Mirrors the P4 reference
@@ -584,6 +632,16 @@ fn is_windows_absolute_path(token: &str) -> bool {
         && (bytes[2] == b'\\' || bytes[2] == b'/')
 }
 
+/// Whether a path's extension is on the closed [`NON_ARTIFACT_EXTENSIONS`] list.
+fn has_non_artifact_extension(token: &str) -> bool {
+    let name = token.rsplit(['/', '\\']).next().unwrap_or(token);
+    name.rsplit_once('.').is_some_and(|(_, ext)| {
+        NON_ARTIFACT_EXTENSIONS
+            .iter()
+            .any(|blocked| ext.eq_ignore_ascii_case(blocked))
+    })
+}
+
 fn path_has_extension(token: &str) -> bool {
     let name = token.rsplit(['/', '\\']).next().unwrap_or(token);
     match name.rsplit_once('.') {
@@ -612,7 +670,8 @@ fn document_extension(name: &str) -> Option<&str> {
         .copied()
 }
 
-/// `ABC-123`: uppercase prefix of 2 to 10 letters followed by up to six digits.
+/// `ABC-123`: uppercase prefix of 2 to 10 letters followed by up to six digits, unless the
+/// whole prefix is one of the closed [`NON_TICKET_PREFIXES`].
 fn ticket_key(token: &str) -> Option<&str> {
     let (prefix, digits) = token.split_once('-')?;
     let prefix_ok = (2..=10).contains(&prefix.len())
@@ -620,7 +679,8 @@ fn ticket_key(token: &str) -> Option<&str> {
         && prefix
             .bytes()
             .next()
-            .is_some_and(|b| b.is_ascii_uppercase());
+            .is_some_and(|b| b.is_ascii_uppercase())
+        && !NON_TICKET_PREFIXES.contains(&prefix);
     if prefix_ok && is_short_number(digits) {
         Some(token)
     } else {
@@ -1001,7 +1061,7 @@ mod tests {
         assert_eq!(confidence::IDE_WORKSPACE_REPO, 0.80);
         assert_eq!(confidence::TERMINAL_DIRECTORY_REPO, 0.80);
         assert_eq!(confidence::TEXT_TICKET, 0.85);
-        assert_eq!(confidence::TEXT_HASH_QUALIFIED, 0.85);
+        assert_eq!(confidence::TEXT_HASH_QUALIFIED, 0.60);
         assert_eq!(confidence::TEXT_HASH_BARE, 0.60);
         // The below-the-threshold property is asserted at a runtime value in
         // `bare_hash_ref_is_060_and_stays_below_the_clustering_threshold`.
@@ -1105,6 +1165,142 @@ mod tests {
     fn an_empty_frame_extracts_nothing() {
         let f = frame(None, None, None, None);
         assert!(extract_plain(&f).is_empty());
+    }
+
+    // `06` #164 / A164 (a): encodings, hashes, time zones and model names are not tickets.
+    #[test]
+    fn non_ticket_prefixes_produce_no_ref_while_real_keys_still_do() {
+        for token in [
+            "UTF-8", "SHA-256", "GMT-5", "GPT-62", "GPT-6", "UCS-2", "MD-5", "UTC-1", "ISO-9001",
+            "RFC-822",
+        ] {
+            let text = format!("saved as {token} today");
+            let f = frame(None, None, Some("notepad"), Some(&text));
+            let refs = hits_of_kind(&f, EntityKind::Ref);
+            assert!(refs.is_empty(), "{token} must not be a ref: {refs:?}");
+        }
+        // The exclusion matches the whole letter prefix, not a leading substring.
+        for token in ["ABC-123", "SHAREPOINT-1", "MDM-4", "ISOX-2", "UTFX-8"] {
+            let text = format!("see {token} now");
+            let f = frame(None, None, Some("notepad"), Some(&text));
+            let refs = hits_of_kind(&f, EntityKind::Ref);
+            assert_eq!(refs.len(), 1, "{token}: {refs:?}");
+            assert_eq!(refs[0].canonical_name, token);
+            assert_eq!(refs[0].confidence, confidence::TEXT_TICKET);
+        }
+    }
+
+    // A164 (b): an executable is an application, not a work artifact.
+    #[test]
+    fn executable_paths_produce_no_file_while_documents_still_do() {
+        let f = frame(
+            None,
+            None,
+            Some("explorer"),
+            Some(r"running C:\Users\x\AppData\Local\tool\tool.exe and C:\docs\plan.docx"),
+        );
+        let files = hits_of_kind(&f, EntityKind::File);
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!(files[0].canonical_name, r"C:\docs\plan.docx");
+        assert_eq!(files[0].confidence, confidence::TEXT_FILE);
+        for path in [
+            r"C:\Windows\System32\kernel32.DLL",
+            r"C:\Windows\System32\drivers\x.sys",
+            r"C:\tmp\setup.MSI",
+            r"C:\Users\x\Desktop\App.lnk",
+            r"C:\Tools\Tool.EXE",
+        ] {
+            let text = format!("open {path}");
+            let f = frame(None, None, Some("explorer"), Some(&text));
+            assert!(
+                hits_of_kind(&f, EntityKind::File).is_empty(),
+                "{path} must not be a file"
+            );
+        }
+    }
+
+    // A164 (c): the working directory is a whole path span, never a whitespace token.
+    #[test]
+    fn terminal_title_with_spaces_gives_the_whole_directory() {
+        let f = frame(
+            Some(r"C:\Program Files\Foo - pwsh"),
+            None,
+            Some("WindowsTerminal"),
+            None,
+        );
+        let repos = hits_of_kind(&f, EntityKind::Repo);
+        assert_eq!(repos.len(), 1, "{repos:?}");
+        assert_eq!(repos[0].canonical_name, r"C:\Program Files\Foo");
+        assert_eq!(repos[0].normalized_key, "c:/program files/foo");
+        assert_eq!(repos[0].confidence, confidence::TERMINAL_DIRECTORY_REPO);
+        assert!(repos.iter().all(|hit| hit.normalized_key != "c:/program"));
+    }
+
+    #[test]
+    fn terminal_prompt_and_cwd_lines_are_read_as_whole_spans() {
+        let f = frame(
+            Some("Windows PowerShell"),
+            None,
+            Some("WindowsTerminal"),
+            Some(concat!(
+                r"PS C:\Users\x\My Projects\conveyor> cargo test",
+                "\n",
+                r"cwd: D:\Work Area\ledger line",
+                "\n",
+                r"running C:\Other Dir\not-a-cwd now"
+            )),
+        );
+        let mut keys: Vec<String> = hits_of_kind(&f, EntityKind::Repo)
+            .into_iter()
+            .map(|hit| hit.normalized_key)
+            .collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                "c:/users/x/my projects/conveyor".to_string(),
+                "d:/work area/ledger line".to_string(),
+            ],
+            "only the prompt and cwd spans are working directories"
+        );
+    }
+
+    #[test]
+    fn terminal_title_that_is_a_bare_directory_is_read_whole() {
+        let f = frame(
+            Some(r"C:\Users\x\source\repos\my app"),
+            None,
+            Some("WindowsTerminal"),
+            None,
+        );
+        let repos = hits_of_kind(&f, EntityKind::Repo);
+        assert_eq!(repos.len(), 1, "{repos:?}");
+        assert_eq!(repos[0].normalized_key, "c:/users/x/source/repos/my app");
+    }
+
+    // A164 (d): a text `#n` carries no repository scope, so it never seeds a thread.
+    #[test]
+    fn qualified_hash_ref_is_060_and_never_seeds() {
+        let f = frame(Some("fix #1"), None, Some("notepad"), None);
+        let refs = hits_of_kind(&f, EntityKind::Ref);
+        assert_eq!(refs.len(), 1, "{refs:?}");
+        assert_eq!(refs[0].canonical_name, "#1");
+        assert_eq!(refs[0].confidence, 0.60);
+        assert!(refs[0].confidence < clustering::SEED_CONFIDENCE_MIN);
+        // A URL `/pull/<n>` keeps its 0.95.
+        assert_eq!(confidence::URL_REF, 0.95);
+    }
+
+    #[test]
+    fn exclusion_lists_are_pinned_to_the_amended_table() {
+        assert_eq!(
+            NON_TICKET_PREFIXES,
+            &["UTF", "UCS", "SHA", "MD", "GMT", "UTC", "GPT", "ISO", "RFC"]
+        );
+        assert_eq!(
+            NON_ARTIFACT_EXTENSIONS,
+            &["exe", "dll", "sys", "msi", "lnk"]
+        );
     }
 
     #[test]

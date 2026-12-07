@@ -10,7 +10,7 @@
 //! in-flight so the idle-evictor never pulls the model out from under a live request.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -21,7 +21,7 @@ use traits::{FlashAttnSetting, KvCacheType, SidecarState, SidecarStatus};
 use crate::client::SidecarClient;
 use crate::flags::{FlashAttnKind, SidecarCaps};
 use crate::job_object::JobObject;
-use crate::models::ModelSpec;
+use crate::models::{ModelLane, ModelSpec};
 use crate::process;
 
 /// How often the idle-evictor wakes to check the model's idle time.
@@ -183,6 +183,11 @@ pub struct ModelSupervisor {
     /// "evicted right after I downloaded it" surprise). Unload or app exit clears it.
     pinned: AtomicBool,
     gate: RequestGate,
+    /// Pid of the `llama-server` child that is running right now, `0` when none. Set as soon
+    /// as the child is resumed (model load during the health wait is real load) and cleared
+    /// on every teardown, so [`Self::current_pid`] answers synchronously without the async
+    /// `state` lock, which is held across spawns and kills (`03 §5` self-load, `06` #161).
+    current_pid: AtomicU32,
 }
 
 impl ModelSupervisor {
@@ -212,9 +217,27 @@ impl ModelSupervisor {
             backfill_active: AtomicBool::new(false),
             pinned: AtomicBool::new(false),
             gate: RequestGate::new(),
+            current_pid: AtomicU32::new(0),
         });
         me.clone().spawn_evictor();
         Ok(me)
+    }
+
+    /// The pid of the running `llama-server` child, if one is running now. Read on every
+    /// pressure sample by the throttle's self-load probe, which must never cache it: the
+    /// memory recycle valve replaces the child every 100 to 120 vision frames.
+    pub fn current_pid(&self) -> Option<u32> {
+        match self.current_pid.load(Ordering::SeqCst) {
+            0 => None,
+            pid => Some(pid),
+        }
+    }
+
+    /// Forgets `pid` as the running child, unless a newer child has already replaced it.
+    fn clear_current_pid(&self, pid: u32) {
+        let _ = self
+            .current_pid
+            .compare_exchange(pid, 0, Ordering::SeqCst, Ordering::SeqCst);
     }
 
     /// Subscribe to sidecar lifecycle transitions (forwarded to `sidecar_status`).
@@ -420,6 +443,7 @@ impl ModelSupervisor {
     /// executor on `WaitForSingleObject`.
     async fn kill_and_confirm(&self, reason: &str, child: process::SuspendedChild) {
         let pid = child.pid();
+        self.clear_current_pid(pid);
         let killed = child.kill();
         let deadline = Instant::now() + PROCESS_EXIT_WAIT;
         while process::pid_alive(pid) && Instant::now() < deadline {
@@ -572,6 +596,7 @@ impl ModelSupervisor {
             return Err(e);
         }
         let _ = std::fs::write(&self.config.pidfile, child.pid().to_string());
+        self.current_pid.store(child.pid(), Ordering::SeqCst);
 
         let base = format!("http://127.0.0.1:{port}");
         let client = SidecarClient::new(base);
@@ -579,6 +604,7 @@ impl ModelSupervisor {
         let deadline = Instant::now() + self.config.health_timeout;
         loop {
             if !process::pid_alive(child.pid()) {
+                self.clear_current_pid(child.pid());
                 self.emit(SidecarState::Crashed, Some(spec));
                 bail!(
                     "llama-server exited during startup with exit code {}",
@@ -589,6 +615,7 @@ impl ModelSupervisor {
                 break;
             }
             if Instant::now() >= deadline {
+                self.clear_current_pid(child.pid());
                 child.kill();
                 self.emit(SidecarState::Crashed, Some(spec));
                 bail!(
@@ -840,6 +867,15 @@ fn build_args(spec: &ModelSpec, port: u16, caps: &SidecarCaps) -> Vec<String> {
     }
     let flash = push_flash_attn(&mut args, caps.flash_attn_kind, spec.flash_attn);
     push_kv_cache(&mut args, caps, spec.kv_cache_type, flash);
+    // The vision lane turns off llama-server's host-RAM prompt cache (`03 §6`, amended
+    // 2026-12, U7): every vision request is an independent screenshot, so cached prompts are
+    // never reused, and with the default (8 GiB) the process grew about 165 MB per request
+    // until the recycle valve cut it. The answer lane keeps the default: Ask follow-ups can
+    // reuse the cache. Emitted only when the binary advertises the flag.
+    if spec.lane == ModelLane::Vision && caps.cache_ram {
+        args.push("--cache-ram".to_string());
+        args.push("0".to_string());
+    }
     args
 }
 
@@ -965,7 +1001,7 @@ fn free_port() -> Result<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{ModelLane, ModelTier};
+    use crate::models::ModelTier;
     use std::future::Future;
     use std::task::Context as TaskContext;
     use traits::BackfillControl;
@@ -998,6 +1034,7 @@ mod tests {
             cache_type_k: true,
             cache_type_v: true,
             flash_attn_kind: FlashAttnKind::EnumOnOffAuto,
+            cache_ram: true,
         }
     }
 
@@ -1070,6 +1107,7 @@ mod tests {
         let model = spec(r"C:\m\stand-in.gguf", None);
         let child = spawn_stand_in(&supervisor, &dir);
         let pid = child.pid();
+        supervisor.current_pid.store(pid, Ordering::SeqCst);
         *supervisor.state.lock().await = Some(SidecarProcess {
             child,
             client,
@@ -1143,12 +1181,22 @@ mod tests {
         let (supervisor, _, pid, dir) = resident_supervisor("relief-keepwarm", client).await;
         supervisor.set_backfill_active(true);
         let relief: Arc<dyn traits::PressureRelief> = supervisor.clone();
+        assert_eq!(
+            supervisor.current_pid(),
+            Some(pid),
+            "the self-load probe sees the resident child"
+        );
 
         assert!(
             relief.release_memory().await,
             "relief must report releasing the resident child"
         );
         assert_dead(pid).await;
+        assert_eq!(
+            supervisor.current_pid(),
+            None,
+            "a released child no longer counts as own load"
+        );
         assert!(
             supervisor.state.lock().await.is_none(),
             "no sidecar may remain resident after relief"
@@ -1424,6 +1472,36 @@ mod tests {
         let mut fa = base.clone();
         fa.flash_attn = FlashAttnSetting::Off;
         assert!(needs_restart(&base, &fa), "flash_attn change → restart");
+    }
+
+    #[test]
+    fn vision_lane_disables_the_host_ram_prompt_cache() {
+        let vision = build_args(
+            &spec(r"C:\m\v.gguf", Some(r"C:\m\mmproj.gguf")),
+            8080,
+            &caps_full(),
+        );
+        assert_eq!(value_after(&vision, "--cache-ram"), Some("0"));
+
+        let answer = build_args(&spec(r"C:\m\a.gguf", None), 8080, &caps_full());
+        assert!(
+            !answer.iter().any(|a| a == "--cache-ram"),
+            "the answer lane keeps llama-server's default prompt cache"
+        );
+
+        let old_binary = SidecarCaps {
+            cache_ram: false,
+            ..caps_full()
+        };
+        let vision_old = build_args(
+            &spec(r"C:\m\v.gguf", Some(r"C:\m\mmproj.gguf")),
+            8080,
+            &old_binary,
+        );
+        assert!(
+            !vision_old.iter().any(|a| a == "--cache-ram"),
+            "never emitted when the binary does not advertise it"
+        );
     }
 
     #[test]

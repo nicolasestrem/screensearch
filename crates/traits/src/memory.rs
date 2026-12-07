@@ -165,6 +165,30 @@ pub struct ReportRun {
     pub created_at: i64,
     #[ts(type = "number")]
     pub updated_at: i64,
+    /// `03 §8c` automatic retry of a scheduled base run. Absent in legacy payloads and on
+    /// runs never retried automatically, which means no retry is pending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub auto_retry: Option<ReportAutoRetry>,
+}
+
+/// `03 §8c` Automatic retry state of a scheduled base run, stored in the run JSON (no DDL).
+/// `attempts` counts automatic requeues already made; `next_attempt_at` (UTC ms) is set
+/// while a retry is pending on a FAILED run and cleared when it fires or is cancelled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../ui/src/bindings/")]
+pub struct ReportAutoRetry {
+    pub attempts: u32,
+    #[ts(type = "number | null")]
+    pub next_attempt_at: Option<i64>,
+}
+
+impl ReportRun {
+    /// A FAILED run with a pending `03 §8c` automatic retry: not yet terminal.
+    pub fn auto_retry_pending(&self) -> bool {
+        self.auto_retry
+            .is_some_and(|retry| retry.next_attempt_at.is_some())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -227,7 +251,8 @@ pub struct MemoryStatus {
     #[serde(default)]
     pub weekly_latest_run: Option<ReportRun>,
     // Weekly windows the schedule missed — skipped by bounded catch-up or a schedule
-    // change, or whose scheduled synthesis failed; never claimed as covered.
+    // change, or whose scheduled synthesis is terminally FAILED (automatic retries
+    // exhausted, not applicable or cancelled, `03 §8c`); never claimed as covered.
     #[serde(default)]
     pub weekly_missed_windows: Vec<crate::TimeRange>,
 }

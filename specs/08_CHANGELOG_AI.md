@@ -740,3 +740,122 @@ relaunch. Automatic retry stays a SPEC proposal (`06` #157).
 Review follow-up: a `stop()` that races a claim is still treated as a shutdown (`cancel ||
 stopping`, cancel re-asserted after the per-claim reset), with a failing-first unit test; full gate
 1665/0/17.
+
+### 2026-12-07: Reliability arc part 2 (`06` #154–#168, U7, U12)
+
+The maintainer approved rows #154–#168 on 2026-12-06 with every recommended option, and they are
+implemented on `feat/reliability-arc-2` (draft PR #189). The units were built on parallel branches
+and merged by the coordinator, who fixed four merge seams: an unused import, `JobKind::ALL`
+missing `SessionSummarize`, `ReportRun` fixtures missing `auto_retry`, and `uia.breaker_state`
+unclassified in the rebuild tool (two more are listed under Storage). On 2026-12-07 the
+maintainer ruled on the STOP items (twelve rulings), choosing every recommended option; the
+rulings are named below. `schema_version` stays 15: new state lives in KV rows or inside an
+existing JSON payload.
+
+**Health and capture (U3, U4; #158, #159).** `/v1/health` now serves an observed document from a
+60 s heartbeat snapshot: capture state, last cycle and frame, skip reasons, rebuilds, queue
+counts, dead jobs and disk. A supervisor rebuilds the capture source after a source loss, a panic
+or a display change. It backs off from 2 s to 300 s and sends one error toast and one recovery
+toast per episode. An explicit monitor selection halts the supervisor when the display set
+changes. The own-window skip is per monitor. Two rulings: `running` means a cycle within
+`max(60 s, 2 × the capture interval)`, and the stall trigger fires only when a frame-pool liveness
+probe finds every monitor silent (`capture.stall_rebuild_secs`).
+
+**Session end (#168).** Sign-out, restart and Restart Manager close now run the clean shutdown
+under a 4 s budget. The run marker is cleared only if the shutdown completed. A Telegram send in
+flight holds a shutdown block reason.
+
+**Reports (U5, U2-retry; #160, #157).** PARTIAL now means real loss only, and sampling is never
+counted as loss. A blank pass or a missed first token gets one retry. A blank final pass fails as
+"no usable text". Planner and packer reserve the same prompt cost. Three new `file-only` keys
+cover the reply budget, the first-token bound and the run deadline. Notes state their sampled
+and summarized counts.
+
+Report passes on `<think>` templates get a closed think-block prefill. Ruling: on build 12629
+every per-request reasoning switch was ignored and the whole reply went to reasoning. The prefill
+cut that to 0 reasoning pieces and a 0.6–0.8 s answer. The A160 wording was amended to match the
+code: the first-data bound waits for the first SSE piece, and the run deadline is distinct from
+shutdown, so a timed-out run settles FAILED and is never requeued.
+
+Failed scheduled runs get at most two automatic retries, at +15 min and +2 h, for
+`GENERATION_FAILED` and `STORE_ERROR` only, within a 7-daily / 4-weekly catch-up cap. A FAILED
+scheduled week is missed only when it is terminal.
+
+**Vision and summaries (U6, U8; #161, #162).** The vision defaults are now 200 frames per batch
+and idle drain on. A priority ladder serves `embed_text` first, then on-demand vision, then
+background work. The throttle's CPU arm discounts the app's own load and the sidecar's. Relief
+comes only from the memory arm, once per level-2 episode, followed by a 10-minute cooldown.
+Frozen sessions without a title or summary are summarized in the background while the machine is
+idle. A summary is claimed only when nothing else is claimable (ruling: a second claim step).
+
+**Graph and UIA (U9, U10; #163–#165).** Hub entities no longer seed threads. Character sets,
+hashes, time zones and model names are no longer read as tickets, and executables are no longer
+read as artifacts. Terminal working directories are recognised. A rules-versioned rebuild
+re-derives every heuristic row once (ruling, as recommended). On a copy of the real database it
+deleted 825 heuristic entities and 3895 extract jobs and left 0 rows matching the "bad rows"
+query. Threads went from 1 to 2, but one still holds 37 of 39 sessions, so single-linkage
+chaining remains (`07`). The UIA breaker escalates and persists across restarts, and every walk of
+1 s or more is logged.
+
+**Sidecar memory (U7; #15).** Measured on build 12629, the vision sidecar's growth of 181 MB per
+request is the host-RAM prompt cache. With `--cache-ram 0` it is flat at the same speed. The
+vision lane now launches with that flag when the binary supports it (ruling). The pin decision is
+proposed as `06` #169.
+
+**Soak (U12).** `scripts/soak-check.mjs` samples `/v1/health` for a 72-hour unattended run and
+prints a pass/fail table. The 72-hour run belongs to the maintainer.
+
+**Small items.** The `03 §7j.3` sentence was added for #154. #167 is closed as intended. #156 was
+measured first: on MSVC, names in a backtrace come only from the PDB beside the exe, so the
+proposed release profile would change nothing for an installed app. Ruling: the profile stays
+unchanged, and the PDB is published and symbolicated offline instead. A startup line and every
+panic record log the exe's load base and PDB GUID+age, and the release workflow attaches
+`screensearch.pdb`.
+
+**Storage (U11; #166).** Several changes bound storage:
+- the retention row now matches the code;
+- OCR has a timeout and respawns a wedged worker;
+- done jobs older than 7 days are pruned, except every `graph_extract` row, which the backfill
+  cursor and cluster progress read (`07`);
+- the frames folder is capped at 100 GB, degrading the oldest screenshots to text;
+- below 5 GB free, capture pauses and resumes at 6 GB.
+
+Ruling: while low on disk, the sweep degrades the oldest screenshots until the resume threshold
+and then stops. Reads for search, history and health use a read-only second connection. A
+captured frame, its OCR and its embed job commit in one transaction, and background writes are
+bounded at 250 ms. Ruling: the thread plan stays one transaction, because it crosses 250 ms only
+near 45,000–50,000 sessions (`07`).
+
+The coordinator also fixed two more merge seams: the low-disk guard test needed the running
+window, and the two graph KV rows needed classifying in the rebuild tool.
+
+PR #189 review follow-up: the Claude review asked for a rebuild whose target frame's
+re-extraction is permanently dead; `ddcc1f7` adds a store and a kernel test showing that a dead
+`graph_extract` row still moves the cursor to the target and is not pending, so the clustering
+pause ends. The Codex review of `c6aa2c7` had no findings. CodeQL's two "cleartext storage of
+sensitive information" alerts in `crates/store/src/graph.rs` matched the name `session_id` (an
+integer session row id) spliced into test SQL text; the tests now bind it as a parameter, as
+production does. Five "hard-coded cryptographic value" alerts in the U11 write-hold tests read a
+plan revision counter named `salt` as a salt; it is renamed `revision`. The failed CI run on `c6aa2c7` (rebuild key classification, fixed by `304a1ab`)
+never reached most test binaries; the one CI-timing risk found among them, a 50 ms real-time bound
+around the low-disk probe in a kernel test, is now 2 s.
+
+Baseline: full gate on `main` `1ded12e`, 1686 passed, 0 failed, 17 ignored. Verified:
+full gate on `5d7f71a`, ALL STEPS PASSED, 1918 passed, 0 failed, 18 ignored; bindings clean;
+doctor exit 0.
+
+Live checks in an isolated profile confirmed:
+- the `/v1/health` document and the heartbeat line;
+- the unclean-run line;
+- `--cache-ram 0` in the app (no prompt-cache growth over 21 vision requests);
+- the vision idle drain.
+
+The U9 rebuild was also run on a copy of the real database.
+
+Not verified live (see `05`): session end, capture recovery after display, RDP, driver-reset and
+sleep events, the reasoning prefill on both tiers, the automatic retry, background summaries, the
+UIA breaker over time, the low-disk and cap paths, the PDB id in a release exe, and the 72-hour
+soak.
+
+A side effect: the #156 release runs downloaded the Default vision model (3.3 GB) into the
+isolated profile through the app's own downloader.

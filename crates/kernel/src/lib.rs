@@ -12,7 +12,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex};
@@ -28,13 +28,16 @@ use traits::{
 
 pub mod ask;
 mod ask_plan;
+mod capture_health;
 mod capture_loop;
 mod capture_observations;
+mod capture_supervisor;
 mod events;
 pub mod graph_backfill;
 mod graph_cluster;
 mod graph_extract;
 mod graph_normalize;
+mod graph_rebuild;
 mod graph_reconcile;
 mod graph_scheduler;
 pub mod insights;
@@ -42,10 +45,12 @@ pub mod memory_schedule;
 pub mod report_service;
 pub mod reports;
 pub mod resume;
+mod session_summaries;
 mod session_vectors;
 pub mod sessions_intel;
 mod sessions_scheduler;
 pub mod settings;
+mod storage_guard;
 mod throttle;
 mod vision_scheduler;
 mod worker_pool;
@@ -627,7 +632,12 @@ mod sessions_scheduler_contract_tests {
     }
 }
 
-pub use capture_loop::{run_capture_loop, CaptureLoopExit, LoopCtx, PendingDemand};
+pub use capture_health::{
+    running_window_ms, CaptureHealthTracker, HEARTBEAT_INTERVAL, RUNNING_WINDOW_FLOOR_MS,
+};
+pub use capture_loop::{
+    ocr_backstop, run_capture_loop, CaptureLoopExit, LoopCtx, PendingDemand, OCR_BACKSTOP_MARGIN_MS,
+};
 pub use capture_observations::{
     CaptureInterruption, CaptureInterruptionReason, CaptureObservations,
 };
@@ -635,6 +645,14 @@ pub use events::KernelEvent;
 pub use memory_schedule::{parse_week_label, week_label, window_local_dates};
 
 use capture_observations::{CaptureObservation, CaptureObservationBuffer};
+pub use capture_supervisor::{
+    rebuild_backoff, topology_decision, MonitorEnumerator, TopologyDecision, REBUILD_BACKOFF_MAX,
+    REBUILD_BACKOFF_START, REBUILD_STABLE_AFTER,
+};
+use capture_supervisor::{CaptureHandle, CaptureRuntime, Supervision};
+pub use storage_guard::{LOW_DISK_DETAIL, LOW_DISK_RESUME_MARGIN_BYTES};
+pub use throttle::RELIEF_COOLDOWN_MS;
+pub use traits::{ProbeVerdict, StallClock, StallWatch, STALL_INPUT_FRESH_MS};
 pub use worker_pool::process_job;
 
 /// Timeout for one `capture_now` demand end-to-end (the worker ack, then the kernel
@@ -648,9 +666,17 @@ const CAPTURE_NOW_TIMEOUT_MS: u64 = 5_000;
 /// (`03 §5`).
 pub type IdleSource = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 
-/// On-demand vision jobs outrank the background embedding backlog so a user's explicit
-/// "tag this" is serviced first (`03 §5`).
-const VISION_ONDEMAND_PRIORITY: i64 = 10;
+/// Job priority ladder (`03 §5`, amended 2026-12, `06` #161). Priorities are named kernel
+/// constants, never settings; the queue claims `ORDER BY priority DESC, id`.
+///
+/// `embed_text` for a freshly captured frame comes first, so a new frame becomes searchable
+/// before any vision backlog, an explicit range request included, is serviced.
+pub const PRIO_EMBED_TEXT: i64 = 20;
+/// An on-demand `enqueue_vision` (single frame or range) outranks every background lane.
+pub const PRIO_VISION_ONDEMAND: i64 = 10;
+/// Timer/idle `vision_tag`, every `graph_*`, `session_embed`, `insight_generate` and
+/// `session_summarize`. Equal priorities claim in `id` order.
+pub const PRIO_BACKGROUND: i64 = 0;
 /// Upper bound on frames enqueued for one `enqueue_vision` range request.
 const VISION_RANGE_CAP: u32 = 1000;
 
@@ -663,16 +689,6 @@ pub type CaptureFactory = Arc<
         + Send
         + Sync,
 >;
-
-struct CaptureHandle {
-    id: u64,
-    stop: watch::Sender<bool>,
-    join: JoinHandle<()>,
-    /// Sender for mark-this-moment `capture_now` demands into this capture session's
-    /// worker (`03 §7b`, D8). Dropped with the handle on stop, closing the channel so the
-    /// capture source's demand arm goes inert.
-    capture_now: mpsc::Sender<CaptureNowRequest>,
-}
 
 /// Clears the kernel's `pending_demand` slot on drop, so every `capture_now` exit path
 /// (including an early `?`/`bail!`) leaves no stale frame-id sender behind to misroute
@@ -690,10 +706,6 @@ impl Drop for ClearPendingDemand<'_> {
 pub struct Kernel {
     store: Arc<dyn Store>,
     ocr: Arc<dyn OcrProvider>,
-    /// Set when the composition root could not create a real OCR provider. Capture
-    /// refuses to start rather than silently storing empty text rows.
-    ocr_unavailable: Option<String>,
-    capture_factory: CaptureFactory,
     frames_dir: PathBuf,
     events: broadcast::Sender<KernelEvent>,
     readiness: Arc<RwLock<Readiness>>,
@@ -703,9 +715,18 @@ pub struct Kernel {
     /// [`Kernel::setup_status`] returns.
     setup: RwLock<SetupStatus>,
     capture: Arc<Mutex<Option<CaptureHandle>>>,
-    capture_generation: AtomicU64,
+    /// Capture intent and its supervisor task (`03 §7k`): present ⇔ the user wants capture
+    /// on, including while a lost source is being rebuilt or a display change halted it.
+    supervision: Mutex<Option<Supervision>>,
+    /// What a (re)build needs, shared with the supervisor task.
+    capture_rt: Arc<CaptureRuntime>,
     /// Process-local, privacy-safe controller observations; never a health journal.
     capture_observations: Arc<std::sync::Mutex<CaptureObservationBuffer>>,
+    /// Observed capture health and the heartbeat snapshot (`03 §7f.6`, `§9`, A158): memory
+    /// only, so `GET /v1/health` never waits on the store or the capture mutex.
+    health: Arc<CaptureHealthTracker>,
+    /// The 60 s heartbeat task, once [`Kernel::start_health_heartbeat`] ran.
+    heartbeat: std::sync::Mutex<Option<JoinHandle<()>>>,
     /// The loaded embedding provider, attached after it finishes loading off the
     /// launch thread (`03 §5`); `None` until [`Kernel::attach_embedder`]. Shared live
     /// with the worker pool so inference can start vision workers first.
@@ -738,6 +759,13 @@ pub struct Kernel {
     /// `insight_generate` job per idle tick and regenerates every typed statement from the
     /// history the store already holds. Never on the capture path.
     insight_scheduler: Mutex<Option<insights::SchedulerHandle>>,
+    /// The background session-summary producer (`03 §7e`, amended 2026-12, `06` #162). It
+    /// enqueues one bounded `session_summarize` job per idle tick for frozen sessions without
+    /// a summary; it starts with inference because the job needs the answer provider.
+    session_summary_scheduler: Mutex<Option<session_summaries::SchedulerHandle>>,
+    /// Sessions whose background summary failed terminally this process run, shared by the
+    /// summary producer and the worker pool's job handler (U8.e: no schema records it).
+    session_summary_skip: session_summaries::SkipSet,
     /// Sessions whose graph links may be missing or stale after a session-ownership change.
     /// The sessions scheduler writes it, the graph scheduler drains it in bounded batches
     /// (`crate::graph_reconcile`); process-local memory, never a setting or table.
@@ -772,6 +800,10 @@ pub struct Kernel {
     /// the worker pool so a level change reaches running workers without a pool restart.
     /// Stays `0` whenever the throttle is disabled.
     throttle_level: Arc<AtomicU8>,
+    /// Unix ms until which background `vision_tag` (and `session_summarize`) claims stay
+    /// closed after a level-2 relief released the model (`03 §5`, `06` #161). Written by the
+    /// governor, read by the worker pool on every claim; `0` = no cooldown.
+    relief_cooldown_until_ms: Arc<AtomicI64>,
     /// The level-2 `embed_text` concurrency floor (clamped `>= 1`), shared live with both
     /// the worker pool (which reads it) and the governor (which rewrites it from settings
     /// each tick) so a floor edit hot-applies seamlessly, like the thresholds/dwells.
@@ -790,7 +822,7 @@ pub struct Kernel {
     /// The `file-only` settings (`03 §8`, 0.4.5 D6), loaded once at startup from
     /// `advanced.toml`. Defaults until the composition root injects the parsed file, so a
     /// bare [`Kernel::new`] (tests) behaves exactly like a default install.
-    advanced: RwLock<AdvancedConfig>,
+    advanced: Arc<RwLock<AdvancedConfig>>,
 }
 
 impl Kernel {
@@ -848,20 +880,41 @@ impl Kernel {
             detail: Some("not started".to_string()),
         };
         let (events, _rx) = broadcast::channel(256);
+        let readiness = Arc::new(RwLock::new(initial_readiness));
+        let capture = Arc::new(Mutex::new(None));
+        let capture_observations = Arc::new(std::sync::Mutex::new(CaptureObservationBuffer::new(
+            worker_pool::now_ms(),
+        )));
+        let health = Arc::new(CaptureHealthTracker::new());
+        let pending_demand: PendingDemand = Arc::new(std::sync::Mutex::new(None));
+        let advanced = Arc::new(RwLock::new(AdvancedConfig::default()));
+        let capture_rt = Arc::new(CaptureRuntime::new(
+            store.clone(),
+            ocr.clone(),
+            ocr_unavailable,
+            capture_factory,
+            frames_dir.clone(),
+            events.clone(),
+            readiness.clone(),
+            advanced.clone(),
+            capture.clone(),
+            capture_observations.clone(),
+            health.clone(),
+            pending_demand.clone(),
+        ));
         Self {
             store,
             ocr,
-            ocr_unavailable,
-            capture_factory,
             frames_dir,
             events,
-            readiness: Arc::new(RwLock::new(initial_readiness)),
+            readiness,
             setup: RwLock::new(SetupStatus::default()),
-            capture: Arc::new(Mutex::new(None)),
-            capture_generation: AtomicU64::new(1),
-            capture_observations: Arc::new(std::sync::Mutex::new(CaptureObservationBuffer::new(
-                worker_pool::now_ms(),
-            ))),
+            capture,
+            supervision: Mutex::new(None),
+            capture_rt,
+            capture_observations,
+            health,
+            heartbeat: std::sync::Mutex::new(None),
             embedder: Arc::new(RwLock::new(None)),
             workers: Mutex::new(None),
             vision: Arc::new(RwLock::new(None)),
@@ -872,6 +925,8 @@ impl Kernel {
             graph_scheduler: Mutex::new(None),
             session_embed_scheduler: Mutex::new(None),
             insight_scheduler: Mutex::new(None),
+            session_summary_scheduler: Mutex::new(None),
+            session_summary_skip: session_summaries::new_skip_set(),
             dirty_sessions: graph_reconcile::new_dirty_sessions(),
             graph_enabled: Arc::new(AtomicBool::new(false)),
             graph_ready: Arc::new(AtomicBool::new(false)),
@@ -880,6 +935,7 @@ impl Kernel {
             pressure_probe: RwLock::new(None),
             pressure_relief: Arc::new(RwLock::new(None)),
             throttle_level: Arc::new(AtomicU8::new(0)),
+            relief_cooldown_until_ms: Arc::new(AtomicI64::new(0)),
             // Min clamp; the real value is written from settings by `start_workers` and the
             // governor before it's ever consulted (only at level 2).
             throttle_embed_text_floor: Arc::new(AtomicUsize::new(1)),
@@ -891,9 +947,9 @@ impl Kernel {
                 mem_monitored: false,
             })),
             throttle: Mutex::new(None),
-            pending_demand: Arc::new(std::sync::Mutex::new(None)),
+            pending_demand,
             capture_now_gate: Mutex::new(()),
-            advanced: RwLock::new(AdvancedConfig::default()),
+            advanced,
         }
     }
 
@@ -955,27 +1011,82 @@ impl Kernel {
         let _ = self.events.send(KernelEvent::SetupChanged(snapshot));
     }
 
+    /// Controller intent (`03 §7k`): the user wants capture on — also while the supervisor
+    /// recovers a lost source or is halted after a display change. Drives Start/Stop toggles;
+    /// [`Kernel::is_capturing`] says whether a loop is running right now.
+    pub fn capture_intent(&self) -> bool {
+        self.health.intent()
+    }
+
     /// Whether the capture loop is currently running.
     pub async fn is_capturing(&self) -> bool {
         self.capture.lock().await.is_some()
     }
 
+    /// The `GET /v1/health` document (`03 §7c`, `§7f.6`), assembled from process memory only:
+    /// live capture counters plus the last heartbeat snapshot. Never touches the store, the
+    /// capture mutex, the frames directory, capture or inference, so it answers while any of
+    /// them is wedged. `version`/`uptime_secs` come from the caller (the API host owns them).
+    pub fn health_status(&self, version: String, uptime_secs: u64) -> traits::HealthStatus {
+        self.health
+            .health_status(version, uptime_secs, worker_pool::now_ms())
+    }
+
+    /// The live health tracker, for the storage sweep to record measured frame bytes (A166).
+    pub fn health_tracker(&self) -> Arc<CaptureHealthTracker> {
+        self.health.clone()
+    }
+
+    /// Starts the 60 s capture heartbeat (`03 §9`, A158), idempotent. It runs for the rest of
+    /// the kernel's life, whether or not capture is on: it closes the counter window, logs one
+    /// `info` line while capture intent is on, and refreshes the health snapshot with one store
+    /// read plus `disk`'s free-space probe of the app-data directory. Called by the composition
+    /// root inside the async runtime (like [`Kernel::reconfigure_throttle`]).
+    pub fn start_health_heartbeat(&self, disk: Option<Arc<dyn traits::DiskProbe>>) {
+        let mut slot = self.heartbeat.lock().expect("heartbeat slot poisoned");
+        if slot.is_some() {
+            return;
+        }
+        let data_dir = self
+            .frames_dir
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.frames_dir.clone());
+        let low_disk = Arc::new(storage_guard::LowDiskGuard {
+            tracker: self.health.clone(),
+            readiness: self.readiness.clone(),
+            events: self.events.clone(),
+            advanced: self.advanced.clone(),
+        });
+        let ctx = capture_health::HeartbeatCtx {
+            tracker: self.health.clone(),
+            store: self.store.clone(),
+            disk,
+            data_dir,
+            low_disk: Some(low_disk),
+        };
+        *slot = Some(tokio::spawn(capture_health::run_heartbeat(ctx)));
+    }
+
     /// Read current controller intent and bounded capture observations together.
     /// This does not consult frames, start capture, or call any provider/inference.
-    /// `true` means a controller handle exists, never that capture is healthy.
+    /// `true` means the user wants capture on (`capture_enabled`, `03 §7f.6`: controller intent
+    /// only) — also while the supervisor rebuilds a lost source — never that capture is
+    /// healthy.
     pub async fn capture_observations(
         &self,
         from: i64,
         to: i64,
     ) -> anyhow::Result<(bool, CaptureObservations)> {
         anyhow::ensure!(from < to, "invalid capture observation window");
-        let capture = self.capture.lock().await;
+        // Under the capture lock, so a start/stop transition is never seen half-applied.
+        let _capture = self.capture.lock().await;
         let observations = self
             .capture_observations
             .lock()
             .expect("capture observations lock poisoned")
             .snapshot(from, to);
-        Ok((capture.is_some(), observations))
+        Ok((self.health.intent(), observations))
     }
 
     fn observe_capture(&self, observation: CaptureObservation) {
@@ -985,126 +1096,94 @@ impl Kernel {
             .record(worker_pool::now_ms(), observation);
     }
 
-    /// Starts the capture loop (idempotent — a no-op if already running). Loads
-    /// settings, builds the capture source via the factory, and spawns the loop;
-    /// flips `capture` readiness Initializing → Ready (or Unavailable on failure).
+    /// Injects the monitor enumerator the capture supervisor uses to apply the
+    /// explicit-selection topology rule on a rebuild (`03 §7k`). The composition root passes
+    /// `capture::enumerate_monitors`; without one, rebuilds use the factory's own selection.
+    pub fn set_monitor_enumerator(&self, enumerator: MonitorEnumerator) {
+        *self
+            .capture_rt
+            .monitors
+            .write()
+            .expect("monitor enumerator lock poisoned") = Some(enumerator);
+    }
+
+    /// Starts capture (idempotent — a no-op while intent is already on, including while the
+    /// supervisor is recovering a lost source). Loads settings, builds the capture source via
+    /// the factory, spawns the loop and its supervisor (`03 §7k`); flips `capture` readiness
+    /// Initializing → Ready (or Unavailable on failure). A failed first build leaves intent
+    /// off and returns the error.
     pub async fn start_capture(&self) -> anyhow::Result<()> {
-        let mut guard = self.capture.lock().await;
-        if guard.is_some() {
+        let mut supervision = self.supervision.lock().await;
+        if supervision.is_some() {
             return Ok(());
         }
-        if let Some(reason) = &self.ocr_unavailable {
-            let detail = format!("OCR unavailable: {reason}");
-            self.set_capture_readiness(ComponentStatus::Unavailable, Some(detail.clone()));
-            return Err(anyhow::anyhow!(detail));
-        }
-        self.set_capture_readiness(ComponentStatus::Initializing, None);
-
-        let settings = settings::load_settings(self.store.as_ref()).await;
-        let advanced = self.advanced_config();
-        let cfg = settings::capture_config(&settings, &advanced);
-        // The mark-this-moment demand channel for this capture session (`03 §7b`, D8):
-        // the source holds the receiver, the handle keeps the sender. Bounded + small —
-        // demands are serialized by `capture_now_gate`, so one is ever in flight.
-        let (capture_now_tx, capture_now_rx) = mpsc::channel::<CaptureNowRequest>(4);
-        let capture = match (self.capture_factory)(cfg, capture_now_rx) {
-            Ok(c) => c,
-            Err(e) => {
-                self.set_capture_readiness(ComponentStatus::Unavailable, Some(e.to_string()));
-                self.observe_capture(CaptureObservation::Interrupted(
-                    CaptureInterruptionReason::WorkerError,
-                ));
-                return Err(e);
-            }
-        };
-
-        let (stop_tx, stop_rx) = watch::channel(false);
-        let ctx = LoopCtx {
-            store: self.store.clone(),
-            ocr: self.ocr.clone(),
-            frames_dir: self.frames_dir.clone(),
-            events: self.events.clone(),
-            enrich_embed_text: advanced.enrich.embed_text,
-            max_width: settings.storage_max_width,
-            chrome_suppress_min_seen: advanced.text.chrome_suppress_min_seen,
-            chrome_protect_min_chars: advanced.text.chrome_protect_min_chars,
-            chrome_region_buckets: advanced.text.chrome_region_buckets,
-            pending_demand: self.pending_demand.clone(),
-        };
-        let id = self.capture_generation.fetch_add(1, Ordering::Relaxed);
-        let capture_slot = self.capture.clone();
-        let readiness = self.readiness.clone();
-        let events = self.events.clone();
-        let ocr_for_shutdown = self.ocr.clone();
-        let observations = self.capture_observations.clone();
-        // Observe start before the task can emit an error, without interpreting the
-        // accepted startup request as a health/recovery probe.
-        self.observe_capture(CaptureObservation::Started);
-        let join = tokio::spawn(async move {
-            let exit = capture_loop::run_capture_loop_observed(
-                capture,
-                ctx,
-                stop_rx,
-                Some(observations.clone()),
-            )
-            .await;
-            if exit == CaptureLoopExit::SourceShutdown {
-                let mut guard = capture_slot.lock().await;
-                if guard.as_ref().is_some_and(|h| h.id == id) {
-                    *guard = None;
-                    observations
-                        .lock()
-                        .expect("capture observations lock poisoned")
-                        .record(
-                            worker_pool::now_ms(),
-                            CaptureObservation::Interrupted(CaptureInterruptionReason::WorkerError),
-                        );
-                    set_capture_readiness(
-                        &readiness,
-                        &events,
-                        ComponentStatus::Error,
-                        Some("capture source shut down unexpectedly".to_string()),
-                    );
-                    let _ = events.send(KernelEvent::Toast(Toast {
-                        level: ToastLevel::Error,
-                        message: "Capture source shut down unexpectedly".to_string(),
-                    }));
-                    ocr_for_shutdown.on_capture_stopped();
+        let (signal_tx, signal_rx) = mpsc::unbounded_channel();
+        let run = {
+            let mut guard = self.capture.lock().await;
+            match self
+                .capture_rt
+                .build_and_install(&mut guard, false, &signal_tx)
+                .await
+            {
+                Ok(run) => run,
+                Err(capture_supervisor::BuildFailure::Failed(e)) => return Err(e),
+                // A first build never applies the topology rule.
+                Err(capture_supervisor::BuildFailure::Halt(detail)) => {
+                    return Err(anyhow::anyhow!(detail))
                 }
             }
-        });
-        *guard = Some(CaptureHandle {
-            id,
-            stop: stop_tx,
+        };
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let join = tokio::spawn(capture_supervisor::supervise(
+            self.capture_rt.clone(),
+            run,
+            signal_rx,
+            signal_tx,
+            cancel_rx,
+        ));
+        *supervision = Some(Supervision {
+            cancel: cancel_tx,
             join,
-            capture_now: capture_now_tx,
         });
-        self.set_capture_readiness(ComponentStatus::Ready, None);
-        drop(guard);
-
+        drop(supervision);
         tracing::info!("capture started");
         Ok(())
     }
 
-    /// Stops the capture loop (idempotent). Signals the loop, waits for it to drop
-    /// the capture source (releasing OS resources), and flips `capture` → Disabled.
-    /// The `CaptureStopped` observation is recorded only when a live capture handle
-    /// existed; a no-handle stop is a pure no-op and must not relabel an
+    /// Stops capture (idempotent): cancels supervision (also mid-backoff or mid-rebuild),
+    /// signals the loop, waits for it to drop the capture source (releasing OS resources), and
+    /// flips `capture` → Disabled. The `CaptureStopped` observation is recorded only when a
+    /// live capture handle existed; a no-handle stop (nothing running, or a recovery that had
+    /// no source yet) is a pure no-op for observations and must not relabel an
     /// already-observed worker error.
     pub async fn stop_capture(&self) {
-        let handle = {
-            let mut capture = self.capture.lock().await;
-            capture.take()
+        let mut supervision = self.supervision.lock().await;
+        let outcome = match supervision.take() {
+            Some(s) => {
+                let _ = s.cancel.send(true);
+                match s.join.await {
+                    Ok(outcome) => outcome,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "capture supervisor join failed");
+                        // Never leave a handle behind a dead supervisor.
+                        let handle = self.capture.lock().await.take();
+                        capture_supervisor::StopOutcome {
+                            had_handle: handle.is_some(),
+                            join_failed: true,
+                        }
+                    }
+                }
+            }
+            None => capture_supervisor::StopOutcome::default(),
         };
-        if let Some(h) = handle {
-            // Only a stop with a live capture task is an observed stop; a no-handle stop
-            // must not relabel an already-observed worker error (`03 §7f.2`/`§7f.6`).
+        self.health.intent_off();
+        drop(supervision);
+        if outcome.had_handle {
+            // Only a stop with a live capture task is an observed stop (`03 §7f.2`/`§7f.6`).
             self.observe_capture(CaptureObservation::Interrupted(
                 CaptureInterruptionReason::CaptureStopped,
             ));
-            let _ = h.stop.send(true);
-            if let Err(e) = h.join.await {
-                tracing::warn!(error = %e, "capture task join failed");
+            if outcome.join_failed {
                 self.observe_capture(CaptureObservation::Interrupted(
                     CaptureInterruptionReason::WorkerError,
                 ));
@@ -1119,28 +1198,23 @@ impl Kernel {
         tracing::info!("capture stopped");
     }
 
-    /// Re-applies capture/privacy/storage settings to a **running** capture loop by
-    /// restarting it. `start_capture` snapshots `CaptureConfig` (incl.
-    /// `privacy.excluded_apps`) into the capture source at start, so without this a
-    /// settings change silently waits for the next manual capture start; `set_settings`
-    /// calls this whenever the derived [`CaptureConfig`] changes so a newly excluded app,
-    /// changed monitor set, interval, or pause-on-lock takes effect immediately. A no-op
-    /// when capture isn't running (the next `start_capture` reads the new settings anyway)
-    /// — it never *starts* capture the user had stopped.
+    /// Re-applies capture/privacy/storage settings by restarting capture while intent is on
+    /// (`03 §7k`: also while the supervisor is recovering, or halted after a display change
+    /// under an explicit selection — re-selecting monitors is how the user resumes).
+    /// `start_capture` snapshots `CaptureConfig` (incl. `privacy.excluded_apps`) into the
+    /// capture source at start, so without this a settings change silently waits for the next
+    /// manual capture start; `set_settings` calls this whenever the derived [`CaptureConfig`]
+    /// changes. A no-op when intent is off — it never *starts* capture the user had stopped.
     ///
-    /// The stop+start is **not atomic**: it releases the `capture` lock between the two
-    /// halves, and Tauri 2 async commands run concurrently (there is no global command
-    /// serialization), so a user-initiated `stop_capture` IPC call landing in that gap
-    /// would be undone by the trailing `start_capture` — restarting capture against the
-    /// user's intent. Each half is individually idempotent, which bounds the damage to an
-    /// unwanted restart (never corruption), but it does not make the combined outcome
-    /// neutral. The residual risk is **accepted**: the window is sub-millisecond and the
-    /// only caller is `set_settings`, while the UI surfaces no affordance to fire a save
-    /// and a Stop simultaneously. Closing it would mean splitting
-    /// `stop_capture`/`start_capture` into lock-held inner variants — a refactor of the
-    /// core capture lifecycle judged higher-risk than the race it removes.
+    /// The stop+start is **not atomic**: it releases the intent lock between the two halves,
+    /// and Tauri 2 async commands run concurrently, so a user-initiated `stop_capture` landing
+    /// in that gap would be undone by the trailing `start_capture`. Each half is individually
+    /// idempotent, which bounds the damage to an unwanted restart (never corruption). The
+    /// residual risk is **accepted**: the window is sub-millisecond and the only caller is
+    /// `set_settings`, while the UI surfaces no affordance to fire a save and a Stop
+    /// simultaneously.
     pub async fn reload_capture(&self) -> anyhow::Result<()> {
-        if !self.is_capturing().await {
+        if self.supervision.lock().await.is_none() {
             return Ok(());
         }
         self.stop_capture().await;
@@ -1168,6 +1242,11 @@ impl Kernel {
                 None => anyhow::bail!("capture is off"),
             }
         };
+        // Low disk (A166): the loop stores nothing, so say so instead of timing out (`03 §7b`:
+        // a capture_now that inserts nothing surfaces the reason, never a silent no-op).
+        if self.health.low_disk() {
+            anyhow::bail!("low disk space");
+        }
 
         // Register the frame-id return slot before issuing the demand so the loop can fire
         // it the instant the demanded frame is inserted.
@@ -1291,6 +1370,10 @@ impl Kernel {
             events: self.events.clone(),
             concurrency: advanced.enrich.worker_concurrency.max(1) as usize,
             throttle_level: self.throttle_level.clone(),
+            relief_cooldown_until_ms: self.relief_cooldown_until_ms.clone(),
+            claim_lock: Arc::new(tokio::sync::Mutex::new(())),
+            summary_running: Arc::new(AtomicBool::new(false)),
+            summary_skip: self.session_summary_skip.clone(),
             embed_text_floor: {
                 // Seed the shared floor from settings; the governor keeps it current per tick.
                 self.throttle_embed_text_floor.store(
@@ -1357,7 +1440,37 @@ impl Kernel {
         }
         self.start_workers().await;
         self.start_vision_scheduler(idle, backfill).await;
+        self.start_session_summary_scheduler().await;
         tracing::info!("inference providers attached");
+    }
+
+    /// Starts the background session-summary producer (idempotent, `03 §7e`, `06` #162). It
+    /// reads the answer slot, the platform idle slot, the throttle level and the relief
+    /// cooldown on every tick, so starting it once beside inference is enough.
+    async fn start_session_summary_scheduler(&self) {
+        let mut guard = self.session_summary_scheduler.lock().await;
+        if guard.is_none() {
+            *guard = Some(session_summaries::spawn(
+                self.store.clone(),
+                session_summaries::ProducerGates {
+                    throttle_level: self.throttle_level.clone(),
+                    idle: self.graph_idle.clone(),
+                    answer: self.answer.clone(),
+                    relief_cooldown_until_ms: self.relief_cooldown_until_ms.clone(),
+                    skip: self.session_summary_skip.clone(),
+                },
+            ));
+            tracing::info!("session summary scheduler started");
+        }
+    }
+
+    /// Stops the background session-summary producer (idempotent). Like the other producers,
+    /// the app relies on the handle's `Drop` at process exit; this is the graceful path.
+    pub async fn stop_session_summary_scheduler(&self) {
+        if let Some(handle) = self.session_summary_scheduler.lock().await.take() {
+            handle.stop().await;
+            tracing::info!("session summary scheduler stopped");
+        }
     }
 
     /// The attached answer provider, if any (backs the `ask` command).
@@ -1515,7 +1628,7 @@ impl Kernel {
             let job = NewJob {
                 kind: JobKind::VisionTag,
                 frame_id: Some(frame_id),
-                priority: VISION_ONDEMAND_PRIORITY,
+                priority: PRIO_VISION_ONDEMAND,
                 max_attempts: 3,
                 not_before: 0,
             };
@@ -1747,6 +1860,7 @@ impl Kernel {
                             status: self.throttle_status.clone(),
                             events: self.events.clone(),
                             relief: self.pressure_relief.clone(),
+                            relief_cooldown_until_ms: self.relief_cooldown_until_ms.clone(),
                         },
                     ));
                     tracing::info!("enrichment throttle governor started");
@@ -1794,6 +1908,24 @@ impl Kernel {
             .throttle_status
             .read()
             .expect("throttle status lock poisoned")
+    }
+}
+
+impl Drop for Kernel {
+    /// The heartbeat holds no kernel reference, so it would outlive a dropped kernel (tests
+    /// build many); stop it here.
+    fn drop(&mut self) {
+        if let Ok(mut slot) = self.heartbeat.lock() {
+            if let Some(task) = slot.take() {
+                task.abort();
+            }
+        }
+        // The supervisor holds only the shared runtime, so it would also outlive the kernel.
+        if let Ok(mut supervision) = self.supervision.try_lock() {
+            if let Some(s) = supervision.take() {
+                s.join.abort();
+            }
+        }
     }
 }
 

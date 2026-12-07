@@ -443,6 +443,14 @@ fn toggle_capture(app: &AppHandle) {
     let Some(state) = app.try_state::<TrayState>() else {
         return;
     };
+    // Controller intent decides the direction (`03 §7k`): while the supervisor recovers a
+    // lost source, or is halted after a display change, readiness reads `error` (not
+    // "capturing") but capture is still on, so the toggle must stop it, not no-op a start.
+    if let Some(kernel) = app.state::<AppState>().kernel.as_ref() {
+        state
+            .capture_running
+            .store(kernel.capture_intent(), Ordering::SeqCst);
+    }
     let prior = state.capture_running.fetch_xor(true, Ordering::SeqCst);
     let target_running = !prior;
     let _ = state.pause_item.set_text(pause_label(target_running));

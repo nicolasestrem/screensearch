@@ -113,6 +113,23 @@ jobs:
           echo "dir=$dir" >> "$GITHUB_OUTPUT"
           ls -la "$dir"
 
+      # The release PDB (06 #156): a release panic.log backtrace carries addresses only, plus
+      # the module base and PDB id the panic hook logs; this file symbolicates it offline
+      # (docs/TESTING.md, "Symbolicating a release panic"). Same build as the installer, so its
+      # GUID/age match the shipped exe. Fails the run if the PDB is missing.
+      - name: Collect release PDB
+        id: pdb
+        shell: bash
+        run: |
+          pdb="src-tauri/target/release/screensearch.pdb"
+          [ -f "$pdb" ] || pdb="target/release/screensearch.pdb"
+          if [ ! -f "$pdb" ]; then
+            echo "::error::release PDB not found (screensearch.pdb)"
+            exit 1
+          fi
+          echo "path=$pdb" >> "$GITHUB_OUTPUT"
+          ls -la "$pdb"
+
       # Tag push → PUBLISHED full release (v0.4.1+) with the installer, its .sig, and
       # latest.json. This step only runs after the build, sign and manifest steps above
       # succeeded, and `fail_on_unmatched_files` refuses to publish if any asset is missing,
@@ -133,6 +150,7 @@ jobs:
             ${{ steps.assets.outputs.dir }}/*-setup.exe
             ${{ steps.assets.outputs.dir }}/*-setup.exe.sig
             ${{ steps.assets.outputs.dir }}/latest.json
+            ${{ steps.pdb.outputs.path }}
 
       # Manual dispatch → upload the same artifacts for inspection (no release).
       - name: Upload artifacts (dispatch dry-run)
@@ -144,4 +162,5 @@ jobs:
             ${{ steps.assets.outputs.dir }}/*-setup.exe
             ${{ steps.assets.outputs.dir }}/*-setup.exe.sig
             ${{ steps.assets.outputs.dir }}/latest.json
+            ${{ steps.pdb.outputs.path }}
           if-no-files-found: error
