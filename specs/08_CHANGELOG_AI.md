@@ -14,3 +14,10 @@ Version 0.4.7 -> 0.4.8 across all declaration sites, release notes `docs/release
 `CHANGELOG.md` `[0.4.8]` (with `[0.4.7]`/`[0.4.6]` archived), README and `01 §8` updated, `05`-`08`
 archived to `specs/archive/*.v0.4.8.md`. Ordered gate ALL STEPS PASSED, 1919 passed / 0 failed /
 18 ignored. Branch `release/v0.4.8`.
+
+### 2026-12-07 - Kernel test flake fixed (`06` #171)
+
+`crates/kernel/src/graph_backfill.rs` test support: `capture_scope` returns a `CaptureScope` that
+keeps a second live `tracing::Dispatch`, so `tracing-core`'s single-dispatcher path can no longer
+cache the completion line's callsite as disabled. Test-only; stress 60/60 green at 32 threads
+(2/30 failed before). Branch `fix/kernel-tracing-capture-flake`.
