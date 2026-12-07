@@ -1,6 +1,6 @@
 //! The always-on capture pipeline (`02 §5`, `03 §5`): pull a *changed* frame from
 //! the [`CaptureSource`], OCR it on full resolution, lossless-WebP-encode it for storage,
-//! write `frames` + `ocr_text`, enqueue an `embed_text` job, and emit a
+//! write `frames` + `ocr_text` + an `embed_text` job in one transaction, and emit a
 //! `capture_tick`. This is the cheap half of the system; everything expensive is
 //! deferred to the job queue (consumed in P3+).
 //!
@@ -9,12 +9,13 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use image::{ExtendedColorType, ImageEncoder, RgbaImage};
 use tokio::sync::{broadcast, watch};
 use traits::{
-    CaptureSkipReason, CaptureSource, CaptureTick, CapturedFrame, JobKind, NewFrame, NewJob,
-    OcrProvider, Result, Store, TextFilterContext,
+    CaptureAdvanced, CaptureSkipReason, CaptureSource, CaptureTick, CapturedFrame, JobKind,
+    NewFrame, NewJob, OcrProvider, OcrTimedOut, Result, Store, TextFilterContext,
 };
 
 use crate::capture_health::CaptureHealthTracker;
@@ -64,6 +65,25 @@ pub struct LoopCtx {
     /// Slot to return a demanded frame's id to a waiting `capture_now` caller (`03 §7b`,
     /// D8). Shared with the kernel; fired only for the one frame flagged `demanded`.
     pub pending_demand: PendingDemand,
+    /// The capture loop's own bound on one `recognize` call (A166): a backstop above the OCR
+    /// leg's `capture.ocr_timeout_ms`, see [`ocr_backstop`]. A frame still unrecognized after
+    /// it is dropped and counted as `ocr_timeout`.
+    pub ocr_timeout: Duration,
+}
+
+/// Slack added to the OCR backstop beyond the OCR timeout and the UIA hard timeout: the
+/// RGBA→BGRA copy and the blocking-pool hand-off happen outside both of those clocks.
+pub const OCR_BACKSTOP_MARGIN_MS: u64 = 1_000;
+
+/// The capture loop's bound on one `recognize` call. The OCR provider enforces
+/// `capture.ocr_timeout_ms` on the OCR leg itself (and respawns its worker); the UIA-first
+/// composite may spend up to the UIA hard timeout (2 × `capture.uia_latency_budget_ms`,
+/// `03 §8`) before that leg starts. So the backstop is strictly longer than both together and
+/// only fires for a provider that ignores its own timeout.
+pub fn ocr_backstop(capture: &CaptureAdvanced) -> Duration {
+    let ocr = u64::from(capture.ocr_timeout_ms);
+    let uia_hard = 2 * u64::from(capture.uia_latency_budget_ms);
+    Duration::from_millis(ocr + uia_hard + OCR_BACKSTOP_MARGIN_MS)
 }
 
 /// Runs the capture loop until the source yields `None` (shutdown) or `stop` fires.
@@ -100,6 +120,21 @@ pub(crate) async fn run_capture_loop_observed(
                     let captured_at = frame.captured_at;
                     if let Some(health) = &health {
                         health.record_grabbed();
+                        // Low disk (A166): store nothing, before any OCR or encode work.
+                        if health.low_disk() {
+                            health.record_skip(CaptureSkipReason::LowDisk);
+                            if frame.demanded {
+                                // Release a waiting capture_now at once ("dropped before it
+                                // could be marked") rather than letting it time out.
+                                drop(
+                                    ctx.pending_demand
+                                        .lock()
+                                        .expect("pending demand lock poisoned")
+                                        .take(),
+                                );
+                            }
+                            continue;
+                        }
                     }
                     match process_frame(&ctx, frame).await {
                         Ok(()) => {
@@ -108,10 +143,21 @@ pub(crate) async fn run_capture_loop_observed(
                             }
                         }
                         Err(e) => {
+                            // A timeout is told apart by its typed marker, never by its text.
+                            let reason = if e.downcast_ref::<OcrTimedOut>().is_some() {
+                                CaptureSkipReason::OcrTimeout
+                            } else {
+                                CaptureSkipReason::ProcessError
+                            };
                             // No frame content in the log (privacy, 03 §9) — just the error.
-                            tracing::warn!(monitor, error = %e, "capture loop: dropping frame");
+                            tracing::warn!(
+                                monitor,
+                                reason = reason.as_str(),
+                                error = %e,
+                                "capture loop: dropping frame"
+                            );
                             if let Some(health) = &health {
-                                health.record_skip(CaptureSkipReason::ProcessError);
+                                health.record_skip(reason);
                             }
                             observe_worker_error(&observations);
                         }
@@ -148,11 +194,18 @@ fn observe_worker_error(observations: &Option<Arc<std::sync::Mutex<CaptureObserv
 /// OCR → encode → store one frame, then enqueue enrichment and emit the tick.
 /// OCR runs on the **full-resolution** pixels before the storage downscale (`03 §8`).
 async fn process_frame(ctx: &LoopCtx, frame: CapturedFrame) -> Result<()> {
-    let ocr = ctx.ocr.recognize(&frame).await?;
+    let ocr = match tokio::time::timeout(ctx.ocr_timeout, ctx.ocr.recognize(&frame)).await {
+        Ok(result) => result?,
+        Err(_) => {
+            let timeout_ms = u64::try_from(ctx.ocr_timeout.as_millis()).unwrap_or(u64::MAX);
+            return Err(anyhow::Error::new(OcrTimedOut { timeout_ms }));
+        }
+    };
 
     let (rel_db_path, abs_path) =
         image_paths(&ctx.frames_dir, frame.captured_at, frame.monitor_index);
     let encode_started = std::time::Instant::now();
+    let abs_for_cleanup = abs_path.clone();
     let encoded_bytes = write_webp(frame.pixels.clone(), abs_path, ctx.max_width).await?;
     // Per-frame encode timing: how long the awaited storage encode holds the capture
     // loop, and the stored file size. Privacy-safe: durations + dimensions + byte
@@ -166,26 +219,60 @@ async fn process_frame(ctx: &LoopCtx, frame: CapturedFrame) -> Result<()> {
         "capture encode"
     );
 
-    let frame_id = ctx
+    // One writer transaction (`03 §4` Connections, A166): the frame row, its text with PR3's
+    // attention filter applied (`03 §3b`: roles classified, filtered `content_text` so
+    // embeddings and default search use filtered text, chrome catalog bumped) and the
+    // `embed_text` job (priority normal) commit together or not at all. `target_rect` came
+    // from this frame's monitor at capture time; thresholds are the capture-start snapshot.
+    // vision_tag is NEVER auto-enqueued here (03 §5, 13.3).
+    let embed_job = ctx.enrich_embed_text.then_some(NewJob {
+        kind: JobKind::EmbedText,
+        frame_id: None, // set to the new frame by the store
+        priority: crate::PRIO_EMBED_TEXT,
+        max_attempts: 3,
+        not_before: 0,
+    });
+    let written = ctx
         .store
-        .insert_frame(NewFrame {
-            captured_at: frame.captured_at,
-            monitor_index: frame.monitor_index,
-            width: frame.width,
-            height: frame.height,
-            image_path: rel_db_path,
-            content_hash: frame.content_hash.clone(),
-            app_hint: frame.app_hint.clone(),
-            window_title: frame.window_title.clone(),
-            browser_url: None, // needs UI Automation — deferred past P2
-            capture_trigger: Some(frame.trigger), // why this frame was captured (03 §4)
-        })
-        .await?;
+        .insert_captured_frame(
+            NewFrame {
+                captured_at: frame.captured_at,
+                monitor_index: frame.monitor_index,
+                width: frame.width,
+                height: frame.height,
+                image_path: rel_db_path,
+                content_hash: frame.content_hash.clone(),
+                app_hint: frame.app_hint.clone(),
+                window_title: frame.window_title.clone(),
+                browser_url: None, // needs UI Automation — deferred past P2
+                capture_trigger: Some(frame.trigger), // why this frame was captured (03 §4)
+            },
+            ocr,
+            TextFilterContext {
+                target_rect: frame.target_rect,
+                chrome_suppress_min_seen: ctx.chrome_suppress_min_seen,
+                chrome_protect_min_chars: ctx.chrome_protect_min_chars,
+                chrome_region_buckets: ctx.chrome_region_buckets,
+            },
+            embed_job,
+        )
+        .await;
+    let frame_id = match written {
+        Ok(id) => id,
+        Err(e) => {
+            // Nothing was stored, so the screenshot would be an orphan: remove it.
+            if let Err(rm) = std::fs::remove_file(&abs_for_cleanup) {
+                if rm.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!(error = %rm, "could not remove the screenshot of an unstored frame");
+                }
+            }
+            return Err(e);
+        }
+    };
 
     // Mark-this-moment (`03 §7b`, D8): hand the demanded frame's id back to the waiting
-    // `capture_now` caller as soon as the `frames` row exists — before the (fallible)
-    // OCR/enrichment below, so a demanded frame is always markable even if OCR later
-    // fails. Only the one demanded monitor's frame carries the flag.
+    // `capture_now` caller once the frame and its text are committed. Only the one demanded
+    // monitor's frame carries the flag; a failed write sends nothing, so no mark is saved.
     if frame.demanded {
         if let Some(tx) = ctx
             .pending_demand
@@ -195,37 +282,6 @@ async fn process_frame(ctx: &LoopCtx, frame: CapturedFrame) -> Result<()> {
         {
             let _ = tx.send(frame_id);
         }
-    }
-
-    // Apply PR3's attention filter in the same write (`03 §3b`): classify spans into
-    // roles, store the filtered `content_text` (so embeddings + default search use
-    // filtered text), and bump the chrome catalog. `target_rect` came from this frame's
-    // monitor at capture time; thresholds are the capture-start snapshot.
-    ctx.store
-        .insert_ocr_filtered(
-            frame_id,
-            ocr,
-            TextFilterContext {
-                target_rect: frame.target_rect,
-                chrome_suppress_min_seen: ctx.chrome_suppress_min_seen,
-                chrome_protect_min_chars: ctx.chrome_protect_min_chars,
-                chrome_region_buckets: ctx.chrome_region_buckets,
-            },
-        )
-        .await?;
-
-    // After the text is stored → enqueue embed_text (priority normal). vision_tag is
-    // NEVER auto-enqueued here (03 §5, 13.3).
-    if ctx.enrich_embed_text {
-        ctx.store
-            .enqueue_job(NewJob {
-                kind: JobKind::EmbedText,
-                frame_id: Some(frame_id),
-                priority: crate::PRIO_EMBED_TEXT,
-                max_attempts: 3,
-                not_before: 0,
-            })
-            .await?;
     }
 
     let _ = ctx.events.send(KernelEvent::CaptureTick(CaptureTick {
@@ -294,6 +350,173 @@ mod tests {
     use super::{image_paths, maybe_resize};
     use image::RgbaImage;
     use std::path::Path;
+
+    mod ocr_timeout {
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use image::{Rgba, RgbaImage};
+        use tokio::sync::{broadcast, watch};
+        use traits::{
+            CaptureSkipReason, CaptureSource, CapturedFrame, MonitorInfo, OcrProvider, OcrResult,
+            Result, Store,
+        };
+
+        use crate::capture_health::CaptureHealthTracker;
+        use crate::capture_loop::{run_capture_loop_observed, CaptureLoopExit, LoopCtx};
+
+        struct Replay(VecDeque<CapturedFrame>);
+
+        #[async_trait::async_trait]
+        impl CaptureSource for Replay {
+            fn monitors(&self) -> Vec<MonitorInfo> {
+                Vec::new()
+            }
+            async fn next_frame(&mut self) -> Result<Option<CapturedFrame>> {
+                Ok(self.0.pop_front())
+            }
+        }
+
+        /// The first call never returns (a wedged recognizer that ignores any timeout); every
+        /// later call answers at once.
+        struct HangsOnce(AtomicUsize);
+
+        #[async_trait::async_trait]
+        impl OcrProvider for HangsOnce {
+            async fn recognize(&self, _: &CapturedFrame) -> Result<OcrResult> {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    std::future::pending::<()>().await;
+                }
+                Ok(OcrResult {
+                    text: "ocr text".to_string(),
+                    mean_confidence: -1.0,
+                    engine: "fake".to_string(),
+                    spans: Vec::new(),
+                })
+            }
+        }
+
+        fn frame(captured_at: i64) -> CapturedFrame {
+            CapturedFrame {
+                monitor_index: 0,
+                width: 4,
+                height: 4,
+                captured_at,
+                pixels: Arc::new(RgbaImage::from_pixel(4, 4, Rgba([1, 2, 3, 255]))),
+                content_hash: format!("hash-{captured_at}"),
+                app_hint: None,
+                window_title: None,
+                target_rect: None,
+                foreground_hwnd: None,
+                trigger: traits::CaptureTrigger::Timer,
+                demanded: false,
+            }
+        }
+
+        /// A fake OCR that never returns: the frame is dropped after the loop's bound, the
+        /// loop goes on to the next frame, and the drop counts as `ocr_timeout`, not as a
+        /// processing error (A166).
+        #[tokio::test]
+        async fn a_hung_ocr_drops_the_frame_and_the_loop_continues() {
+            let tmp = tempfile::tempdir().unwrap();
+            let db = Arc::new(store::SqliteStore::open_in_memory().unwrap());
+            let store: Arc<dyn Store> = db.clone();
+            let (events, _rx) = broadcast::channel(16);
+            let (_stop_tx, stop_rx) = watch::channel(false);
+            let ctx = LoopCtx {
+                store: store.clone(),
+                ocr: Arc::new(HangsOnce(AtomicUsize::new(0))),
+                frames_dir: tmp.path().join("frames"),
+                events,
+                enrich_embed_text: true,
+                max_width: 0,
+                chrome_suppress_min_seen: 12,
+                chrome_protect_min_chars: 48,
+                chrome_region_buckets: 8,
+                pending_demand: Arc::new(std::sync::Mutex::new(None)),
+                ocr_timeout: Duration::from_millis(100),
+            };
+            let health = Arc::new(CaptureHealthTracker::new());
+            let exit = tokio::time::timeout(
+                Duration::from_secs(10),
+                run_capture_loop_observed(
+                    Box::new(Replay(VecDeque::from([frame(1_000), frame(2_000)]))),
+                    ctx,
+                    stop_rx,
+                    None,
+                    Some(health.clone()),
+                ),
+            )
+            .await
+            .expect("the loop is not wedged by the hung OCR");
+            assert_eq!(exit, CaptureLoopExit::SourceShutdown);
+
+            let w = health.close_window();
+            assert_eq!((w.grabbed, w.stored), (2, 1));
+            assert_eq!(w.skipped[CaptureSkipReason::OcrTimeout.index()], 1);
+            assert_eq!(w.skipped[CaptureSkipReason::ProcessError.index()], 0);
+            // Only the second frame was stored, with its embed job.
+            assert_eq!(store.job_stats().await.unwrap().pending, 1);
+            assert!(db
+                .get_frame(1)
+                .await
+                .unwrap()
+                .is_some_and(|f| f.captured_at == 2_000));
+        }
+
+        /// While the data volume is low (A166) a grabbed frame is neither OCRed nor stored,
+        /// and each one counts as `low_disk`.
+        #[tokio::test]
+        async fn low_disk_stores_nothing_and_counts_each_frame() {
+            let tmp = tempfile::tempdir().unwrap();
+            let db = Arc::new(store::SqliteStore::open_in_memory().unwrap());
+            let store: Arc<dyn Store> = db.clone();
+            let ocr = Arc::new(HangsOnce(AtomicUsize::new(1)));
+            let (events, _rx) = broadcast::channel(16);
+            let (_stop_tx, stop_rx) = watch::channel(false);
+            let (demand_tx, mut demand_rx) = tokio::sync::oneshot::channel::<i64>();
+            let ctx = LoopCtx {
+                store: store.clone(),
+                ocr: ocr.clone(),
+                frames_dir: tmp.path().join("frames"),
+                events,
+                enrich_embed_text: true,
+                max_width: 0,
+                chrome_suppress_min_seen: 12,
+                chrome_protect_min_chars: 48,
+                chrome_region_buckets: 8,
+                pending_demand: Arc::new(std::sync::Mutex::new(Some(demand_tx))),
+                ocr_timeout: Duration::from_secs(5),
+            };
+            let health = Arc::new(CaptureHealthTracker::new());
+            health.set_low_disk(true);
+            let mut demanded = frame(2_000);
+            demanded.demanded = true;
+            run_capture_loop_observed(
+                Box::new(Replay(VecDeque::from([frame(1_000), demanded]))),
+                ctx,
+                stop_rx,
+                None,
+                Some(health.clone()),
+            )
+            .await;
+            let w = health.close_window();
+            assert_eq!((w.grabbed, w.stored), (2, 0));
+            assert_eq!(w.skipped[CaptureSkipReason::LowDisk.index()], 2);
+            assert_eq!(ocr.0.load(Ordering::SeqCst), 1, "OCR was never called");
+            assert!(db.get_frame(1).await.unwrap().is_none());
+            assert!(!tmp.path().join("frames").exists(), "no WebP written");
+            assert!(
+                matches!(
+                    demand_rx.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+                ),
+                "a waiting capture_now is released, not left to time out"
+            );
+        }
+    }
 
     /// Stored captures are WebP, sharded into per-day buckets by `captured_at`.
     #[test]

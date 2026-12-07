@@ -50,6 +50,7 @@ mod session_vectors;
 pub mod sessions_intel;
 mod sessions_scheduler;
 pub mod settings;
+mod storage_guard;
 mod throttle;
 mod vision_scheduler;
 mod worker_pool;
@@ -634,7 +635,9 @@ mod sessions_scheduler_contract_tests {
 pub use capture_health::{
     running_window_ms, CaptureHealthTracker, HEARTBEAT_INTERVAL, RUNNING_WINDOW_FLOOR_MS,
 };
-pub use capture_loop::{run_capture_loop, CaptureLoopExit, LoopCtx, PendingDemand};
+pub use capture_loop::{
+    ocr_backstop, run_capture_loop, CaptureLoopExit, LoopCtx, PendingDemand, OCR_BACKSTOP_MARGIN_MS,
+};
 pub use capture_observations::{
     CaptureInterruption, CaptureInterruptionReason, CaptureObservations,
 };
@@ -647,6 +650,7 @@ pub use capture_supervisor::{
     REBUILD_BACKOFF_START, REBUILD_STABLE_AFTER,
 };
 use capture_supervisor::{CaptureHandle, CaptureRuntime, Supervision};
+pub use storage_guard::{LOW_DISK_DETAIL, LOW_DISK_RESUME_MARGIN_BYTES};
 pub use throttle::RELIEF_COOLDOWN_MS;
 pub use traits::{ProbeVerdict, StallClock, StallWatch, STALL_INPUT_FRESH_MS};
 pub use worker_pool::process_job;
@@ -1048,11 +1052,18 @@ impl Kernel {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| self.frames_dir.clone());
+        let low_disk = Arc::new(storage_guard::LowDiskGuard {
+            tracker: self.health.clone(),
+            readiness: self.readiness.clone(),
+            events: self.events.clone(),
+            advanced: self.advanced.clone(),
+        });
         let ctx = capture_health::HeartbeatCtx {
             tracker: self.health.clone(),
             store: self.store.clone(),
             disk,
             data_dir,
+            low_disk: Some(low_disk),
         };
         *slot = Some(tokio::spawn(capture_health::run_heartbeat(ctx)));
     }
@@ -1231,6 +1242,11 @@ impl Kernel {
                 None => anyhow::bail!("capture is off"),
             }
         };
+        // Low disk (A166): the loop stores nothing, so say so instead of timing out (`03 §7b`:
+        // a capture_now that inserts nothing surfaces the reason, never a silent no-op).
+        if self.health.low_disk() {
+            anyhow::bail!("low disk space");
+        }
 
         // Register the frame-id return slot before issuing the demand so the loop can fire
         // it the instant the demanded frame is inserted.

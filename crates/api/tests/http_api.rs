@@ -2518,7 +2518,7 @@ mod observed_health {
     struct FixedDisk;
     impl DiskProbe for FixedDisk {
         fn free_bytes(&self, _: &std::path::Path) -> Option<u64> {
-            Some(123_456_789)
+            Some(123_456_789_000)
         }
     }
 
@@ -2734,7 +2734,7 @@ mod observed_health {
         kernel.start_health_heartbeat(Some(Arc::new(FixedDisk)));
         let body = wait_for(&base, |b| !b["snapshot_at"].is_null()).await;
         assert!(body["snapshot_at"].is_i64());
-        assert_eq!(body["disk"]["data_free_bytes"], 123_456_789_u64);
+        assert_eq!(body["disk"]["data_free_bytes"], 123_456_789_000_u64);
         assert!(body["disk"]["db_bytes"].as_u64().is_some_and(|b| b > 0));
         assert!(body["disk"]["frames_bytes"].is_null());
         assert!(body["disk"]["frames_measured_at"].is_null());

@@ -133,6 +133,9 @@ pub struct CaptureHealthTracker {
     last_window: Mutex<Option<ClosedWindow>>,
     snapshot: RwLock<Option<StoreSnapshot>>,
     frames: Mutex<Option<(u64, i64)>>,
+    /// The data volume is below `storage.min_free_gb`: the loop stores nothing (A166,
+    /// [`crate::storage_guard`]).
+    low_disk: AtomicBool,
 }
 
 impl CaptureHealthTracker {
@@ -154,6 +157,7 @@ impl CaptureHealthTracker {
             last_window: Mutex::new(None),
             snapshot: RwLock::new(None),
             frames: Mutex::new(None),
+            low_disk: AtomicBool::new(false),
         }
     }
 
@@ -240,6 +244,15 @@ impl CaptureHealthTracker {
 
     pub(crate) fn record_skip(&self, reason: CaptureSkipReason) {
         self.current.skipped[reason.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Whether capture is paused for low disk space (A166).
+    pub(crate) fn low_disk(&self) -> bool {
+        self.low_disk.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_low_disk(&self, low: bool) {
+        self.low_disk.store(low, Ordering::Relaxed);
     }
 
     /// The last storage sweep measured `bytes` under the frames folder at `at` (A166).
@@ -453,6 +466,8 @@ pub(crate) struct HeartbeatCtx {
     /// The app-data directory (the frames folder's parent): it exists from startup, unlike
     /// the frames folder before the first frame.
     pub(crate) data_dir: PathBuf,
+    /// The low-disk pause, fed every tick from the same probe before the store read.
+    pub(crate) low_disk: Option<Arc<crate::storage_guard::LowDiskGuard>>,
 }
 
 /// The refresh started by an earlier tick that has not finished yet.
@@ -469,6 +484,18 @@ pub(crate) async fn heartbeat_tick(ctx: &HeartbeatCtx, state: &mut HeartbeatStat
         log_heartbeat(&ctx.tracker, &closed, now);
     }
     refresh_snapshot(ctx, state, SNAPSHOT_REFRESH_TIMEOUT).await;
+}
+
+/// Free bytes on the data volume through the probe, off the async workers and bounded by
+/// `timeout`; `None` when there is no probe, it fails or it does not answer.
+async fn probe_free_bytes(ctx: &HeartbeatCtx, timeout: Duration) -> Option<u64> {
+    let probe = ctx.disk.clone()?;
+    let data_dir = ctx.data_dir.clone();
+    let task = tokio::task::spawn_blocking(move || probe.free_bytes(&data_dir));
+    match tokio::time::timeout(timeout, task).await {
+        Ok(Ok(free)) => free,
+        _ => None,
+    }
 }
 
 fn log_heartbeat(tracker: &CaptureHealthTracker, w: &ClosedWindow, now: i64) {
@@ -496,7 +523,8 @@ fn log_heartbeat(tracker: &CaptureHealthTracker, w: &ClosedWindow, now: i64) {
     );
 }
 
-/// Refreshes the snapshot with one store read plus the free-space probe, bounded by `timeout`.
+/// Probes free space once, applies it to the low-disk pause (whatever the store does), then
+/// refreshes the snapshot with one store read carrying that reading, bounded by `timeout`.
 /// A failure or timeout keeps the previous snapshot and warns. A refresh still in flight from
 /// an earlier tick is never doubled up: this tick skips (and warns) until it finishes.
 pub(crate) async fn refresh_snapshot(
@@ -504,6 +532,10 @@ pub(crate) async fn refresh_snapshot(
     state: &mut HeartbeatState,
     timeout: Duration,
 ) {
+    let data_free_bytes = probe_free_bytes(ctx, timeout).await;
+    if let Some(guard) = &ctx.low_disk {
+        guard.observe(data_free_bytes);
+    }
     if let Some(previous) = state.in_flight.as_ref() {
         if !previous.is_finished() {
             tracing::warn!(
@@ -515,16 +547,8 @@ pub(crate) async fn refresh_snapshot(
         state.in_flight = None;
     }
     let store = ctx.store.clone();
-    let disk = ctx.disk.clone();
-    let data_dir = ctx.data_dir.clone();
     let mut task = tokio::spawn(async move {
         let read = store.health_store_read().await?;
-        let data_free_bytes = match disk {
-            Some(probe) => tokio::task::spawn_blocking(move || probe.free_bytes(&data_dir))
-                .await
-                .unwrap_or(None),
-            None => None,
-        };
         Ok(StoreSnapshot {
             at: now_ms(),
             read,
@@ -699,6 +723,7 @@ mod tests {
             store,
             disk: Some(Arc::new(FixedDisk(7))),
             data_dir: std::env::temp_dir(),
+            low_disk: None,
         }
     }
 
@@ -768,6 +793,32 @@ mod tests {
             window_ms,
             cycle + cycle_age_ms,
         )
+    }
+
+    /// The low-disk pause reads the probe before the store: with the store wedged (and its
+    /// refresh skipped as in flight), a tick still pauses capture (A166).
+    #[tokio::test]
+    async fn low_disk_pause_applies_while_the_store_is_wedged() {
+        let store = Arc::new(ScriptedStore::new(vec![ReadScript::Hang]));
+        let mut ctx = ctx(store.clone());
+        let (events, _rx) = tokio::sync::broadcast::channel(8);
+        ctx.low_disk = Some(Arc::new(crate::storage_guard::LowDiskGuard {
+            tracker: ctx.tracker.clone(),
+            readiness: Arc::new(RwLock::new(traits::Readiness::default())),
+            events,
+            advanced: Arc::new(RwLock::new(traits::AdvancedConfig::default())),
+        }));
+        let mut state = HeartbeatState::default();
+        refresh_snapshot(&ctx, &mut state, Duration::from_millis(50)).await;
+        assert!(
+            ctx.tracker.low_disk(),
+            "7 free bytes is below the default 5 GiB"
+        );
+        ctx.tracker.set_low_disk(false);
+        // The wedged read is still in flight, so this refresh skips the store; the guard ran.
+        refresh_snapshot(&ctx, &mut state, Duration::from_millis(50)).await;
+        assert_eq!(store.calls.load(Ordering::SeqCst), 1);
+        assert!(ctx.tracker.low_disk());
     }
 
     #[test]

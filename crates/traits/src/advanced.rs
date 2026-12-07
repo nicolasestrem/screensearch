@@ -28,10 +28,12 @@ pub const ADVANCED_CONFIG_FILE: &str = "advanced.toml";
 pub struct AdvancedConfig {
     pub capture: CaptureAdvanced,
     pub enrich: EnrichAdvanced,
+    pub jobs: JobsAdvanced,
     pub overlay: OverlayAdvanced,
     pub reports: ReportsAdvanced,
     pub resume: ResumeAdvanced,
     pub sidecar: SidecarAdvanced,
+    pub storage: StorageAdvanced,
     pub text: TextAdvanced,
     pub throttle: ThrottleAdvanced,
 }
@@ -53,6 +55,7 @@ impl AdvancedConfig {
         } else {
             clamp_u32(self.capture.stall_rebuild_secs, 60, 3_600)
         };
+        self.capture.ocr_timeout_ms = clamp_u32(self.capture.ocr_timeout_ms, 1_000, 120_000);
         self.capture.uia_latency_budget_ms =
             clamp_u32(self.capture.uia_latency_budget_ms, 20, 2_000);
         self.capture.uia_max_nodes = clamp_u32(self.capture.uia_max_nodes, 100, 20_000);
@@ -66,6 +69,8 @@ impl AdvancedConfig {
         self.enrich.vision_batch_size = clamp_u32(self.enrich.vision_batch_size, 1, 500);
         self.enrich.vision_idle_secs = clamp_u32(self.enrich.vision_idle_secs, 60, 86_400);
         self.enrich.worker_concurrency = clamp_u32(self.enrich.worker_concurrency, 1, 16);
+
+        self.jobs.done_retention_days = clamp_u32(self.jobs.done_retention_days, 1, 365);
 
         self.overlay.max_results = clamp_u32(self.overlay.max_results, 1, 50);
 
@@ -100,6 +105,9 @@ impl AdvancedConfig {
             .sidecar
             .device
             .and_then(|device| (!device.trim().is_empty()).then(|| device.trim().to_string()));
+
+        self.storage.max_frames_gb = clamp_u32(self.storage.max_frames_gb, 0, 10_000);
+        self.storage.min_free_gb = clamp_u32(self.storage.min_free_gb, 1, 1_000);
 
         self.text.chrome_protect_min_chars =
             clamp_u32(self.text.chrome_protect_min_chars, 1, 4_096);
@@ -165,6 +173,10 @@ pub struct CaptureAdvanced {
     /// `capture.stall_rebuild_secs` - stall evidence that triggers the liveness probe (and a
     /// rebuild if the probe yields no frame, `03 §7k`); `0` disables, else 60..=3600.
     pub stall_rebuild_secs: u32,
+    /// `capture.ocr_timeout_ms` - a frame whose OCR has not answered this long after dispatch
+    /// is dropped (skip `ocr_timeout`) and a still-unanswered WinRT worker is respawned
+    /// (`03 §8`, A166), clamp 1000..=120000.
+    pub ocr_timeout_ms: u32,
     /// `capture.uia_latency_budget_ms` - soft per-walk budget.
     pub uia_latency_budget_ms: u32,
     /// `capture.uia_max_nodes` - hard node cap per walk.
@@ -193,6 +205,7 @@ impl Default for CaptureAdvanced {
             event_on_foreground: true,
             event_on_idle: false,
             stall_rebuild_secs: 300,
+            ocr_timeout_ms: 15_000,
             uia_latency_budget_ms: 150,
             uia_max_nodes: 4_000,
             uia_max_textpattern_calls: 64,
@@ -238,6 +251,24 @@ impl Default for EnrichAdvanced {
             vision_idle_enabled: true,
             vision_idle_secs: 300,
             worker_concurrency: 2,
+        }
+    }
+}
+
+/// `[jobs]` - job-queue housekeeping (`jobs.*`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../ui/src/bindings/")]
+#[serde(default)]
+pub struct JobsAdvanced {
+    /// `jobs.done_retention_days` - the hourly sweep deletes `done` jobs last updated longer
+    /// ago than this (`graph_extract` rows exempt, `03 §5`), clamp 1..=365.
+    pub done_retention_days: u32,
+}
+
+impl Default for JobsAdvanced {
+    fn default() -> Self {
+        Self {
+            done_retention_days: 7,
         }
     }
 }
@@ -340,6 +371,30 @@ impl Default for SidecarAdvanced {
             ngl: 99,
             recycle_enabled: true,
             recycle_rss_mb: 0,
+        }
+    }
+}
+
+/// `[storage]` - disk bounds for the frames folder and the data volume (`storage.*`, A166).
+/// The `UI` keys `storage.max_width` / `storage.retention_days` stay in [`crate::Settings`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../ui/src/bindings/")]
+#[serde(default)]
+pub struct StorageAdvanced {
+    /// `storage.max_frames_gb` - frames-folder cap in GiB; over it the hourly sweep degrades
+    /// the oldest screenshots to text until usage is at most 90 % of the cap. `0` = no cap.
+    /// Clamp 0..=10000.
+    pub max_frames_gb: u32,
+    /// `storage.min_free_gb` - below this much free space (GiB) on the data volume capture
+    /// stores nothing until free space is back at the threshold + 1 GiB. Clamp 1..=1000.
+    pub min_free_gb: u32,
+}
+
+impl Default for StorageAdvanced {
+    fn default() -> Self {
+        Self {
+            max_frames_gb: 100,
+            min_free_gb: 5,
         }
     }
 }

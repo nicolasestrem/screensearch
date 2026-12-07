@@ -60,6 +60,24 @@ pub trait OcrProvider: Send + Sync {
     fn on_capture_stopped(&self) {}
 }
 
+/// Typed marker an [`OcrProvider`] returns (inside the `anyhow::Error`) when recognition
+/// exceeded `capture.ocr_timeout_ms` (`03 §8`, A166). The kernel finds it with
+/// `downcast_ref::<OcrTimedOut>()` to count the frame as `ocr_timeout` instead of a generic
+/// processing error; no string matching. Carries no frame content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OcrTimedOut {
+    /// The timeout that elapsed, in milliseconds.
+    pub timeout_ms: u64,
+}
+
+impl std::fmt::Display for OcrTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "OCR did not answer within {} ms", self.timeout_ms)
+    }
+}
+
+impl std::error::Error for OcrTimedOut {}
+
 /// Dense embeddings (fastembed impl in `embeddings`, `03 §3`).
 #[async_trait]
 pub trait EmbeddingProvider: Send + Sync {
@@ -413,6 +431,28 @@ pub trait Store: Send + Sync {
         _ctx: TextFilterContext,
     ) -> Result<()> {
         self.insert_ocr(frame_id, ocr).await
+    }
+    /// Capture's write (`03 §4` Connections, A166): the frame row, its filtered OCR text and,
+    /// when `embed_job` is given, that job with `frame_id` set to the new frame, committed
+    /// in **one** writer transaction by production stores, so a failure leaves nothing
+    /// behind. The default runs the three calls in sequence (not atomic) for fakes.
+    async fn insert_captured_frame(
+        &self,
+        f: NewFrame,
+        ocr: OcrResult,
+        ctx: TextFilterContext,
+        embed_job: Option<NewJob>,
+    ) -> Result<i64> {
+        let id = self.insert_frame(f).await?;
+        self.insert_ocr_filtered(id, ocr, ctx).await?;
+        if let Some(job) = embed_job {
+            self.enqueue_job(NewJob {
+                frame_id: Some(id),
+                ..job
+            })
+            .await?;
+        }
+        Ok(id)
     }
     async fn insert_vision(&self, frame_id: i64, v: VisionAnalysis) -> Result<()>;
 

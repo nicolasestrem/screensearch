@@ -210,6 +210,10 @@ file is confirmed to open — a clean start instead of a rebuild is the maintain
 never automatic (0.4.5 D3). The shipped app never migrates history; the 0.2.x–0.4.2 forward-only
 chain is history, not the rule (0.4.5 D2).
 
+**Connections.** One writer connection behind the store mutex and one reader connection (`PRAGMA query_only=ON`, same pragmas, sqlite-vec registered) behind its own mutex. Read-only Store methods (search, history/report pages, coverage, stats, health snapshot) use the reader; writes and read-your-write reads use the writer. No read transaction is held across an await. The capture path's frame insert, OCR insert and `embed_text` enqueue commit in one writer transaction.
+
+**Bounded background writes.** A writer transaction opened by background work (graph extraction, backfill, clustering and normalization; the insight pass; session vectors; retention and done-job pruning) commits in chunks whose hold time stays within `BACKGROUND_WRITE_HOLD_MS = 250` (a named store constant), releasing the writer between chunks. A plan that must appear atomically to readers (a thread plan) is staged and switched in one short final transaction. Capture's transaction is never chunked.
+
 ```sql
 -- frames: one row per stored (changed) capture
 CREATE TABLE frames (
@@ -218,7 +222,7 @@ CREATE TABLE frames (
   monitor_index INTEGER NOT NULL,
   width         INTEGER NOT NULL,
   height        INTEGER NOT NULL,
-  image_path    TEXT    NOT NULL,          -- relative path to JPEG on disk
+  image_path    TEXT    NOT NULL,          -- relative path to the lossless WebP on disk
   content_hash  TEXT    NOT NULL,
   app_hint      TEXT, window_title TEXT, browser_url TEXT,  -- context (nullable)
   activity_type TEXT,                       -- filled by vision (nullable)
@@ -599,6 +603,14 @@ by the baseline rule (0.4.5 D2): v14 is created whole, and this step survives on
 - **Retry/backoff:** on failure `attempts++`; if `attempts < max_attempts` set
   `not_before = now + backoff(attempts)`, else `state='dead'` (dead-letter; surfaced in
   diagnostics, never silently dropped).
+- **Done-job pruning.** The hourly sweep deletes `state='done'` jobs with `updated_at` older than
+  `jobs.done_retention_days`, ≤ 5000 rows per transaction, pausing between transactions so a
+  capture write is never queued behind the whole backlog. Never `pending|running|failed|dead`.
+  Exempt **every** `graph_extract` row (the `§7h.6` checkpoint: the backfill cursor is
+  `MAX(frame_id)` over those rows and the cluster marker compares their `done` count) until that
+  cursor and that count move to dedicated internal KV rows; until then those rows stay unbounded,
+  about one per captured frame (reliability arc 2, recorded in `06`/`07`). `JobStats.done` then
+  means "done within retention, plus every done `graph_extract` row".
 - **Resource control:** worker concurrency, enabled job kinds, and the vision trigger mode are all
   settings (§8). Embedding workers may run on a background trigger; vision workers honor the
   on-demand/timer/idle mode strictly.
@@ -607,8 +619,7 @@ by the baseline rule (0.4.5 D2): v14 is created whole, and this step survives on
   claim-kind gate drops `vision_tag` from the claimable set (heavy enrichment
   pauses; 0.3.0 PR4 removed `embed_image`); at level 2 (Sustained) an in-flight gate additionally floors concurrent `embed_text` to
   `throttle.embed_text_floor` (≥1), **and the resident inference model is released** (see below).
-  **Capture / OCR / storage never throttle** — they are
-  structurally outside the worker pool. Pressure is read through a `PressureProbe` seam injected by
+  **Capture / OCR / storage never throttle.** Capture, OCR and storage are outside the worker pool and never wait on a background **job**; their writes wait at most one bounded background write transaction (`BACKGROUND_WRITE_HOLD_MS`, `§4`). Pressure is read through a `PressureProbe` seam injected by
   the composition root (the kernel forbids `unsafe`, mirroring the `IdleSource` / `BackfillControl`
   seam); the Windows-native impl lives in the `sysmon` crate (CPU via `GetSystemTimes`, GPU via PDH
   `\GPU Engine(*)\Utilization Percentage` English counters, summed across engines — vendor-neutral;
@@ -1741,7 +1752,7 @@ insight kinds (`thread_activity`, `open_loop`, `recurrence`, `resumption`) are m
 Four job kinds — `graph_extract` (heuristic extraction + linking), `graph_normalize` (the LLM alias
 pass), `graph_cluster` (threads + overrides), `graph_backfill` (the resumable historical pass) — all
 **on demand or on idle**, all under the existing scheduler and pressure throttle (`§5`). **None runs
-on the capture hot path:** capture, OCR and storage never wait on a graph job, and a throttled graph
+on the capture hot path:** capture, OCR and storage are outside the worker pool and never wait on a background **job**; their writes wait at most one bounded background write transaction (`BACKGROUND_WRITE_HOLD_MS`, `§4`). A throttled graph
 job degrades to "the graph is behind", never to a capture stall. Failure logs and degrades; it never
 blocks capture, search or Ask. The job-kind registry gains these four values in **one** edit (P5
 owns it; P6's `session_embed` and P8's `insight_generate` are added beside them, and the 2026-12
@@ -1883,7 +1894,7 @@ Own-window gate: skip only monitors the ScreenSearch window rect intersects; fra
 
 ## 8. Configuration / settings (keys in `settings`)
 
-Every key below lives in the `settings` KV table; 52 of the 53 `file-only` rows are additionally
+Every key below lives in the `settings` KV table; 56 of the 57 `file-only` rows are additionally
 read from `advanced.toml` (app data dir, next to `screensearch.db`) at startup — one `[section]` per
 key prefix (`[capture]`, `[sidecar]`, …) with the suffix as the field name. `app.tray_toast_done` is
 the exception — a settings-KV marker (Where `—`), not an `advanced.toml` key. Thresholds are settings, never hardcoded (`§3b`/`§5`, `04 §4`).
@@ -1927,6 +1938,7 @@ Obsidian folder settings (`memory.*`, owned by those sections and not counted in
 | `capture.event_typing_pause_ms` | `—` | deleted | — | Removed 0.3.0 PR2 with the typing-pause trigger. |
 | `capture.interval_ms` | `3000` | UI | Capture | Timer capture cadence. |
 | `capture.monitors` | `[]` = all | UI | Capture | Monitor selection; empty means every monitor. |
+| `capture.ocr_timeout_ms` | `15000` | file-only | advanced.toml | Clamp 1000..=120000. On timeout: drop the frame (skip `ocr_timeout`), `warn`, and respawn the WinRT OCR STA worker if it is still unanswered. The timeout bounds the OCR leg, also inside the UIA-first composite; the capture loop's own backstop is this plus the UIA hard timeout (2 × `capture.uia_latency_budget_ms`) plus `OCR_BACKSTOP_MARGIN_MS` (1000), so it fires only for a provider that ignores its timeout. |
 | `capture.stall_rebuild_secs` | `300` | file-only | advanced.toml | Clamp 60..=3600; `0` disables stall rebuild (triggers 1–3 stay). |
 | `capture.uia_latency_budget_ms` | `150` | file-only | advanced.toml | Clamp 20..=2000; soft per-walk budget; the 2× hard timeout bounds the capture loop's wait; the target app's UI thread is bounded only by per-call COM timeouts and in-walk checkpoints. |
 | `capture.uia_max_nodes` | `4000` | file-only | advanced.toml | Clamp 100..=20000; hard cap on nodes visited per walk, replacing the former hardcoded constant. |
@@ -1945,6 +1957,7 @@ Obsidian folder settings (`memory.*`, owned by those sections and not counted in
 | `enrich.vision_timer_enabled` | `false` | UI | Intelligence | Timer-driven vision enrichment. |
 | `enrich.vision_timer_interval_ms` | `3600000` | UI | Intelligence | Timer enrichment cadence (one hour). |
 | `enrich.worker_concurrency` | `2` | file-only | advanced.toml | Enrichment worker count. |
+| `jobs.done_retention_days` | `7` | file-only | advanced.toml | Clamp 1..=365; the hourly sweep deletes `done` jobs last updated longer ago than this (Done-job pruning, `§5`). |
 | `marks.hotkey` | `Ctrl+Alt+M` | UI | General | Mark-this-moment; same loud registration-failure handling as `overlay.hotkey` (D6 of 0.3.2). An unchanged chord is never re-registered by a settings save, and a retry after a failed registration is silent while the chord is unchanged (`07` QA2 D3). |
 | `models.answer_tier` | `default` | UI | Models | Each ∈ {`default`,`quality`}; 0.3.0 retired `beta` — a persisted `beta` selection maps to `quality` on load, logged once plus the mapping persisted, and any Beta GGUF already on disk is left alone with no cleanup logic (D3/D4 of 0.3.0). |
 | `models.vision_tier` | `default` | UI | Models | Each ∈ {`default`,`quality`}. |
@@ -1971,8 +1984,10 @@ Obsidian folder settings (`memory.*`, owned by those sections and not counted in
 | `sidecar.recycle_enabled` | `true` | file-only | advanced.toml | Recycle the sidecar process when committed host RAM crosses the ceiling; mitigates the upstream llama.cpp multimodal memory leak (`07` #72). |
 | `sidecar.recycle_rss_mb` | `0` = auto | file-only | advanced.toml | Auto → ceiling derived from total installed RAM, else clamp 8192..=131072 — the committed-RAM ceiling in MiB at which the sidecar is recycled. The 8 GiB floor matches the auto-ceiling minimum so an explicit value clears the vision model's ~6.8 GB warmup baseline and cannot trigger a recycle loop; 0 is recommended for most users. Resolved once at supervisor construction like `sidecar.idle_ttl_secs`, so changes apply on app restart. |
 | `storage.jpeg_quality` | `—` | deleted | — | Retired 0.3.2 PR5, provably inert since the lossless-WebP storage path (its own UI hint said it "has no effect today"); no live consumer. |
+| `storage.max_frames_gb` | `100` | file-only | advanced.toml | Clamp 0..=10000, `0` = no cap. The hourly sweep measures the frames directory once and degrades the oldest screenshots (retention path) until usage is ≤ 90 % of the cap. GiB units. That measurement is what `/v1/health` serves as `disk.frames_bytes` (`§7f.6`); `0` disables the degrading, not the measurement. |
 | `storage.max_width` | `1280` | UI | Data | Stored frame width cap; OCR runs on the full-res frame before this resize. |
-| `storage.retention_days` | `0` = keep | UI | Data | `0` keeps everything; any other value prunes older frames. |
+| `storage.min_free_gb` | `5` | file-only | advanced.toml | Clamp 1..=1000. Checked at every heartbeat. Below it, capture stores nothing (skip `low_disk`), `readiness.capture = error` "low disk space", one toast; the sweep degrades the oldest screenshots first. Resumes automatically at the threshold + 1 GiB. The heartbeat reads free space before its store read, so a wedged store cannot keep capture writing; an unmeasurable reading holds the current state. |
+| `storage.retention_days` | `30` | UI | Data | Days before a screenshot is deleted and its frame degrades to text (row, raw/content text, line spans, embeddings kept; `image_purged=1`); `0` keeps screenshots. Retention never deletes rows. |
 | `text.chrome_protect_min_chars` | `48` | file-only | advanced.toml | Lines longer than this are never suppressed for repeating. |
 | `text.chrome_region_buckets` | `8` | file-only | advanced.toml | Grid resolution for `region_bucket`. |
 | `text.chrome_suppress_min_seen` | `12` | file-only | advanced.toml | Appearances before a signature is marked chrome. |

@@ -345,7 +345,7 @@ impl SqliteStore {
         &self,
         request: ReportPageRequest,
     ) -> Result<StoredReportPage, HistoryReadError> {
-        self.with_conn(move |conn| Ok(report_page(conn, request)))
+        self.with_reader(move |conn| Ok(report_page(conn, request)))
             .await
             .map_err(HistoryReadError::Storage)?
     }
@@ -356,7 +356,7 @@ impl SqliteStore {
         run_id: &str,
     ) -> Result<Option<ReportDetail>, HistoryReadError> {
         let run_id = run_id.to_owned();
-        self.with_conn(move |conn| Ok(report_detail(conn, &run_id)))
+        self.with_reader(move |conn| Ok(report_detail(conn, &run_id)))
             .await
             .map_err(HistoryReadError::Storage)?
     }

@@ -1103,6 +1103,90 @@ run_deadline_secs = 900
 }
 
 #[test]
+fn advanced_ocr_timeout_parses_clamps_and_bounds_the_capture_loop() {
+    // `03 §8` A166 row: `capture.ocr_timeout_ms` 15000, clamp 1000..=120000.
+    assert_eq!(AdvancedConfig::default().capture.ocr_timeout_ms, 15_000);
+    let dir = tempfile::tempdir().unwrap();
+    write_advanced(dir.path(), "[capture]\nocr_timeout_ms = 4000\n");
+    let loaded = kernel::settings::load_advanced_config_with_provenance(dir.path());
+    assert_eq!(loaded.config.capture.ocr_timeout_ms, 4_000);
+    assert_eq!(loaded.from_file, ["capture.ocr_timeout_ms"]);
+    for (raw, clamped) in [(1, 1_000), (999_999, 120_000)] {
+        let dir = tempfile::tempdir().unwrap();
+        write_advanced(dir.path(), &format!("[capture]\nocr_timeout_ms = {raw}\n"));
+        assert_eq!(
+            load_advanced_config(dir.path()).capture.ocr_timeout_ms,
+            clamped
+        );
+    }
+    // The loop's backstop is strictly longer than the OCR leg plus the UIA hard timeout at
+    // every clamp extreme, so the provider's own timeout (and respawn) always fires first.
+    for (ocr, uia) in [(1_000, 2_000), (120_000, 20), (15_000, 150)] {
+        let capture = traits::CaptureAdvanced {
+            ocr_timeout_ms: ocr,
+            uia_latency_budget_ms: uia,
+            ..Default::default()
+        };
+        let bound = u128::from(ocr) + 2 * u128::from(uia);
+        assert!(kernel::ocr_backstop(&capture).as_millis() > bound);
+    }
+}
+
+#[test]
+fn advanced_storage_bound_sections_parse_and_clamp() {
+    // `03 §8` A166 rows. A section missing from the loader's registry would be dropped as
+    // unknown and rewritten away, so `from_file` proves the section is read.
+    assert_eq!(AdvancedConfig::default().jobs.done_retention_days, 7);
+    let dir = tempfile::tempdir().unwrap();
+    write_advanced(dir.path(), "[jobs]\ndone_retention_days = 30\n");
+    let loaded = kernel::settings::load_advanced_config_with_provenance(dir.path());
+    assert_eq!(loaded.config.jobs.done_retention_days, 30);
+    assert_eq!(loaded.from_file, ["jobs.done_retention_days"]);
+    assert!(std::fs::read_to_string(dir.path().join("advanced.toml"))
+        .unwrap()
+        .contains("done_retention_days = 30"));
+    for (raw, clamped) in [(0, 1), (100_000, 365)] {
+        let dir = tempfile::tempdir().unwrap();
+        write_advanced(
+            dir.path(),
+            &format!("[jobs]\ndone_retention_days = {raw}\n"),
+        );
+        assert_eq!(
+            load_advanced_config(dir.path()).jobs.done_retention_days,
+            clamped
+        );
+    }
+
+    // `storage.max_frames_gb` 100 (0..=10000, 0 = no cap), `storage.min_free_gb` 5 (1..=1000).
+    let defaults = AdvancedConfig::default();
+    assert_eq!(defaults.storage.max_frames_gb, 100);
+    assert_eq!(defaults.storage.min_free_gb, 5);
+    let dir = tempfile::tempdir().unwrap();
+    write_advanced(
+        dir.path(),
+        "[storage]\nmax_frames_gb = 0\nmin_free_gb = 20\n",
+    );
+    let loaded = kernel::settings::load_advanced_config_with_provenance(dir.path());
+    assert_eq!(
+        loaded.config.storage.max_frames_gb, 0,
+        "0 = no cap is legal"
+    );
+    assert_eq!(loaded.config.storage.min_free_gb, 20);
+    assert_eq!(
+        loaded.from_file,
+        ["storage.max_frames_gb", "storage.min_free_gb"]
+    );
+    let dir = tempfile::tempdir().unwrap();
+    write_advanced(
+        dir.path(),
+        "[storage]\nmax_frames_gb = 99999\nmin_free_gb = 0\n",
+    );
+    let clamped = load_advanced_config(dir.path());
+    assert_eq!(clamped.storage.max_frames_gb, 10_000);
+    assert_eq!(clamped.storage.min_free_gb, 1);
+}
+
+#[test]
 fn advanced_reports_which_keys_came_from_the_file_not_the_defaults() {
     let dir = tempfile::tempdir().unwrap();
     write_advanced(
