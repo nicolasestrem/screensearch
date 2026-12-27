@@ -41,4 +41,4 @@ Rows #154–#168 ship in v0.4.7 (archived with their A-blocks) and row #170 in v
 
 | # | Priority | Issue | Source | Fix | Status |
 |---|---|---|---|---|---|
-| 172 | P1 | The desktop updater resolves `zip` 4.6.1. | Dependabot #45–47, `03` §11b | Upgrade `tauri-plugin-updater` to 2.14.1 and keep the resolver on the Tauri 2.12 series. The updater and inference share `zip` 9.9.0. | Candidate fix. Locked Cargo resolution verified. Windows validation pending. |
+| 172 | P1 | The desktop updater resolves `zip` 4.6.1. | Dependabot #45–47, `03` §11b | Upgrade `tauri-plugin-updater` to 2.14.1 and keep the resolver on the Tauri 2.12 series. The updater and inference share `zip` 9.9.0. | Candidate fix. Locked Cargo resolution verified. Windows CI build and test passed on `3d10b14` (Actions run 52147796730). A signed old-to-new update installation has not been observed (`07`). |

@@ -498,6 +498,7 @@ These readings are implemented and await a yes/no; each is named in the PR descr
 
 ### Updater dependency verification (`06` #172)
 
-The maintainer must verify the Windows CI and observe a signed update installation
-before shipping the updater dependency change. The Linux runner verified Cargo
-resolution only.
+The maintainer must observe a signed old-to-new update installation on Windows before
+shipping the updater dependency change; none has been observed. Windows CI build and
+test passed on `3d10b14` (Actions run 52147796730), which does not exercise an update
+installation.
