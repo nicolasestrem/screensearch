@@ -8,6 +8,11 @@ those archives are frozen and this live file carries only the current arc.
 
 ## Current arc
 
+### 2026-12-27 - CSS selector parser security update
+
+Raised the UI override floor for `postcss-selector-parser` to 7.1.8 and
+locked 7.2.1 for Dependabot #63.
+
 ### 2026-12-07 - v0.4.8 release preparation
 
 Version 0.4.7 -> 0.4.8 across all declaration sites, release notes `docs/release-notes/v0.4.8.md`,
