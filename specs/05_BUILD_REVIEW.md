@@ -110,3 +110,46 @@ test results summed: passed=1919 failed=0 ignored=18
 - Same stress with the fix: `stress with fix: 60 runs, 0 failed`; last run `test result: ok. 307
   passed; 0 failed`. `cargo fmt --all -- --check` -> `FMT_OK`; `cargo clippy --locked -p kernel
   --all-targets -- -D warnings` -> `Finished`.
+
+### 2026-12-27 - Updater archive dependency (`06` #172)
+
+The updater now resolves one archive crate with inference. A locked offline Cargo
+resolution and a check of the updater's lockfile entry produced:
+
+```text
+Locked packages:
+tauri 2.12.7
+tauri-plugin-updater 2.14.1
+zip 9.9.0
+Updater resolves only the patched archive crate.
+```
+
+Windows build and updater installation behavior require native verification.
+
+Review follow-up (PR #196), run on Linux at `8297d81`. `cargo tree --locked -i zip
+--target x86_64-pc-windows-msvc` (checkout paths shortened):
+
+```text
+zip v9.9.0
+├── inference v0.4.8 (crates/inference)
+│   ├── evalfixture v0.4.8 (crates/evalfixture)
+│   └── screensearch v0.4.8 (src-tauri)
+└── tauri-plugin-updater v2.14.1
+    └── screensearch v0.4.8 (src-tauri)
+```
+
+Lockfile scope: a script compared `Cargo.lock` with `main` `51d5cc7` and walked the
+dependencies of `tauri`, `tauri-build` and `tauri-plugin-updater`:
+
+```text
+new/changed versions: 65 outside tauri/updater closure: []
+```
+
+The churn is not a blanket update. The updater 2.14.1 manifest requires `tauri` 2.12,
+`minisign-verify` 0.3, `base64` 0.23 and, on Windows, `zip` 9. Resolving the same manifest
+edit from `main`'s lockfile without holding Tauri back selects `tauri` 2.13.1 and changes
+more crates, so this lockfile is the narrower one.
+
+The signature check (`minisign-verify` 0.2.5 -> 0.3.2) and the archive reader (`zip` 4.6.1
+-> 9.9.0) both change on the update path. A signed old-to-new installation on Windows has
+not been observed (`07`, updater dependency verification).

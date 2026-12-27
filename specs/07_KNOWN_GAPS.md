@@ -495,3 +495,10 @@ These readings are implemented and await a yes/no; each is named in the PR descr
 - A164: a terminal title with no ` - ` is read whole as the directory.
 - A163/A164: a rename that named a clusterer thread replaced by the re-plan is lost.
 - A165: decay is measured from the opening time, so a level-6 opening saturates at 6.
+
+### Updater dependency verification (`06` #172)
+
+The maintainer must observe a signed old-to-new update installation on Windows before
+shipping the updater dependency change; none has been observed. Windows CI build and
+test passed on `3d10b14` (Actions run 52147796730), which does not exercise an update
+installation.

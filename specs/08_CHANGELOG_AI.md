@@ -26,3 +26,8 @@ archived to `specs/archive/*.v0.4.8.md`. Ordered gate ALL STEPS PASSED, 1919 pas
 keeps a second live `tracing::Dispatch`, so `tracing-core`'s single-dispatcher path can no longer
 cache the completion line's callsite as disabled. Test-only; stress 60/60 green at 32 threads
 (2/30 failed before). Branch `fix/kernel-tracing-capture-flake`.
+
+### 2026-12-27 - Archive dependency security update (`06` #172)
+
+Raised the updater dependency floor to 2.14.1. This removes its separate `zip`
+4.6.1 copy and resolves the patched 9.9.0 release already used by inference.
