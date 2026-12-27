@@ -495,3 +495,9 @@ These readings are implemented and await a yes/no; each is named in the PR descr
 - A164: a terminal title with no ` - ` is read whole as the directory.
 - A163/A164: a rename that named a clusterer thread replaced by the re-plan is lost.
 - A165: decay is measured from the opening time, so a level-6 opening saturates at 6.
+
+### Updater dependency verification (`06` #172)
+
+The maintainer must verify the Windows CI and observe a signed update installation
+before shipping the updater dependency change. The Linux runner verified Cargo
+resolution only.

@@ -39,7 +39,7 @@ tauri-plugin-opener = "2"
 # GitHub Releases; the public key + endpoint live in `tauri.conf.json` (`plugins.updater`).
 # Driven entirely from Rust (`src/update.rs`) via our own typed commands, so the UI needs
 # no `updater:*` capability and no `@tauri-apps/plugin-updater` package (typed IPC only, D1).
-tauri-plugin-updater = "2"
+tauri-plugin-updater = "2.14.1"
 # Launch-at-login for the "Run at startup" setting (0.3.2 PR3, #56; `03 §7d`, default OFF).
 # Rust-driven (registered/queried from `src/lib.rs`), so no JS capability is required.
 tauri-plugin-autostart = "2"

@@ -71,3 +71,18 @@ test results summed: passed=1919 failed=0 ignored=18
 - Same stress with the fix: `stress with fix: 60 runs, 0 failed`; last run `test result: ok. 307
   passed; 0 failed`. `cargo fmt --all -- --check` -> `FMT_OK`; `cargo clippy --locked -p kernel
   --all-targets -- -D warnings` -> `Finished`.
+
+### 2026-12-27 - Updater archive dependency (`06` #172)
+
+The updater now resolves one archive crate with inference. A locked offline Cargo
+resolution and a check of the updater's lockfile entry produced:
+
+```text
+Locked packages:
+tauri 2.12.7
+tauri-plugin-updater 2.14.1
+zip 9.9.0
+Updater resolves only the patched archive crate.
+```
+
+Windows build and updater installation behavior require native verification.
