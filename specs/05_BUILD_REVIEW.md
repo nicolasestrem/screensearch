@@ -20,6 +20,33 @@ successfully, and the UI suite and production build reported:
 ✓ built in 5.18s
 ```
 
+Review follow-up (PR #197), re-run on Linux with Node 22.24.0 at `fcf35ab`. `npm ci`,
+`npm run lint`, `npm test` and `npm run build`, excerpts with each exit code echoed:
+
+```text
+added 346 packages, and audited 347 packages in 4s
+1 moderate severity vulnerability
+ci exit 0
+
+> screensearch-ui@0.4.8 lint
+> eslint .
+
+lint exit 0
+
+# tests 174
+# pass 174
+# fail 0
+test exit 0
+
+✓ built in 3.30s
+build exit 0
+```
+
+GHSA-67xj-gfww-g738 (Dependabot #63) lists `>= 7.0.0, < 7.1.8` as vulnerable and 7.1.8 as
+the first patched version, which matches the override floor. `npm audit` no longer reports
+`postcss-selector-parser`. The remaining finding is `semver` 6.0.0 - 6.3.1
+(GHSA-rfgr-cjwv-66j6); `main` has it too, and this change does not address it.
+
 ### 2026-12-07 - v0.4.8 release preparation (maintainer request)
 
 The maintainer merged PR #192 (`262a8bf`) and asked for a tag and a release, with the updater and

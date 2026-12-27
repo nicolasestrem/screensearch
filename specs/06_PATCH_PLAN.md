@@ -9,10 +9,12 @@ texts A157–A166 are archived at `specs/archive/06_PATCH_PLAN.v0.4.7.md`; the v
 from earlier arcs` was re-checked against the v0.4.5 tree (`9c45ae8`, #172) on 2026-11-09. New rows
 start below.
 
-## Still open from earlier arcs
+## 2026-12-27 CSS selector parser update
 
 The CSS selector parser update targets Dependabot #63. The candidate selects
 7.2.1 and passes the UI lint, test, and production build gates.
+
+## Still open from earlier arcs
 
 | # | Priority | Issue | Source (spec §, file:line) | Fix | Status |
 |---|---|---|---|---|---|
