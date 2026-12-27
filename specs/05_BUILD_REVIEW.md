@@ -8,6 +8,18 @@ stabilisation, the memory-pressure relief, `evalfixture` and the 2026-12 reliabi
 
 ## Current arc
 
+### 2026-12-27 - CSS selector parser security update
+
+The UI lockfile resolves `postcss-selector-parser` 7.2.1. ESLint exited
+successfully, and the UI suite and production build reported:
+
+```text
+ℹ tests 174
+ℹ pass 174
+ℹ fail 0
+✓ built in 5.18s
+```
+
 ### 2026-12-07 - v0.4.8 release preparation (maintainer request)
 
 The maintainer merged PR #192 (`262a8bf`) and asked for a tag and a release, with the updater and
