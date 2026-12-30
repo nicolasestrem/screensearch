@@ -99,9 +99,38 @@ pub(crate) struct CitedLine {
 pub(crate) struct WindowNotes {
     pub lines: Vec<CitedLine>,
     pub items: Vec<Item>,
-    /// Items whose frame or quote did not hold. Uncited note lines are not counted: they are
-    /// working material and were never part of a report.
+    /// Items whose frame or quote did not hold.
     pub removed: u32,
+    /// Activity lines that cite no frame of their pass. They only matter when a window has no
+    /// other line.
+    pub uncited: u32,
+}
+
+/// `keep` of `list`, evenly spread and in order.
+pub(crate) fn spread<T>(list: Vec<T>, keep: usize) -> Vec<T> {
+    let total = list.len();
+    if total <= keep {
+        return list;
+    }
+    let wanted: HashSet<usize> = (0..keep).map(|index| index * total / keep).collect();
+    list.into_iter()
+        .enumerate()
+        .filter(|(index, _)| wanted.contains(index))
+        .map(|(_, entry)| entry)
+        .collect()
+}
+
+/// The text behind a list marker (`-`, `*`, `•`, `1.`, `1)`), or `None` for any other line.
+fn bullet_text(line: &str) -> Option<&str> {
+    let line = line.trim_start();
+    if let Some(text) = ["- ", "* ", "• "].iter().find_map(|m| line.strip_prefix(m)) {
+        return Some(text);
+    }
+    let rest = line.trim_start_matches(|c: char| c.is_ascii_digit());
+    if rest.len() == line.len() {
+        return None;
+    }
+    rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") "))
 }
 
 /// Text reduced to what survives re-typing and line wrapping: letters and digits, lower case.
@@ -248,7 +277,8 @@ fn split_quote(text: &str) -> Option<(&str, &str)> {
 pub(crate) fn parse_notes(reply: &str, batch: &[i64], shown: &ShownFrames) -> WindowNotes {
     let mut notes = WindowNotes::default();
     for raw in reply.lines().filter(|line| !line.trim().is_empty()) {
-        let (ids, text) = split_citations(raw);
+        let bullet = bullet_text(raw);
+        let (ids, text) = split_citations(bullet.unwrap_or(raw));
         let ids: Vec<i64> = ids.into_iter().filter(|id| batch.contains(id)).collect();
         let text = clean_line(&text);
         if let Some((kind, body)) = item_kind(&text) {
@@ -261,6 +291,8 @@ pub(crate) fn parse_notes(reply: &str, batch: &[i64], shown: &ShownFrames) -> Wi
                 frame_ids: ids,
                 text,
             });
+        } else if bullet.is_some() && ids.is_empty() {
+            notes.uncited += 1;
         }
     }
     notes
@@ -310,14 +342,10 @@ pub(crate) fn parse_activity(reply: &str, shown: &ShownFrames) -> (Vec<CitedLine
     let mut lines = Vec::new();
     let mut removed = 0;
     for raw in reply.lines() {
-        let trimmed = raw.trim_start();
-        let bullet = ["- ", "* ", "• "]
-            .iter()
-            .any(|mark| trimmed.starts_with(mark));
-        if !bullet {
+        let Some(bullet) = bullet_text(raw) else {
             continue;
-        }
-        let (ids, text) = split_citations(trimmed);
+        };
+        let (ids, text) = split_citations(bullet);
         let frame_ids: Vec<i64> = ids
             .into_iter()
             .filter(|id| shown.contains_key(id))
@@ -363,7 +391,7 @@ pub(crate) fn select_items(items: Vec<Item>, reply: Option<&str>) -> Vec<Item> {
             let number: usize = line[..end].parse().ok()?;
             let word = line[end..].trim_start_matches(|c: char| !c.is_ascii_alphabetic());
             let word = word.split(|c: char| !c.is_ascii_alphabetic()).next()?;
-            let verdict = match word {
+            let verdict = match word.to_ascii_uppercase().as_str() {
                 "DECISION" => Some(ItemKind::Decision),
                 "QUESTION" => Some(ItemKind::Question),
                 "TODO" => Some(ItemKind::Todo),
@@ -387,9 +415,15 @@ pub(crate) fn select_items(items: Vec<Item>, reply: Option<&str>) -> Vec<Item> {
             })
             .collect()
     };
-    kept.sort_by_key(|item| item.kind);
-    kept.truncate(ITEMS_CAP);
-    kept
+    // A full list takes the kinds in order; the kind that no longer fits is thinned evenly, so
+    // a long window does not list its first days only.
+    let mut list: Vec<Item> = Vec::new();
+    for kind in [ItemKind::Decision, ItemKind::Question, ItemKind::Todo] {
+        let (of_kind, rest) = kept.into_iter().partition(|item: &Item| item.kind == kind);
+        list.extend(spread(of_kind, ITEMS_CAP - list.len()));
+        kept = rest;
+    }
+    list
 }
 
 /// The references of a line: its frames, then the sources those frames belong to.
@@ -699,5 +733,39 @@ mod tests {
         assert!(body.starts_with("## Activity\n\nThe model wrote no activity"));
         assert!(body.contains("None found in the captured text."));
         assert!(body.ends_with("1 line was removed because its source could not be checked."));
+    }
+
+    #[test]
+    fn numbered_bullets_and_verdicts_in_any_case_are_read() {
+        let shown = shown(&[(2, 0, "alpha")]);
+        let (lines, removed) =
+            parse_activity("1. built it [frame 2]\n2) no source\n3 plain", &shown);
+        assert_eq!(lines, vec![cited(&[2], "built it")]);
+        assert_eq!(removed, 1);
+
+        let items = ["a", "b"].map(|text| Item {
+            kind: ItemKind::Decision,
+            frame_id: 2,
+            text: text.into(),
+            quote: text.into(),
+        });
+        let kept = select_items(items.to_vec(), Some("1 Todo\n2 decision"));
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].text, "b");
+    }
+
+    #[test]
+    fn a_full_list_covers_the_whole_window() {
+        let items: Vec<Item> = (0..30)
+            .map(|id| Item {
+                kind: ItemKind::Todo,
+                frame_id: id,
+                text: "do it".into(),
+                quote: format!("quote {id}"),
+            })
+            .collect();
+        let kept = select_items(items, None);
+        assert_eq!(kept.len(), ITEMS_CAP);
+        assert!(kept.last().unwrap().frame_id >= 25);
     }
 }

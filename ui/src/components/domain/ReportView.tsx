@@ -146,7 +146,7 @@ export function ReportView({
           role="status"
           className="min-w-0 border-l-2 border-status-warn-border bg-status-warn-bg px-3 py-2 text-t-sm text-status-warn-fg"
         >
-          This report does not point to any capture, so nothing in it could be checked.
+          The written part does not point to any capture, so it could not be checked.
         </p>
       )}
 

@@ -37,7 +37,7 @@
 //! citations, the saved-report shape and the markdown/frontmatter stay untouched: every
 //! insight line names the frame/session ids the model may cite.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{anyhow, Result};
@@ -50,7 +50,7 @@ use traits::{
 };
 
 use crate::report_facts::{computed_section, local_clock, window_groups, FactsConfig, WindowGroup};
-use crate::report_notes::{cites_any, normalize, ShownFrame, ShownFrames};
+use crate::report_notes::{cites_any, normalize, spread, ShownFrame, ShownFrames};
 
 mod cited;
 
@@ -578,11 +578,12 @@ pub async fn generate_weekly_synthesis(
     }
     // Recorded evidence that is gone (retention) or carries no text is lost retained evidence,
     // not sampling.
-    let readable = rows
+    let readable: HashSet<i64> = rows
         .iter()
         .filter(|row| row.text_len > 0 && sources.contains_key(&row.frame_id))
-        .count();
-    let evidence_unreadable = readable < sources.len();
+        .map(|row| row.frame_id)
+        .collect();
+    let evidence_unreadable = readable.len() < sources.len();
 
     // A day's windows and their time come from all its captures; what the model may read is
     // the evidence its dailies recorded.
@@ -606,9 +607,12 @@ pub async fn generate_weekly_synthesis(
         if groups.is_empty() {
             for run in runs {
                 saved_dates.insert(date);
-                ready_frame_ids.extend(run.result.iter().flat_map(|result| &result.frame_ids));
+                let recorded = run.result.iter().flat_map(|result| &result.frame_ids);
+                let stored = recorded.clone().count() > 0
+                    && recorded.clone().all(|id| readable.contains(id));
+                ready_frame_ids.extend(recorded);
                 ready_bullets.extend(
-                    saved_day_bullets(run, date)
+                    saved_day_bullets(run, date, stored)
                         .into_iter()
                         .map(|bullet| (*day_start, bullet)),
                 );
@@ -664,10 +668,11 @@ pub async fn generate_weekly_synthesis(
 /// Saved activity lines a day keeps when its captures are gone.
 const SAVED_DAY_BULLETS: usize = 8;
 
-/// The activity of a saved daily whose evidence can no longer be read, as weekly bullets that
-/// cite its run. A report saved before the headings were fixed names its activity section
+/// The activity of a saved daily whose evidence the model cannot read, as weekly bullets that
+/// cite its run. `stored`: the evidence is still there but reports leave all of it out (`03 §8b`
+/// Selection by window); otherwise it is gone. A report saved before the headings were fixed names its activity section
 /// freely, so without an `Activity` heading every section that is not an item list counts.
-fn saved_day_bullets(run: &ReportRun, date: &str) -> Vec<String> {
+fn saved_day_bullets(run: &ReportRun, date: &str, stored: bool) -> Vec<String> {
     let bullet = |text: &str| format!("{date}: {text} (daily run {})", run.run_id);
     let markdown = run.result.as_ref().map_or("", |result| &result.markdown);
     if run.outcome == Some(ReportOutcome::NoData) {
@@ -682,12 +687,24 @@ fn saved_day_bullets(run: &ReportRun, date: &str) -> Vec<String> {
         });
     }
     if items.is_empty() {
-        return vec![bullet(
-            "The captures of this day are no longer stored and its saved report lists no activity.",
-        )];
+        return vec![bullet(if stored {
+            "Only the lock screen, parts of Windows itself or captures without an app were recorded."
+        } else {
+            "The captures of this day are no longer stored and its saved report lists no activity."
+        })];
     }
-    items.truncate(SAVED_DAY_BULLETS);
-    items.iter().map(|item| bullet(item)).collect()
+    let more = items.len().saturating_sub(SAVED_DAY_BULLETS);
+    let mut bullets: Vec<String> = spread(items, SAVED_DAY_BULLETS)
+        .iter()
+        .map(|item| bullet(item))
+        .collect();
+    if more > 0 {
+        let lines = if more == 1 { "line is" } else { "lines are" };
+        bullets.push(bullet(&format!(
+            "{more} more activity {lines} in the saved daily report."
+        )));
+    }
+    bullets
 }
 
 /// The week's local-day periods with their `YYYY-MM-DD` dates (`03 §8e`): the weekly
@@ -4019,13 +4036,80 @@ mod tests {
         assert!(output.items_removed >= 1);
     }
 
+    /// A week of saved dailies: `quiet` measured nothing, `locked` saw only the lock screen.
+    async fn mixed_week(store: &SqliteStore, quiet: usize, locked: usize) -> (i64, i64) {
+        let (start, end) = week_bounds();
+        for (offset, date) in week_dates().iter().enumerate() {
+            let from = start + offset as i64 * DAY_MS;
+            let (frames, outcome) = if offset == quiet {
+                (Vec::new(), ReportOutcome::NoData)
+            } else {
+                let app = if offset == locked { "LockApp" } else { "Code" };
+                let frames = seed_window(store, from + 1_000, 2, app).await;
+                (frames, ReportOutcome::Ok)
+            };
+            let id = format!("daily-{date}");
+            let mut run = weekly_run(&id, from, from + DAY_MS, date, frames, false, outcome);
+            run.result.as_mut().unwrap().markdown = "Prose only.".into();
+            store.create_report_run(run).await.unwrap();
+        }
+        (start, end)
+    }
+
+    /// Lines that code writes about a quiet day must not hide that the model named nothing.
+    #[tokio::test]
+    async fn weekly_code_written_day_lines_do_not_count_as_activity() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let (start, end) = mixed_week(&store, 3, 7).await;
+        let idle = FixedMarkdownAnswer("There was no meaningful activity.".into());
+        let output = week(&store, Arc::new(idle), start, end)
+            .await
+            .unwrap()
+            .output;
+        assert!(output.no_cited_line);
+        assert!(output.markdown.contains("No screen content was captured."));
+    }
+
+    #[tokio::test]
+    async fn weekly_day_with_only_left_out_captures_is_not_called_deleted() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let (start, end) = mixed_week(&store, 7, 2).await;
+        let answer = FakeAnswer {
+            calls: Arc::new(AtomicUsize::new(0)),
+            big: false,
+        };
+        let output = week(&store, Arc::new(answer), start, end)
+            .await
+            .unwrap()
+            .output;
+        let date = &week_dates()[2];
+        assert!(output
+            .markdown
+            .contains(&format!("{date}: Only the lock screen")));
+        assert!(!output.markdown.contains("no longer stored"));
+        assert!(!output.evidence_unreadable);
+    }
+
+    #[test]
+    fn a_pruned_day_says_how_many_lines_it_leaves_out() {
+        let date = &week_dates()[0];
+        let ok = ReportOutcome::Ok;
+        let mut run = weekly_run("daily-1", 0, DAY_MS, date, Vec::new(), false, ok);
+        let lines: Vec<String> = (8..20).map(|hour| format!("- {hour}:00: work")).collect();
+        run.result.as_mut().unwrap().markdown = format!("## Activity\n\n{}", lines.join("\n"));
+        let bullets = saved_day_bullets(&run, date, false);
+        assert_eq!(bullets.len(), SAVED_DAY_BULLETS + 1);
+        assert!(bullets.iter().any(|line| line.contains("18:00")));
+        assert!(bullets.last().unwrap().contains("4 more activity lines"));
+    }
+
     #[test]
     fn a_pruned_day_keeps_its_saved_activity_lines() {
         let date = &week_dates()[0];
         let run = |markdown: &str, outcome| {
             let mut run = weekly_run("daily-1", 0, DAY_MS, date, Vec::new(), false, outcome);
             run.result.as_mut().unwrap().markdown = markdown.into();
-            saved_day_bullets(&run, date)
+            saved_day_bullets(&run, date, false)
         };
         assert_eq!(
             run(

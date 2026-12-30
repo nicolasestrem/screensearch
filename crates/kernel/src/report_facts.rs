@@ -70,7 +70,7 @@ pub(crate) struct WindowGroup {
 
 impl WindowGroup {
     /// Heading for the notes prompt: "Code: main.rs (about 12 min)", "chrome: other windows
-    /// (about 5 min)", "Brief visits to several apps (about 3 min)", "Another screen". Square
+    /// (about 5 min)", "Several apps (about 3 min)", "Another screen". Square
     /// brackets are taken out of stored text so it cannot imitate a `[frame N]` header.
     pub fn heading(&self) -> String {
         let clean = |text: &str| cut(&one_line(&text.replace(['[', ']'], " ")));
@@ -80,7 +80,7 @@ impl WindowGroup {
                 title => format!("{}: {title}", clean(app)),
             },
             WindowKey::OtherWindows { app } => format!("{}: other windows", clean(app)),
-            WindowKey::BriefVisits => "Brief visits to several apps".to_string(),
+            WindowKey::BriefVisits => "Several apps".to_string(),
             WindowKey::OtherScreen => return "Another screen".to_string(),
         };
         let about = if self.est_ms < MINUTE_MS {
@@ -1006,7 +1006,7 @@ mod tests {
         );
         assert_eq!(
             heading(WindowKey::BriefVisits, 3 * MIN),
-            "Brief visits to several apps (about 3 min)"
+            "Several apps (about 3 min)"
         );
         assert_eq!(heading(WindowKey::OtherScreen, 0), "Another screen");
         // A title cannot imitate a frame header, and is cut by characters.

@@ -539,7 +539,13 @@ installation.
   The change that should prevent it has not been tried on a real day.
 - **A window with nothing but left-out captures fails instead of saying so.** Owner: maintainer. Status:
   open. When every capture is the lock screen, the Windows shell or has no app, the run ends FAILED
-  (`GENERATION_FAILED`, "no usable text"). A167 does not say which outcome this should be.
+  (`GENERATION_FAILED`) with a message that gives the reason. A167 does not say which outcome this
+  should be, and a day that fails this way makes its week PARTIAL.
+- **A week with pruned days can read "0 frames sampled, 14 summarized".** Owner: maintainer. Status: open.
+  `03 §8c` makes the count equal to the full frame-id list, which also holds the frames that pruned
+  days recorded. Correct by that rule, confusing to read.
+- **The insights read stops at 1,000 rows before the date filter.** Owner: agent. Status: open, small. With
+  more rows than that, an insight that belongs to the window can be missed.
 - **A session recap estimates time from the session's own captures only.** Owner: none. Status: accepted.
   A gap to a capture outside the session is not counted, so the estimate can be slightly low.
 - **Frames whose only text is window chrome have no focus mark.** Owner: agent. Status: open, small. Their

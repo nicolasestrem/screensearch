@@ -147,11 +147,17 @@ where
             end = request.end,
             mode = ?output.mode,
             markdown_blank = output.markdown.trim().is_empty(),
+            passes = output.passes,
             "report generation produced no usable text despite captured evidence"
         );
+        // Without a single pass the model was never asked: nothing was left to read.
         return Err(error(
             "GENERATION_FAILED",
-            "Report generation produced no usable text despite captured evidence; check the local model or retry.",
+            if coverage_requested && output.passes == 0 {
+                "Report generation found nothing to read despite captured evidence. Reports leave out the lock screen, parts of Windows itself and captures without an app."
+            } else {
+                "Report generation produced no usable text despite captured evidence; check the local model or retry."
+            },
         ));
     }
     let model = if output.mode == ReportMode::Empty {

@@ -4474,6 +4474,16 @@ mod tests {
                 .await;
             Ok(())
         }
+        async fn summarize(
+            &self,
+            _system: &str,
+            _instruction: &str,
+            context: &[RetrievedChunk],
+            _opts: AnswerOpts,
+        ) -> anyhow::Result<(String, Vec<i64>)> {
+            let read = context.iter().map(|chunk| chunk.frame_id).collect();
+            Ok((self.0.clone(), read))
+        }
     }
 
     /// A UTC week of seven saved dailies over real stored frames, then the weekly run.
@@ -4494,7 +4504,7 @@ mod tests {
                     height: 1080,
                     image_path: format!("frames/{at}.jpg"),
                     content_hash: format!("h{at}"),
-                    app_hint: None,
+                    app_hint: Some("Code".into()),
                     window_title: None,
                     browser_url: None,
                     capture_trigger: None,
@@ -4573,8 +4583,9 @@ mod tests {
         assert!(week.result.as_ref().unwrap().markdown.starts_with(
             "**Partial coverage:** the week is missing complete saved daily coverage for 2026-10-15"
         ));
-        let (missing, _) = week_over_dailies(None).await;
+        let (missing, week) = week_over_dailies(None).await;
         assert!(missing.is_empty(), "the control week misses no day");
+        assert_eq!(week.outcome, Some(ReportOutcome::Ok));
     }
 
     #[test]

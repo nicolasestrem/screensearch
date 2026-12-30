@@ -2355,7 +2355,9 @@ compatible; the daily-memory output framing uses the actual dated window, never 
 window; from the notes it writes the activity bullets. A long window writes its Activity in
 parts, so notes are not cut to fit one pass. Every Activity bullet cites, as `[frame N]`, a frame
 the run showed to the model; a bullet that does not is removed. A window with its own group that
-the written bullets leave out keeps its first note. Code writes the headings; the model writes only
+the written bullets leave out keeps its first note, and so does an active period that no bullet
+speaks for. When a window gave no note that cites one of its captures, its uncited lines count as
+removed. Code writes the headings; the model writes only
 the lines under them. A report written by the built-in model has one item list, headed "Possible
 decisions and follow-ups", in place of the three item headings. It holds at most 10 lines. Every
 line carries the cited frame's local time and a short exact quote, and code checks that the quote
@@ -2584,8 +2586,10 @@ independent review and separate merge authorization.
   checks (`§8c` Cited lines), never copied from the dailies' own lists. The computed section
   covers the week and is computed from stored captures. Code writes the frame and daily-run IDs
   behind every line; a line that cannot be traced to the day it names is removed and counted, and
-  the run fails only when no cited line is left. A day whose captures are gone contributes the
-  activity lines of its saved report, citing its run. Tentative screen text is never stated as a
+  the run fails only when no cited line is left. Lines that code writes about a day are not the
+  model's activity: a week whose model-written part cites no capture is PARTIAL (`§8c`). A day whose
+  captures are gone contributes up to 8 activity lines of its saved report, citing its run, and
+  says how many more that report holds. A day with nothing but left-out captures says so. Tentative screen text is never stated as a
   commitment. Reports saved before this rule keep their headings `Activity`, `Explicitly
   evidenced decisions`, `Open questions` and `Next steps`.
 

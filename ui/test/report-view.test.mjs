@@ -46,7 +46,7 @@ const REPORT = {
 };
 
 const UNCITED_NOTICE =
-  "This report does not point to any capture, so nothing in it could be checked.";
+  "The written part does not point to any capture, so it could not be checked.";
 
 function render(element, prime = () => {}) {
   const client = new QueryClient({
@@ -79,7 +79,7 @@ test("an uncited report says so above its body; a cited or older one does not", 
   const html = renderReport({ uncited: true });
   assert.ok(html.includes(UNCITED_NOTICE), html);
   assert.ok(html.indexOf(UNCITED_NOTICE) < html.indexOf("Estimated time on screen"));
-  assert.match(html, /<p role="status"[^>]*>This report does not point/);
+  assert.match(html, /<p role="status"[^>]*>The written part does not point/);
 
   assert.ok(!renderReport().includes(UNCITED_NOTICE));
   // The field is absent in payloads written before it existed.
