@@ -5,7 +5,10 @@ use std::time::Duration;
 use crate::memory_files::{
     heading_title, is_removed_lines_sentence, only_untraced, split_partial_leads, PARTIAL_LEAD,
 };
-use traits::{ReportOutcome, ReportRun, ReportRunKind, REPORT_ITEMS_HEADING, REPORT_TIME_HEADING};
+use traits::{
+    ReportOutcome, ReportRun, ReportRunKind, REPORT_ITEMS_HEADING, REPORT_NO_ITEMS,
+    REPORT_TIME_HEADING,
+};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Security::Credentials::{
     CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE,
@@ -157,17 +160,25 @@ fn digest_body(markdown: &str, daily_run_ids: &[String]) -> String {
         out.push(format!("## {REPORT_ITEMS_HEADING}"));
         out.push(String::new());
         let mut left_out = 0usize;
+        // After a broken line the next ones may be the inside of its quote, however well
+        // formed they look, so none of them is sent.
+        let mut broken = false;
         for line in &lines[at + 1..] {
             if line.trim().is_empty() {
                 if out.last().is_some_and(|last| !last.is_empty()) {
                     out.push(String::new());
                 }
-            } else if is_removed_lines_sentence(line) {
+            } else if is_removed_lines_sentence(line) || line.trim() == REPORT_NO_ITEMS {
                 out.push((*line).to_string());
-            } else if let Some(item) = item_without_quote(line, daily_run_ids) {
-                out.push(item);
             } else {
-                left_out += 1;
+                match item_without_quote(line, daily_run_ids) {
+                    ItemLine::Stripped(item) if !broken => out.push(item),
+                    ItemLine::Broken => {
+                        broken = true;
+                        left_out += 1;
+                    }
+                    _ => left_out += 1,
+                }
             }
         }
         if left_out > 0 {
@@ -236,23 +247,35 @@ fn table_cells(row: &str) -> Vec<String> {
         .collect()
 }
 
-/// An item line without its `("quote")`, or `None` when it cannot be stripped with certainty
-/// (`03 §8d`: quotes are screen text and are never sent). A quote may itself hold quotes,
-/// parentheses or a whole fake citation, so everything from the first `("` to the last `")`
-/// goes, only citations may follow it, and the text kept in front may hold no quotation mark
-/// and may not repeat the quote.
-fn item_without_quote(line: &str, daily_run_ids: &[String]) -> Option<String> {
+/// What an item line gives the digest.
+enum ItemLine {
+    /// The line without its quote.
+    Stripped(String),
+    /// One whole item, but the text in front of the quote may hold screen text too.
+    Withheld,
+    /// Not one whole item, so its quote may run on into the next lines.
+    Broken,
+}
+
+/// Takes the `("quote")` out of an item line (`03 §8d`: quotes are screen text and are never
+/// sent). A quote may itself hold quotes, parentheses or a whole fake citation, so everything
+/// from the first `("` to the last `")` goes, only citations may follow it, and the text kept
+/// in front may hold no quotation mark and may not repeat the quote.
+fn item_without_quote(line: &str, daily_run_ids: &[String]) -> ItemLine {
     let line = line.trim_end();
-    let open = line.find("(\"")?;
-    let close = line.rfind("\")")?;
+    let (Some(open), Some(close)) = (line.find("(\""), line.rfind("\")")) else {
+        return ItemLine::Broken;
+    };
+    let Some(quoted) = line.get(open + 2..close) else {
+        return ItemLine::Broken;
+    };
     let head = line[..open].trim_end();
-    let quoted = line.get(open + 2..close)?;
     let tail = line[close + 2..].trim();
-    if !head.starts_with("- ")
-        || head.contains(is_quotation_mark)
-        || !is_citation(tail, daily_run_ids)
-    {
-        return None;
+    if !head.starts_with("- ") || !is_citation(tail, daily_run_ids) {
+        return ItemLine::Broken;
+    }
+    if head.contains(is_quotation_mark) {
+        return ItemLine::Withheld;
     }
     // Same comparison as the engine's quote check (`03 §8c`): letters and digits, any case.
     let squash = |text: &str| -> String {
@@ -266,11 +289,11 @@ fn item_without_quote(line: &str, daily_run_ids: &[String]) -> Option<String> {
     let mut candidate = Some(quoted);
     while let Some(text) = candidate {
         if said.contains(&squash(text)) {
-            return None;
+            return ItemLine::Withheld;
         }
         candidate = text.find("(\"").map(|at| &text[at + 2..]);
     }
-    Some(format!("{head} {tail}").trim_end().to_string())
+    ItemLine::Stripped(format!("{head} {tail}").trim_end().to_string())
 }
 
 fn is_quotation_mark(c: char) -> bool {
@@ -942,6 +965,13 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_list_is_not_reported_as_withheld() {
+        let digest = body_of(&saved_run(cited_body(REPORT_NO_ITEMS)));
+        assert!(digest.contains(REPORT_NO_ITEMS));
+        assert!(!digest.contains("left out of this digest"));
+    }
+
+    #[test]
     fn item_quotes_are_never_sent() {
         let items = "- 10:05: Keep the old format (\"SCREEN one\") [frame 120]\n- 2026-10-13 11:00: Ask about the release (\"SCREEN two\") [frame 121] (daily run 11111111-1111-4111-8111-111111111111)\n\n2 lines were removed because their source could not be checked.";
         for run in [
@@ -1045,6 +1075,29 @@ mod tests {
                 assert!(digest.contains("left out of this digest"), "{digest}");
             }
         }
+    }
+
+    #[test]
+    fn a_quote_broken_over_lines_takes_every_later_line_with_it() {
+        // The middle line would pass on its own, but it is the inside of a quote.
+        let items = "- 10:05: Keep (\"first\n- SCREEN words (\"inner\") [frame 9]\nlast\") [frame 120]\n- 11:00: Later (\"SCREEN\") [frame 121]\n\n2 lines were removed because their source could not be checked.";
+        for run in [
+            saved_run(cited_body(items)),
+            weekly_saved_run(cited_body(items)),
+        ] {
+            let digest = body_of(&run);
+            assert!(!digest.contains("SCREEN"), "{digest}");
+            assert!(digest.contains("4 lines were left out of this digest"));
+            assert!(
+                digest.contains("2 lines were removed because their source could not be checked.")
+            );
+        }
+        // A whole line left out only for its wording says nothing about the next one.
+        let items = "- 10:05: Rename \"SCREEN\" (\"a\") [frame 120]\n- 10:06: SCREEN (\"screen\") [frame 120]\n- 11:00: Keep it (\"SCREEN\") [frame 121]";
+        let digest = body_of(&saved_run(cited_body(items)));
+        assert!(!digest.contains("SCREEN"), "{digest}");
+        assert!(digest.contains("- 11:00: Keep it [frame 121]"));
+        assert!(digest.contains("2 lines were left out of this digest"));
     }
 
     #[test]

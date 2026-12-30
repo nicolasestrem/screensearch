@@ -1335,7 +1335,7 @@ fn partial_causes(out: &ReportOutput, missing_evidence: bool) -> Vec<String> {
     causes
 }
 
-/// `**Partial coverage:** cause; cause.` — empty when no cause is named (an in-progress
+/// `**Partial coverage:** cause; cause.`, empty when no cause is named (an in-progress
 /// range is explained by its own as-of lead).
 fn partial_banner(causes: Vec<String>) -> String {
     if causes.is_empty() {

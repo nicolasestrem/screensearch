@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use traits::{REPORT_ACTIVITY_HEADING, REPORT_ITEMS_HEADING};
+use traits::{REPORT_ACTIVITY_HEADING, REPORT_ITEMS_HEADING, REPORT_NO_ITEMS};
 
 /// Most lines the item list holds (`03 §8c`).
 pub(crate) const ITEMS_CAP: usize = 10;
@@ -483,7 +483,7 @@ pub(crate) fn assemble(
         "The model wrote no activity that can be traced to a capture.",
     ));
     parts.push(format!("## {REPORT_ITEMS_HEADING}"));
-    parts.push(list(items, "None found in the captured text."));
+    parts.push(list(items, REPORT_NO_ITEMS));
     match removed {
         0 => {}
         1 => parts.push("1 line was removed because its source could not be checked.".to_string()),

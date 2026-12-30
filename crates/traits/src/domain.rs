@@ -997,6 +997,8 @@ pub const REPORT_TIME_HEADING: &str = "Estimated time on screen";
 pub const REPORT_ACTIVITY_HEADING: &str = "Activity";
 /// Heading of the single item list of a report the built-in model wrote (`03 §8c`).
 pub const REPORT_ITEMS_HEADING: &str = "Possible decisions and follow-ups";
+/// What stands under [`REPORT_ITEMS_HEADING`] when the list is empty.
+pub const REPORT_NO_ITEMS: &str = "None found in the captured text.";
 
 #[cfg(test)]
 mod report_label_tests {
