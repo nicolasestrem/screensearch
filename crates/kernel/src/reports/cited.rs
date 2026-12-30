@@ -17,7 +17,7 @@ use super::{
     BlankFinalPass, PassBudget, PassRunner, PassStage, ReportProgress, ShownFrame, ShownFrames,
     MAX_REPORT_PASSES, MIN_FRAMES_PER_PERIOD,
 };
-use crate::report_facts::{merge_smallest, select_frames, WindowGroup};
+use crate::report_facts::{merge_smallest, select_frames, WindowGroup, WindowKey};
 use crate::report_notes::{
     activity_bullets, assemble, candidate_list, dedupe_items, item_bullets, parse_activity,
     parse_notes, select_items, CitedLine, Item, ACTIVITY_SYSTEM_PROMPT, NOTES_SYSTEM_PROMPT,
@@ -31,8 +31,6 @@ const NOTE_LINES_PER_PART: usize = 40;
 const NOTE_LINES_PER_PASS: usize = 5;
 /// Note lines kept from one pass, for a reply that ignores that limit.
 const MAX_NOTE_LINES: usize = 12;
-/// Note lines used as they are when an activity pass gives nothing usable.
-const FALLBACK_LINES: usize = 12;
 /// Item candidates one selection pass reads.
 const MAX_CANDIDATES: usize = 40;
 
@@ -46,6 +44,7 @@ pub(super) struct CitedPeriod {
 /// One notes pass: a window's heading and the labelled frames it reads.
 struct NotesJob {
     heading: String,
+    own_window: bool,
     chunks: Vec<RetrievedChunk>,
 }
 
@@ -221,6 +220,7 @@ fn plan_jobs(
         for chunks in split_chunks_into_batches(chunks, per_batch) {
             jobs.push(NotesJob {
                 heading: heading.clone(),
+                own_window: matches!(group.key, WindowKey::Window { .. }),
                 chunks,
             });
         }
@@ -231,6 +231,9 @@ fn plan_jobs(
 /// The notes of one pass as a later pass reads them.
 struct NoteBlock {
     heading: String,
+    /// The notes are on one window that was on screen long enough to stand alone, not on a
+    /// shared group.
+    own_window: bool,
     lines: Vec<CitedLine>,
 }
 
@@ -275,6 +278,23 @@ fn split_parts(blocks: Vec<NoteBlock>, content_budget: usize) -> Vec<Vec<NoteBlo
             .push(block);
     }
     parts
+}
+
+/// The first note of every window that stands alone and that no `written` line cites. A small
+/// model drops whole windows when it merges notes; the report still names each of them.
+fn left_out(part: &[NoteBlock], written: &[CitedLine]) -> Vec<CitedLine> {
+    let cited: HashSet<i64> = written
+        .iter()
+        .flat_map(|line| line.frame_ids.iter().copied())
+        .collect();
+    part.iter()
+        .filter(|block| block.own_window)
+        .filter(|block| {
+            let mut frames = block.lines.iter().flat_map(|line| &line.frame_ids);
+            !frames.any(|id| cited.contains(id))
+        })
+        .filter_map(|block| block.lines.first().cloned())
+        .collect()
 }
 
 /// `keep` of `lines`, evenly spread and in order.
@@ -361,6 +381,7 @@ pub(super) async fn run_cited(
         if !notes.lines.is_empty() {
             blocks.push(NoteBlock {
                 heading: job.heading,
+                own_window: job.own_window,
                 lines: spread(notes.lines, MAX_NOTE_LINES),
             });
         }
@@ -400,9 +421,9 @@ pub(super) async fn run_cited(
                 reply.map_or((Vec::new(), 0), |(text, _)| parse_activity(&text, shown));
             items_removed += removed;
             if written.is_empty() {
-                let notes = part.into_iter().flat_map(|block| block.lines).collect();
-                lines.extend(spread(notes, FALLBACK_LINES));
+                lines.extend(part.into_iter().flat_map(|block| block.lines));
             } else {
+                lines.extend(left_out(&part, &written));
                 lines.extend(written);
             }
         }
@@ -487,4 +508,345 @@ async fn choose_items(
         items,
         reply.as_ref().map(|(text, _)| text.as_str()),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use store::SqliteStore;
+    use traits::{
+        AnswerDelta, AnswerOpts, AnswerProvider, NewFrame, OcrResult, ReportConfig, ReportPassOpts,
+        ReportRange, TextRole, TextSource, TextSpan, REPORT_ITEMS_HEADING,
+    };
+
+    use super::super::{generate_report, is_blank_final_pass};
+    use super::*;
+
+    /// Replies to each pass through `reply(system, context)` and keeps every prompt it saw.
+    struct Model<F> {
+        reply: F,
+        seen: Mutex<Vec<(String, String)>>,
+    }
+
+    impl<F> Model<F> {
+        fn new(reply: F) -> Self {
+            Self {
+                reply,
+                seen: Mutex::new(Vec::new()),
+            }
+        }
+        fn prompts(&self, system: &str) -> Vec<String> {
+            let seen = self.seen.lock().unwrap();
+            let of = seen.iter().filter(|(stage, _)| stage == system);
+            of.map(|(_, prompt)| prompt.clone()).collect()
+        }
+    }
+
+    #[async_trait]
+    impl<F: Fn(&str, &[RetrievedChunk]) -> String + Send + Sync> AnswerProvider for Model<F> {
+        async fn answer(
+            &self,
+            _query: &str,
+            _context: &[RetrievedChunk],
+            _opts: AnswerOpts,
+            _tx: tokio::sync::mpsc::Sender<AnswerDelta>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn summarize(
+            &self,
+            _system: &str,
+            _instruction: &str,
+            _context: &[RetrievedChunk],
+            _opts: AnswerOpts,
+        ) -> Result<(String, Vec<i64>)> {
+            panic!("report passes must use summarize_report_pass");
+        }
+        async fn summarize_report_pass(
+            &self,
+            system: &str,
+            instruction: &str,
+            context: &[RetrievedChunk],
+            _pass: ReportPassOpts,
+        ) -> Result<(String, Vec<i64>)> {
+            let material: Vec<String> = context
+                .iter()
+                .map(|chunk| format!("{}{}", chunk.prompt_header(), chunk.text))
+                .collect();
+            let prompt = format!("{instruction}\n{}", material.join("\n"));
+            self.seen.lock().unwrap().push((system.into(), prompt));
+            let ids = context.iter().map(|chunk| chunk.frame_id).collect();
+            Ok(((self.reply)(system, context), ids))
+        }
+    }
+
+    /// One note per frame; activity passes repeat the notes they were given.
+    fn obedient(system: &str, context: &[RetrievedChunk]) -> String {
+        let lines: Vec<String> = match system {
+            NOTES_SYSTEM_PROMPT => context
+                .iter()
+                .map(|c| format!("- [frame {}] note", c.frame_id))
+                .collect(),
+            ACTIVITY_SYSTEM_PROMPT => context
+                .iter()
+                .flat_map(|c| c.text.lines().skip(1).map(str::to_string))
+                .collect(),
+            _ => Vec::new(),
+        };
+        lines.join("\n")
+    }
+
+    fn cfg() -> ReportConfig {
+        ReportConfig {
+            daily_top_k: 60,
+            weekly_top_k: 200,
+            map_reduce_min_frames: 20,
+            reply_budget: 512,
+            first_token_timeout_secs: 120,
+            dwell_cap_secs: 120,
+            group_min_secs: 120,
+            windows_per_app: 3,
+        }
+    }
+
+    async fn frame(store: &SqliteStore, minute: i64, monitor: u32, app: &str, text: &str) -> i64 {
+        frame_with(store, minute, monitor, app, text, None).await
+    }
+
+    async fn frame_with(
+        store: &SqliteStore,
+        minute: i64,
+        monitor: u32,
+        app: &str,
+        text: &str,
+        role: Option<TextRole>,
+    ) -> i64 {
+        let id = store
+            .insert_frame(NewFrame {
+                captured_at: minute * 60_000,
+                monitor_index: monitor,
+                width: 1920,
+                height: 1080,
+                image_path: format!("frames/{minute}-{monitor}.jpg"),
+                content_hash: format!("h{minute}-{monitor}"),
+                app_hint: Some(app.into()),
+                window_title: Some(format!("{app} window")),
+                browser_url: None,
+                capture_trigger: None,
+            })
+            .await
+            .unwrap();
+        let spans = role.into_iter().map(|role| TextSpan {
+            text: text.into(),
+            normalized_text: text.into(),
+            source: TextSource::Ocr,
+            role,
+            x: 0.1,
+            y: 0.1,
+            w: 0.5,
+            h: 0.1,
+            line_index: 0,
+            is_searchable: true,
+            suppress_reason: None,
+        });
+        let ocr = OcrResult {
+            text: text.into(),
+            mean_confidence: -1.0,
+            engine: "test".into(),
+            spans: spans.collect(),
+        };
+        store.insert_ocr(id, ocr).await.unwrap();
+        id
+    }
+
+    async fn memory(
+        store: &SqliteStore,
+        answer: &dyn AnswerProvider,
+        minutes: i64,
+    ) -> Result<ReportOutput> {
+        generate_report(
+            store,
+            answer,
+            ReportRange::MemoryDaily,
+            0,
+            minutes * 60_000,
+            None,
+            Some("Etc/UTC"),
+            cfg(),
+            None,
+            &AtomicBool::new(false),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn no_cited_activity_is_named_without_claiming_loss() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        for minute in 0..5 {
+            frame(&store, minute, 0, "Code", "editing the parser").await;
+        }
+        let model = Model::new(|_: &str, _: &[RetrievedChunk]| {
+            "There was no meaningful activity in this window.".to_string()
+        });
+        let output = memory(&store, &model, 60).await.unwrap();
+        assert!(output.no_cited_line);
+        assert!(!output.truncated);
+        assert_eq!(output.frames_unsummarized, 0);
+        assert!(output.markdown.starts_with("## Estimated time on screen"));
+        assert!(output.markdown.contains("| Code |"));
+        assert!(!output.markdown.contains("no meaningful activity"));
+    }
+
+    #[tokio::test]
+    async fn an_item_without_its_quote_on_screen_is_removed_and_counted() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let id = frame(&store, 5, 0, "Code", "We will ship the release on Friday").await;
+        let model = Model::new(move |system: &str, _: &[RetrievedChunk]| {
+            if system == NOTES_SYSTEM_PROMPT {
+                format!(
+                    "- [frame {id}] planned the release\n\
+                     DECISION [frame {id}] Ship it | \"ship the release on Friday\"\n\
+                     DECISION [frame {id}] Cancel it | \"cancel the release on Friday\""
+                )
+            } else {
+                "1 DECISION".to_string()
+            }
+        });
+        let output = memory(&store, &model, 60).await.unwrap();
+        assert_eq!(output.items_removed, 1);
+        let (_, items) = output.markdown.split_once(REPORT_ITEMS_HEADING).unwrap();
+        assert_eq!(
+            items.trim(),
+            format!(
+                "- 00:05: Ship it (\"ship the release on Friday\") [frame {id}]\n\n\
+                 1 line was removed because its source could not be checked."
+            )
+        );
+        assert!(output
+            .markdown
+            .contains(&format!("- 00:05: planned the release [frame {id}]")));
+    }
+
+    #[tokio::test]
+    async fn another_screen_never_carries_the_focused_window() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        for minute in 0..5 {
+            let here = Some(TextRole::Content);
+            frame_with(&store, minute, 0, "Code", "focused text", here).await;
+            let elsewhere = Some(TextRole::Unknown);
+            frame_with(&store, minute, 1, "Code", "side text", elsewhere).await;
+        }
+        let model = Model::new(obedient);
+        memory(&store, &model, 60).await.unwrap();
+        let notes = model.prompts(NOTES_SYSTEM_PROMPT);
+        let side: Vec<&String> = notes.iter().filter(|p| p.contains("side text")).collect();
+        assert_eq!(side.len(), 1);
+        assert!(side[0].contains("another screen]"));
+        assert!(!side[0].contains("Code"));
+        assert!(!side[0].contains("focused text"));
+    }
+
+    #[tokio::test]
+    async fn long_windows_are_written_in_parts_and_a_blank_part_keeps_its_notes() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        // Fourteen windows, four notes each: more than one activity pass reads.
+        for app in 0..14 {
+            for minute in 0..4 {
+                let name = format!("app{app}");
+                frame(&store, app * 10 + minute, 0, &name, "some work").await;
+            }
+        }
+        let whole = Model::new(obedient);
+        let output = memory(&store, &whole, 180).await.unwrap();
+        assert_eq!(whole.prompts(ACTIVITY_SYSTEM_PROMPT).len(), 2);
+        assert_eq!(output.markdown.matches(": note [frame").count(), 56);
+        assert!(!output.truncated);
+
+        let half = Model::new(|system: &str, context: &[RetrievedChunk]| {
+            if system == ACTIVITY_SYSTEM_PROMPT && context.len() < 5 {
+                String::new()
+            } else {
+                obedient(system, context)
+            }
+        });
+        let output = memory(&store, &half, 180).await.unwrap();
+        assert_eq!(output.blank_passes, 1);
+        assert!(output.truncated, "a blank part is a named loss");
+        assert_eq!(
+            output.markdown.matches(": note [frame").count(),
+            56,
+            "its notes are kept"
+        );
+
+        let none = Model::new(|system: &str, context: &[RetrievedChunk]| {
+            if system == ACTIVITY_SYSTEM_PROMPT {
+                String::new()
+            } else {
+                obedient(system, context)
+            }
+        });
+        let error = memory(&store, &none, 180).await.unwrap_err();
+        assert!(is_blank_final_pass(&error));
+    }
+
+    #[tokio::test]
+    async fn a_window_the_activity_pass_leaves_out_keeps_its_first_note() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut first_frames = Vec::new();
+        for app in 0..3 {
+            for minute in 0..4 {
+                let name = format!("app{app}");
+                let id = frame(&store, app * 10 + minute, 0, &name, "some work").await;
+                if minute == 0 {
+                    first_frames.push(id);
+                }
+            }
+        }
+        // The activity pass writes about the last window only.
+        let last = first_frames[2];
+        let model = Model::new(move |system: &str, context: &[RetrievedChunk]| {
+            if system == ACTIVITY_SYSTEM_PROMPT {
+                format!("- all about one thing [frame {last}]")
+            } else {
+                obedient(system, context)
+            }
+        });
+        let output = memory(&store, &model, 60).await.unwrap();
+        let lines: Vec<&str> = output
+            .markdown
+            .lines()
+            .filter(|line| line.starts_with("- "))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                format!("- 00:00: note [frame {}]", first_frames[0]),
+                format!("- 00:10: note [frame {}]", first_frames[1]),
+                format!("- 00:20: all about one thing [frame {last}]"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_busy_range_fits_the_pass_budget_without_truncation() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        for day in 0..12 {
+            for app in 0..9 {
+                for minute in 0..4 {
+                    let at = day * 1_440 + app * 10 + minute;
+                    frame(&store, at, 0, &format!("app{app}"), "some work").await;
+                }
+            }
+        }
+        let output = memory(&store, &Model::new(obedient), 12 * 1_440)
+            .await
+            .unwrap();
+        assert!(output.passes <= MAX_REPORT_PASSES, "{}", output.passes);
+        assert_eq!(output.periods_covered, 12);
+        assert!(!output.truncated);
+        assert!(output.markdown.contains("- 1970-01-12 "), "dated lines");
+    }
 }
