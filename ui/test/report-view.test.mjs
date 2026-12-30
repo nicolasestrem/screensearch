@@ -86,9 +86,10 @@ test("an uncited report says so above its body; a cited or older one does not", 
   assert.ok(!renderReport({ uncited: undefined }).includes(UNCITED_NOTICE));
 });
 
-test("the table sits in its own scroll container; long cells wrap, short ones stay whole", () => {
+test("the table never scrolls sideways; long cells wrap, short ones stay whole", () => {
   const html = renderReport();
-  assert.match(html, /<div class="[^"]*overflow-x-auto[^"]*"><table /);
+  assert.match(html, /<table /);
+  assert.doesNotMatch(html, /overflow-x-auto/);
   const cell = (text) => {
     const at = html.indexOf(`>${text}</td>`);
     assert.ok(at > 0, `${text} is a table cell`);

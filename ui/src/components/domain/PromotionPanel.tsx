@@ -161,7 +161,8 @@ export function PromotionPanel({ run }: PromotionPanelProps) {
 
       {run.outcome === "PARTIAL" && (
         <p className="text-t-sm text-status-warn-fg">
-          This report is marked PARTIAL. The report gives the reason.
+          This report is marked PARTIAL and gives the reason. Entries reflect only what it
+          covered.
         </p>
       )}
 

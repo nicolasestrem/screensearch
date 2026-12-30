@@ -239,7 +239,7 @@ test("the panel says that possible items go to the Log, and only for that list",
 
 test("a PARTIAL report is not described as lost coverage in the promotion panel", () => {
   const html = renderPanel(LABELLED_MARKDOWN, NOTE, { outcome: "PARTIAL" });
-  assert.match(html, /This report is marked PARTIAL\. The report gives the reason\./);
+  assert.match(html, /This report is marked PARTIAL and gives the reason\./);
   assert.doesNotMatch(html, /Partial coverage|periods and frames/);
 });
 

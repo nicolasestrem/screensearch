@@ -168,13 +168,9 @@ export function ReportView({
                 {children}
               </a>
             ),
-            // Long window titles wrap inside their cell, so a table normally fits the pane.
-            // If it still cannot, it scrolls in its own box and never widens the page.
-            table: ({ children }) => (
-              <div className="min-w-0 overflow-x-auto">
-                <table className="my-0">{children}</table>
-              </div>
-            ),
+            // Long window titles wrap inside their cell: only recognized screen text may
+            // scroll sideways (`UI_REFERENCE §8`).
+            table: ({ children }) => <table className="my-0 w-full">{children}</table>,
             td: ({ children, style }) => (
               <td
                 style={style}
