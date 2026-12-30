@@ -553,10 +553,10 @@ installation.
   next small PR. The computed section comes first and can fill the digest's length bound: on real reports the
   longest day and the week sent no item. The saved report is complete. A limit on the table lines of the digest
   needs a ruling (`03 §8d` sends the computed section whole).
-- **The ellipsis rule of the Telegram digest has no ruling.** Owner: maintainer. Status: open, built in PR
-  #200. Quoted text of 15 letters or digits or more in any line other than an item is sent as an ellipsis
+- **The ellipsis rule of the Telegram digest.** Owner: maintainer. Status: decided 2026-12-30, the maintainer
+  keeps the rule; built in PR #200. Quoted text of 15 letters or digits or more in any line other than an item is sent as an ellipsis
   (`03 §8d`). A167 covers item quotes only; the rule was added because the model can quote the screen in
-  an activity line too. Recommended: keep it.
+  an activity line too.
 - **The time table of a week is long.** Owner: maintainer. Status: open. A real week gave 89 rows, many of them
   "other windows" rows under one minute, because an app above the limit always gets that row.
 - **Rules of the cited engine that no test would miss.** Owner: none. Status: open, next small PR. Breaking
