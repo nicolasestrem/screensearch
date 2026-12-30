@@ -17,7 +17,8 @@ reports and session recaps keep free prose and get the same table, labels and in
 adds the PARTIAL reason, `coverage_rule: 3`, a digest without item quotes and promotion of the new list;
 the UI shows the new marks. After review, a model that answers nothing is named as the cause of a failed
 report, and longer quoted text in any digest line becomes an ellipsis. After the PR review, a window left out of Activity
-is recognised by its full identity, not by its cut title. No schema change (stays 15). Normative text in `03 §8`, `§8b` to `§8e`.
+is recognised by its full identity, not by its cut title; a line speaks only for the references it shows; and
+the ellipsis rule covers window titles in the digest. No schema change (stays 15). Normative text in `03 §8`, `§8b` to `§8e`.
 
 ### 2026-12-30 - Report quality arc, Part 1 proposal and replay tool (`06` #173-#176)
 

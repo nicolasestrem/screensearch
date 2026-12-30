@@ -228,7 +228,8 @@ fn without_quoted_text(line: &str) -> String {
 }
 
 /// One computed table row as `Code, main.rs: 1 h 05 min (09:12 to 11:40)`. A row of any
-/// other shape keeps its cells in order, still never as a table.
+/// other shape keeps its cells in order, still never as a table. Quoted text is taken out of the
+/// name alone, so that a single quotation mark in a title cannot take the times with it.
 fn time_line(row: &str) -> String {
     let cells = table_cells(row);
     let joined = |cells: &[String]| {
@@ -240,9 +241,9 @@ fn time_line(row: &str) -> String {
             .join(", ")
     };
     let [app, window, time, first, last] = cells.as_slice() else {
-        return joined(&cells);
+        return without_quoted_text(&joined(&cells));
     };
-    let name = joined(&[app.clone(), window.clone()]);
+    let name = without_quoted_text(&joined(&[app.clone(), window.clone()]));
     if first.is_empty() || last.is_empty() {
         format!("{name}: {time}")
     } else {
@@ -994,6 +995,38 @@ mod tests {
         let body = cited_body("").replace("| 20 min | 10:00 | 10:30 |", "| 20 min |");
         let digest = body_of(&saved_run(body));
         assert!(digest.contains("Browser, a | b *c*, 20 min\n"), "{digest}");
+    }
+
+    /// A window title can quote the screen like any other line; the row keeps its times.
+    #[test]
+    fn screen_text_quoted_in_a_window_title_is_not_sent() {
+        for (title, sent) in [
+            (
+                "Draft \"SCREEN words are secret here\"",
+                "Code, Draft \"\u{2026}\": 1 h 05 min (09:12 to 11:40)\n",
+            ),
+            (
+                "Draft \"SCREEN words are secret here",
+                "Code, Draft \"\u{2026}: 1 h 05 min (09:12 to 11:40)\n",
+            ),
+            (
+                "The \"Blue Kite\" card",
+                "Code, The \"Blue Kite\" card: 1 h 05 min (09:12 to 11:40)\n",
+            ),
+        ] {
+            let body = cited_body("").replace("main.rs |", &format!("{title} |"));
+            for run in [saved_run(body.clone()), weekly_saved_run(body)] {
+                let digest = body_of(&run);
+                assert!(digest.contains(sent), "{digest}");
+                assert!(!digest.contains("SCREEN"), "{digest}");
+            }
+        }
+        let odd = cited_body("").replace(
+            "| 20 min | 10:00 | 10:30 |",
+            "| \"SCREEN words are secret here\" |",
+        );
+        let digest = body_of(&saved_run(odd));
+        assert!(!digest.contains("SCREEN"), "{digest}");
     }
 
     #[test]

@@ -509,7 +509,13 @@ pub(crate) fn parse_activity(
             continue;
         };
         let (ids, text) = split_citations(bullet);
-        let frame_ids: Vec<i64> = ids.into_iter().filter(|id| given.contains(id)).collect();
+        // Only the references the saved line shows count: a window or a day behind a later one
+        // would pass as told and get no note of its own.
+        let frame_ids: Vec<i64> = ids
+            .into_iter()
+            .filter(|id| given.contains(id))
+            .take(MAX_REFERENCES)
+            .collect();
         let text = clean_line(&text);
         if frame_ids.is_empty()
             || !text.chars().any(char::is_alphanumeric)

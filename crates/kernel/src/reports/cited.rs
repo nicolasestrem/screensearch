@@ -977,6 +977,41 @@ mod tests {
         );
     }
 
+    /// A line shows a limited number of references, so it only speaks for the windows behind those.
+    #[tokio::test]
+    async fn a_window_whose_reference_a_long_line_cannot_show_keeps_its_first_note() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut first_frames = Vec::new();
+        for app in 0..6 {
+            for minute in 0..4 {
+                let name = format!("app{app}");
+                let id = frame(&store, app * 10 + minute, 0, &name, "some work").await;
+                if minute == 0 {
+                    first_frames.push(id);
+                }
+            }
+        }
+        let all: Vec<String> = first_frames.iter().map(i64::to_string).collect();
+        let bullet = format!("- all of it [frames {}]", all.join(", "));
+        let model = Model::new(move |system: &str, context: &[RetrievedChunk]| {
+            if system == ACTIVITY_SYSTEM_PROMPT {
+                bullet.clone()
+            } else {
+                obedient(system, context)
+            }
+        });
+        let output = memory(&store, &model, 60).await.unwrap();
+        for id in first_frames {
+            let reference = format!("[frame {id}]");
+            assert_eq!(
+                output.markdown.matches(&reference).count(),
+                1,
+                "{}",
+                output.markdown
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_busy_range_fits_the_pass_budget_without_truncation() {
         let store = SqliteStore::open_in_memory().unwrap();

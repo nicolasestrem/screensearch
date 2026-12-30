@@ -86,7 +86,23 @@ test exit 0
 BINDINGS_CLEAN
 ```
 
-The replays above were not repeated for this change.
+Second round, two more findings, each with a test that failed first. A line shows at most four references
+but spoke for every window it cited, so a fifth window or day could lose its only source without getting its
+note back; only the references shown count now. And the time table skipped the ellipsis rule of `03 §8d`, so
+a long quotation in a window title reached the Telegram digest; the rule now covers the app and title of a
+row, and its times stay. The gate after both:
+
+```text
+clippy exit 0
+kernel exit 0
+app exit 0
+rest exit 0
+91 suites passed=2032 failed=0 ignored=18
+FMT_OK
+BINDINGS_CLEAN
+```
+
+The replays above were not repeated for these changes.
 
 ### 2026-12-30 - Report quality arc: replay tool and baseline (`06` #173-#176, A167 proposed)
 
