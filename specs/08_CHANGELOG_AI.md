@@ -8,6 +8,16 @@ those archives are frozen and this live file carries only the current arc.
 
 ## Current arc
 
+### 2026-12-30 - Report quality arc, Part 1 proposal and replay tool (`06` #173-#176)
+
+Proposed amendment A167 (not approved; no product code): labelled material, a computed time section,
+checked citations and quotes, a PARTIAL reason for reports that say nothing happened, insights limited
+to the report window. Q7 is decided as one "Possible decisions and follow-ups" list and Q8 as quotes
+in the saved report but never in Telegram; Q1 to Q6 are open. Added the dev-only `ssv2c-evalfixture
+report` subcommand (`crates/evalfixture/src/report.rs`; the answer-sidecar setup in `serve.rs` is now
+shared) and measured today's engine and two prototypes with the results recorded in A167. Known gaps
+in `07`, build record in `05`, usage in `docs/TESTING.md`. Branch `report-quality-2026-12`.
+
 ### 2026-12-27 - CSS selector parser security update
 
 Raised the UI override floor for `postcss-selector-parser` to 7.1.8 and

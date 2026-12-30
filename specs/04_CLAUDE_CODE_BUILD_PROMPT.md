@@ -82,7 +82,8 @@ work (`§5`). The per-increment pointers below stay valid for follow-up work on 
 
 **Report quality arc (design approved 2026-12-30):** Part 1 repairs the report step in place. Read
 `06` #173-#176 and block A167, then `03 §8b`, `§8c`, `§8d` and `§8e`. A167 is a proposal: write no
-product code before the maintainer approves it. Part 2 (a report writer chosen from a model server
+product code before the maintainer approves it (Q7 and Q8 are decided, Q1 to Q6 are open; the
+measurements behind them are in A167). `docs/TESTING.md` describes the replay tool. Part 2 (a report writer chosen from a model server
 on this PC) and Part 3 (extra report types) each need their own amendment and approval.
 
 **For deeper memory (F3, approved 2026-10-17; shipped in v0.4.2):** also read `02 §5i` and the normative `03 §8e`

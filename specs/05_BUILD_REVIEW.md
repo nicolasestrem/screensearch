@@ -8,6 +8,71 @@ stabilisation, the memory-pressure relief, `evalfixture` and the 2026-12 reliabi
 
 ## Current arc
 
+### 2026-12-30 - Report quality arc: replay tool and baseline (`06` #173-#176, A167 proposed)
+
+Branch `report-quality-2026-12`. No product code: the branch holds the A167 proposal and a dev-only
+`report` subcommand in `crates/evalfixture`, which is not bundled with the app.
+
+**Tool.** `ssv2c-evalfixture report` runs the shipped report engine N times over a copy of a database
+and keeps every result. It refuses a database, scratch or output path inside the installed app's data
+folder, uses its own pidfile so that it cannot stop the app's model server, and downloads nothing.
+`cargo fmt --all -- --check`, then clippy and tests for the crate (`ts-rs` attribute warnings left
+out):
+
+```text
+fmt exit 0
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.19s
+clippy exit 0
+     Running unittests src\lib.rs (target\debug\deps\evalfixture-7a608296cf5100bd.exe)
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+     Running unittests src\main.rs (target\debug\deps\ssv2c_evalfixture-9adcdef9297b38c8.exe)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests\export_determinism.rs (target\debug\deps\export_determinism-fb07bac29411f42d.exe)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s
+     Running tests\fixture_determinism.rs (target\debug\deps\fixture_determinism-7ffac2d4cfe7d489.exe)
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.20s
+     Running tests\serve_api.rs (target\debug\deps\serve_api-cff599412d70e7b1.exe)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+test exit 0
+```
+
+The full workspace gate and the UI build have not been run on this branch. They are due before a PR.
+
+**Baseline.** Today's engine on 2026-12-29, output of the scoring script at 42 of 50 runs (its
+`examples` line is left out because it quotes report text):
+
+```text
+  runs: 42
+  Activity has a clock time: 14
+  items: 192
+  items citing a shown frame: 0
+  mentions insights block: 27
+  headings differ from the required five: 31
+  no-activity claim in Overview/Activity: 5
+  Activity under 40 words, no bullets: 1
+  seconds: median 31.8, max 53.0
+```
+
+The five "no-activity" flags were read by eye: run 5 is an empty report over 35 summarized frames, the
+other four are false alarms. The "required five" line overstates the problem: it also demands an
+Overview, which `03 §8c` does not require. Counted against the four headings of `03 §8c`:
+
+```text
+runs 42 all four asked-for headings present 12 missing one or more 30
+Counter({'activity': 30, 'explicitly evidenced decisions': 5, 'open questions': 5, 'next steps': 5})
+```
+
+The Activity section is mostly renamed, not missing; the cause and its effect on promotion are in A167.
+The prototype results and what they changed in the proposal are
+in `06` A167, Measurements.
+
+**Corrected on the way.** Prototype 1's valid citations were first read as support for the proposal.
+Comparing its clock times with the stored capture times gave 0 of 64 within 5 minutes, so A167 (c) and
+(d) were rewritten: code writes the times, and items need a quote that code can find.
+
+**Not verified.** The multi-day baselines were still running; writing Activity in parts was not tried;
+the Default answer tier is not installed; two October windows named in the design have no frames left.
+
 ### 2026-12-27 - CSS selector parser security update
 
 The UI lockfile resolves `postcss-selector-parser` 7.2.1. ESLint exited

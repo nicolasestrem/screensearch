@@ -23,7 +23,8 @@ that only Settings reaches. Promote any of them here when it enters an approved 
 
 ## Current arc
 
-The 2026-12 report quality arc: Part 1 is proposed (`06` #173-#176, A167) and waits for the maintainer;
+The 2026-12 report quality arc: Part 1 is proposed (`06` #173-#176, A167; Q7 and Q8 decided, Q1 to Q6
+open) and waits for the maintainer;
 its gaps are the last section of this file. The 2026-11-09 throttle section ships in v0.4.7 and is archived;
 the open items of the 2026-12 reliability arc are at the end of this file.
 
@@ -520,3 +521,18 @@ installation.
 - **Three spec texts are out of step with the code.** Owner: agent, with the next spec change to each.
   Status: open. `01 §8` names v0.4.7 as the latest published release; `03 §8e` says two headings were
   added to the daily ones, though `§8c` lists all four; `03 §8c` omits `SavedReport.daily_run_ids`.
+
+- **The built-in 4B model cannot sort screen text into decisions, open questions and next steps.**
+  Owner: maintainer, Part 2 (a report writer from a model server on this PC). Status: open, limited by
+  `06` A167 Q7. A checked quote proves the words were on screen, not that they are a decision. The
+  single "Possible decisions and follow-ups" list lowers the claim; it does not make the items right.
+- **Activity lines often cannot be promoted into the project note.** Owner: agent, Part 1 build. Status:
+  open, proposed in `06` A167 (d). Promotion looks for a section named exactly `Activity`; 30 of 42
+  measured reports name it otherwise. Reports already saved are not rewritten, so theirs stay so.
+- **Writing the Activity of a long window in parts is not measured.** Owner: agent, Part 1 build.
+  Status: open. On a busy day the prototype cut 78 and 82 notes to fit one final pass (`06` A167).
+  The change that should prevent it has not been tried on a real day.
+- **The multi-day baseline of today's engine is not finished.** Owner: agent. Status: open. Until it is,
+  before-and-after comparisons hold for one day only (2026-12-29).
+- **The one-day baseline is one day on one PC.** Owner: maintainer. Status: open. One empty report in 42
+  runs shows that the fault exists; it is not a reliable failure rate for other days.
