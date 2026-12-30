@@ -500,6 +500,86 @@ pub struct RetrievedChunk {
     /// `None` for a frame outside any session and for every non-Ask caller (reports,
     /// normalization), whose prompt and token cost stay exactly what they were.
     pub session: Option<ChunkSession>,
+    /// What the prompt says about where the text comes from. [`ChunkLabel::Frame`] is the
+    /// header every non-report caller keeps, byte for byte.
+    pub label: ChunkLabel,
+}
+
+/// The source label of a [`RetrievedChunk`] as the prompt shows it (`03 §8b` Labelled
+/// material). Build window labels with [`ReportFrame::chunk_label`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ChunkLabel {
+    /// `[frame <id>]`, plus the session part when the chunk has one.
+    #[default]
+    Frame,
+    /// `[frame <id> | <app>: <window title>]`: the focused window.
+    Window { app: String, title: String },
+    /// `[frame <id> | another screen]`: the stored app and title belong to a window on
+    /// another monitor, so they are never shown.
+    OtherScreen,
+    /// `Notes:`, for text written by an earlier report pass. Its `frame_id` is only the
+    /// packer's index and never appears in the prompt; the notes carry real frame ids.
+    Notes,
+}
+
+/// Longest window title a report label shows, in characters.
+const LABEL_TITLE_CHARS: usize = 80;
+
+/// Which window a stored frame shows, read from its span roles (`03 §8b` Labelled material).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameFocus {
+    /// A `content`, `background` or `system` span, or UI Automation text: the frame shows
+    /// the window whose app and title were stored with it.
+    Here,
+    /// Only `unknown` spans: the frame shows another screen.
+    Elsewhere,
+    /// Neither, for example a frame without text.
+    Undetermined,
+}
+
+/// One stored frame as report selection and the computed section need it: no text, only its
+/// length.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportFrame {
+    pub frame_id: i64,
+    /// Unix epoch milliseconds. Frames of one capture cycle share it.
+    pub captured_at: i64,
+    pub monitor_index: i64,
+    pub app_hint: Option<String>,
+    pub window_title: Option<String>,
+    /// Bytes of trimmed `content_text`; `0` when the frame has no usable text.
+    pub text_len: u32,
+    pub focus: FrameFocus,
+}
+
+impl ReportFrame {
+    /// The prompt label of this frame. Only a frame known to show another screen loses its
+    /// app and title; line breaks and square brackets are taken out of the title so it cannot
+    /// imitate a header.
+    pub fn chunk_label(&self) -> ChunkLabel {
+        if self.focus == FrameFocus::Elsewhere {
+            return ChunkLabel::OtherScreen;
+        }
+        let clean = |text: &Option<String>| {
+            text.as_deref()
+                .unwrap_or_default()
+                .replace(['[', ']'], " ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let app = clean(&self.app_hint);
+        if app.is_empty() {
+            return ChunkLabel::Frame;
+        }
+        ChunkLabel::Window {
+            app,
+            title: clean(&self.window_title)
+                .chars()
+                .take(LABEL_TITLE_CHARS)
+                .collect(),
+        }
+    }
 }
 
 /// Session context on an Ask v2 chunk: the frame's `frames.session_id` and a short human
@@ -597,23 +677,37 @@ pub fn is_first_data_timeout(error: &anyhow::Error) -> bool {
 
 impl RetrievedChunk {
     /// The snippet header as placed in the prompt: `[frame <id>]`, or
-    /// `[frame <id> | session <sid>: <label>]` when the chunk carries session context.
+    /// `[frame <id> | session <sid>: <label>]` when the chunk carries session context. A
+    /// report label ([`ChunkLabel`]) replaces the session part.
     pub fn prompt_header(&self) -> String {
-        match &self.session {
-            None => format!("[frame {}]", self.frame_id),
-            Some(s) => format!("[frame {} | session {}: {}]", self.frame_id, s.id, s.label),
+        if self.label == ChunkLabel::Notes {
+            return "Notes:".to_string();
+        }
+        format!("[frame {}{}]", self.frame_id, self.header_context())
+    }
+
+    /// The part of the header after the frame id, empty for a plain frame.
+    fn header_context(&self) -> String {
+        match (&self.label, &self.session) {
+            (ChunkLabel::Window { app, title }, _) if title.is_empty() => format!(" | {app}"),
+            (ChunkLabel::Window { app, title }, _) => format!(" | {app}: {title}"),
+            (ChunkLabel::OtherScreen, _) => " | another screen".to_string(),
+            (ChunkLabel::Notes, _) | (ChunkLabel::Frame, None) => String::new(),
+            (ChunkLabel::Frame, Some(s)) => format!(" | session {}: {}", s.id, s.label),
         }
     }
 
     /// Estimated prompt tokens this chunk costs when packed whole: its trimmed text plus
-    /// [`CHUNK_FRAMING_TOKENS`], plus the session part of the header when present. For a
-    /// chunk without a session this is exactly the pre-0.4.5 packing cost.
+    /// [`CHUNK_FRAMING_TOKENS`], plus the session or label part of the header when present.
+    /// For a plain frame this is exactly the pre-0.4.5 packing cost.
     pub fn prompt_cost(&self) -> usize {
-        let session_part = match &self.session {
-            None => 0,
-            Some(s) => estimate_prompt_tokens(&format!(" | session {}: {}", s.id, s.label)),
+        let context = self.header_context();
+        let context_part = if context.is_empty() {
+            0
+        } else {
+            estimate_prompt_tokens(&context)
         };
-        estimate_prompt_tokens(self.text.trim()) + CHUNK_FRAMING_TOKENS + session_part
+        estimate_prompt_tokens(self.text.trim()) + CHUNK_FRAMING_TOKENS + context_part
     }
 }
 
@@ -808,6 +902,14 @@ pub struct ReportConfig {
     pub reply_budget: u32,
     /// First-data bound of each report pass (`reports.first_token_timeout_secs`).
     pub first_token_timeout_secs: u32,
+    /// Longest gap between two captures counted as time on screen
+    /// (`reports.dwell_cap_secs`).
+    pub dwell_cap_secs: u32,
+    /// Estimated time from which a window or an app gets its own group and table row
+    /// (`reports.group_min_secs`).
+    pub group_min_secs: u32,
+    /// Windows of one app that can have their own group (`reports.windows_per_app`).
+    pub windows_per_app: u32,
 }
 
 impl ReportConfig {
@@ -821,6 +923,9 @@ impl ReportConfig {
             map_reduce_min_frames: reports.map_reduce_min_frames,
             reply_budget: reports.reply_budget,
             first_token_timeout_secs: reports.first_token_timeout_secs,
+            dwell_cap_secs: reports.dwell_cap_secs,
+            group_min_secs: reports.group_min_secs,
+            windows_per_app: reports.windows_per_app,
         }
     }
 
@@ -875,6 +980,89 @@ pub struct ReportOutput {
     /// Weekly only: recorded daily evidence that could no longer be read back (retention).
     /// Not persisted; it names the PARTIAL cause in the saved banner.
     pub evidence_unreadable: bool,
+    /// Frames were summarized, but nothing in the reply can be traced to one (`03 §8c`
+    /// Coverage outcome): no Activity bullet cites a shown frame, or, for a free-prose Recall
+    /// report or session recap, the whole reply cites none. Never loss: `truncated` stays as
+    /// it is. Not persisted; a saved report becomes PARTIAL and its banner names the reason.
+    pub no_cited_line: bool,
+    /// Activity bullets and items taken out because their citation or quote did not hold
+    /// (`03 §8c`). Not persisted; the saved note states the number.
+    pub items_removed: u32,
+}
+
+/// Heading of the code-written section that opens every report (`03 §8b` Computed section).
+/// It is never read as items by promotion, the citation checks or the index topic.
+pub const REPORT_TIME_HEADING: &str = "Estimated time on screen";
+/// Heading of the cited activity bullets (`03 §8c`).
+pub const REPORT_ACTIVITY_HEADING: &str = "Activity";
+/// Heading of the single item list of a report the built-in model wrote (`03 §8c`).
+pub const REPORT_ITEMS_HEADING: &str = "Possible decisions and follow-ups";
+
+#[cfg(test)]
+mod report_label_tests {
+    use super::*;
+
+    fn frame(focus: FrameFocus, app: Option<&str>, title: Option<&str>) -> ReportFrame {
+        ReportFrame {
+            frame_id: 47,
+            captured_at: 1,
+            monitor_index: 0,
+            app_hint: app.map(str::to_string),
+            window_title: title.map(str::to_string),
+            text_len: 5,
+            focus,
+        }
+    }
+
+    fn chunk(label: ChunkLabel) -> RetrievedChunk {
+        RetrievedChunk {
+            frame_id: 47,
+            text: "hello".into(),
+            score: 0.0,
+            captured_at: 1,
+            session: None,
+            label,
+        }
+    }
+
+    #[test]
+    fn a_window_label_shows_app_and_title_and_is_charged() {
+        let label = frame(FrameFocus::Here, Some("Code"), Some("main.rs  [work]\nx")).chunk_label();
+        let labelled = chunk(label);
+        assert_eq!(
+            labelled.prompt_header(),
+            "[frame 47 | Code: main.rs work x]"
+        );
+        assert_eq!(
+            labelled.prompt_cost() - chunk(ChunkLabel::Frame).prompt_cost(),
+            estimate_prompt_tokens(" | Code: main.rs work x")
+        );
+    }
+
+    #[test]
+    fn another_screen_never_carries_the_focused_title() {
+        let label = frame(FrameFocus::Elsewhere, Some("Code"), Some("main.rs")).chunk_label();
+        assert_eq!(chunk(label).prompt_header(), "[frame 47 | another screen]");
+    }
+
+    #[test]
+    fn notes_are_never_numbered_as_frames() {
+        assert_eq!(chunk(ChunkLabel::Notes).prompt_header(), "Notes:");
+    }
+
+    #[test]
+    fn a_plain_frame_keeps_the_header_and_cost_every_other_caller_has() {
+        let plain = chunk(ChunkLabel::Frame);
+        assert_eq!(plain.prompt_header(), "[frame 47]");
+        assert_eq!(
+            plain.prompt_cost(),
+            estimate_prompt_tokens("hello") + CHUNK_FRAMING_TOKENS
+        );
+        assert_eq!(
+            frame(FrameFocus::Undetermined, None, Some("ghost")).chunk_label(),
+            ChunkLabel::Frame
+        );
+    }
 }
 
 #[cfg(test)]

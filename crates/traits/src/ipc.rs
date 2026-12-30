@@ -203,6 +203,10 @@ pub struct ReportResponse {
     pub truncated: bool,
     /// Resolved model identifier (GGUF filename) for the footer; `None` if empty.
     pub model: Option<String>,
+    /// The reply cites no frame the model was shown, so nothing in it can be traced
+    /// (`03 §8b`). Absent in older payloads.
+    #[serde(default)]
+    pub uncited: bool,
 }
 
 /// Progress of an in-flight `generate_report` (`report_progress` event), scoped by

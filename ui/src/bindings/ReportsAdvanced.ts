@@ -5,10 +5,20 @@
  */
 export type ReportsAdvanced = { 
 /**
+ * `reports.dwell_cap_secs` - longest gap between two captures counted as time on screen
+ * in a report's computed section (`03 §8b`), clamp 10..=600.
+ */
+dwell_cap_secs: number, 
+/**
  * `reports.first_token_timeout_secs` - a report pass with no response data this long
  * after dispatch fails and is retried once (`03 §8b`), clamp 10..=600. Ask is unaffected.
  */
 first_token_timeout_secs: number, 
+/**
+ * `reports.group_min_secs` - estimated time from which a window or an app is grouped and
+ * listed on its own (`03 §8b`), clamp 0..=3600.
+ */
+group_min_secs: number, 
 /**
  * `reports.map_reduce_min_frames` - frame count above which a range uses map-reduce.
  */
@@ -26,4 +36,9 @@ run_deadline_secs: number,
 /**
  * `reports.weekly_top_k` - summed sampled-frame cap for windows of two or more periods.
  */
-weekly_top_k: number, };
+weekly_top_k: number, 
+/**
+ * `reports.windows_per_app` - windows of one app that can have their own group
+ * (`03 §8b`), clamp 1..=20.
+ */
+windows_per_app: number, };

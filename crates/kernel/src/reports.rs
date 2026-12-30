@@ -374,6 +374,7 @@ async fn generate_report_scoped(
                             score: 0.0,
                             captured_at: f.captured_at,
                             session: None,
+                            label: traits::ChunkLabel::Frame,
                         })
                 })
                 .collect();
@@ -498,6 +499,8 @@ async fn generate_report_scoped(
         pass_retries: runner.retries,
         frames_unsummarized: unsummarized,
         evidence_unreadable: false,
+        no_cited_line: false,
+        items_removed: 0,
     })
 }
 
@@ -584,6 +587,7 @@ pub async fn generate_weekly_synthesis(
                         score: 0.0,
                         captured_at: run.window_start,
                         session: None,
+                        label: traits::ChunkLabel::Frame,
                     })
             })
             .collect();
@@ -778,6 +782,8 @@ pub async fn generate_weekly_synthesis(
         pass_retries: runner.retries,
         frames_unsummarized: unsummarized,
         evidence_unreadable,
+        no_cited_line: false,
+        items_removed: 0,
     })
 }
 
@@ -1268,6 +1274,7 @@ async fn hydrate_hits(store: &dyn Store, hits: Vec<SearchHit>) -> Result<Vec<Ret
                     score: h.score,
                     captured_at: h.captured_at,
                     session: None,
+                    label: traits::ChunkLabel::Frame,
                 })
             }
         })
@@ -2005,6 +2012,7 @@ fn nodes_cost<N: std::borrow::Borrow<Node>>(nodes: &[N]) -> usize {
                 score: 0.0,
                 captured_at: 0,
                 session: None,
+                label: traits::ChunkLabel::Frame,
             }
             .prompt_cost()
         })
@@ -2023,6 +2031,7 @@ fn nodes_as_chunks<N: std::borrow::Borrow<Node>>(nodes: &[N]) -> Vec<RetrievedCh
             score: 0.0,
             captured_at: i as i64,
             session: None,
+            label: traits::ChunkLabel::Frame,
         })
         .collect()
 }
@@ -2341,6 +2350,8 @@ fn empty_output(periods_total: u32) -> ReportOutput {
         pass_retries: 0,
         frames_unsummarized: 0,
         evidence_unreadable: false,
+        no_cited_line: false,
+        items_removed: 0,
     }
 }
 
@@ -2461,6 +2472,7 @@ mod tests {
                 score: 0.0,
                 captured_at: i,
                 session: None,
+                label: traits::ChunkLabel::Frame,
             })
             .collect();
         let per_batch = PassBudget::new(&cfg(), REPORT_CTX_TOKENS)
@@ -2520,6 +2532,9 @@ mod tests {
             map_reduce_min_frames: 20,
             reply_budget: 512,
             first_token_timeout_secs: 120,
+            dwell_cap_secs: 120,
+            group_min_secs: 120,
+            windows_per_app: 3,
         }
     }
 
@@ -5403,6 +5418,7 @@ mod tests {
                 score: 0.0,
                 captured_at: i,
                 session: None,
+                label: traits::ChunkLabel::Frame,
             })
             .collect();
         let kept: Vec<i64> = thin_evenly(&chunks, 4).iter().map(|c| c.frame_id).collect();

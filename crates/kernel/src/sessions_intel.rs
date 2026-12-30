@@ -100,6 +100,7 @@ pub async fn generate_session_title_summary(
             score: 1.0,
             captured_at: content.captured_at,
             session: None,
+            label: traits::ChunkLabel::Frame,
         })
         .collect();
     let mut attempt = 0;

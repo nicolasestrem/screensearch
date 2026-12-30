@@ -52,6 +52,7 @@ mod memory;
 #[cfg(test)]
 mod reader_tests;
 mod records;
+mod report_frames;
 mod report_pages;
 mod schema;
 mod search;

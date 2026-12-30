@@ -145,6 +145,7 @@ impl ApiHost for TestHost {
                 score: 1.0 - index as f32 * 0.1,
                 captured_at: 1_000 + index as i64,
                 session: None,
+                label: traits::ChunkLabel::Frame,
             })
             .collect())
     }

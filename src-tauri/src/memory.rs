@@ -391,6 +391,12 @@ struct RunAdvancedSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     run_deadline_secs: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    dwell_cap_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group_min_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    windows_per_app: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     ngl: Option<u32>,
     /// Captured device selector. The outer option is "was it captured", the inner one is
     /// the llama.cpp `--device` value (`None` = no explicit device). The custom
@@ -427,6 +433,9 @@ impl RunAdvancedSnapshot {
             reply_budget: Some(advanced.reports.reply_budget),
             first_token_timeout_secs: Some(advanced.reports.first_token_timeout_secs),
             run_deadline_secs: Some(advanced.reports.run_deadline_secs),
+            dwell_cap_secs: Some(advanced.reports.dwell_cap_secs),
+            group_min_secs: Some(advanced.reports.group_min_secs),
+            windows_per_app: Some(advanced.reports.windows_per_app),
             ngl: Some(advanced.sidecar.ngl),
             device: Some(advanced.sidecar.device.clone()),
             ctx_size: Some(advanced.sidecar.ctx_size),
@@ -453,6 +462,15 @@ impl RunAdvancedSnapshot {
         }
         if let Some(value) = self.run_deadline_secs {
             effective.reports.run_deadline_secs = value;
+        }
+        if let Some(value) = self.dwell_cap_secs {
+            effective.reports.dwell_cap_secs = value;
+        }
+        if let Some(value) = self.group_min_secs {
+            effective.reports.group_min_secs = value;
+        }
+        if let Some(value) = self.windows_per_app {
+            effective.reports.windows_per_app = value;
         }
         if let Some(value) = self.ngl {
             effective.sidecar.ngl = value;
@@ -535,6 +553,9 @@ fn legacy_advanced(snapshot: &str) -> Option<RunAdvancedSnapshot> {
         reply_budget: None,
         first_token_timeout_secs: None,
         run_deadline_secs: None,
+        dwell_cap_secs: None,
+        group_min_secs: None,
+        windows_per_app: None,
         ngl: legacy.sidecar_ngl,
         device,
         ctx_size: legacy.sidecar_ctx_size,
@@ -3297,6 +3318,8 @@ mod tests {
                 pass_retries: 0,
                 frames_unsummarized: 0,
                 evidence_unreadable: false,
+                no_cited_line: false,
+                items_removed: 0,
             },
             model: Some("local-model".into()),
         };
@@ -3892,6 +3915,8 @@ mod tests {
                 pass_retries: 0,
                 frames_unsummarized: 0,
                 evidence_unreadable: false,
+                no_cited_line: false,
+                items_removed: 0,
             },
             model: Some("local-model".into()),
             daily_run_ids: vec!["daily-run-a".into(), "daily-run-b".into()],
@@ -3917,6 +3942,9 @@ mod tests {
                     map_reduce_min_frames: 24,
                     reply_budget: traits::ReportsAdvanced::default().reply_budget,
                     first_token_timeout_secs: 120,
+                    dwell_cap_secs: 120,
+                    group_min_secs: 120,
+                    windows_per_app: 3,
                 },
             },
             || async {
@@ -4172,6 +4200,8 @@ mod tests {
             pass_retries: 0,
             frames_unsummarized: frames_sampled - frames_summarized,
             evidence_unreadable: false,
+            no_cited_line: false,
+            items_removed: 0,
         }
     }
 

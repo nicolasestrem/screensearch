@@ -213,6 +213,7 @@ fn build_context(sessions: &[SessionSummaryInput]) -> Vec<RetrievedChunk> {
                 // Normalization grounds on summaries, not on session context: its prompt
                 // bytes stay exactly what they were before Ask v2 (`03 §7i.2`).
                 session: None,
+                label: traits::ChunkLabel::Frame,
             }
         })
         .collect()
