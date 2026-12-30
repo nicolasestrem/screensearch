@@ -47,8 +47,8 @@ pub(super) struct CitedPeriod {
 struct NotesJob {
     /// Position among the active periods.
     period: usize,
+    key: WindowKey,
     heading: String,
-    own_window: bool,
     chunks: Vec<RetrievedChunk>,
 }
 
@@ -254,8 +254,8 @@ fn plan_jobs(
         for chunks in split_chunks_into_batches(chunks, per_batch) {
             jobs.push(NotesJob {
                 period,
+                key: group.key.clone(),
                 heading: heading.clone(),
-                own_window: matches!(group.key, WindowKey::Window { .. }),
                 chunks,
             });
         }
@@ -267,10 +267,10 @@ fn plan_jobs(
 #[derive(Clone)]
 struct NoteBlock {
     period: usize,
+    /// The group the notes are on. The heading cannot stand in for it: it is display text with
+    /// a cut title, and two windows of a period can share it.
+    key: WindowKey,
     heading: String,
-    /// The notes are on one window that was on screen long enough to stand alone, not on a
-    /// shared group.
-    own_window: bool,
     lines: Vec<CitedLine>,
 }
 
@@ -343,7 +343,7 @@ fn split_parts(blocks: Vec<NoteBlock>, content_budget: usize) -> Vec<Vec<NoteBlo
 fn left_out<'a>(
     blocks: &'a [NoteBlock],
     written: &[CitedLine],
-    key: impl Fn(&'a NoteBlock) -> Option<(usize, Option<&'a str>)>,
+    key: impl Fn(&'a NoteBlock) -> Option<(usize, Option<&'a WindowKey>)>,
 ) -> Vec<CitedLine> {
     let cited: HashSet<i64> = written
         .iter()
@@ -447,8 +447,8 @@ pub(super) async fn run_cited(
         } else {
             blocks.push(NoteBlock {
                 period: job.period,
+                key: job.key,
                 heading: job.heading,
-                own_window: job.own_window,
                 lines: notes.lines,
             });
         }
@@ -511,9 +511,8 @@ pub(super) async fn run_cited(
         lines.extend(blocks.into_iter().flat_map(|block| block.lines));
     }
     lines.extend(left_out(&all_blocks, &lines, |block| {
-        block
-            .own_window
-            .then_some((block.period, Some(block.heading.as_str())))
+        // A window that was on screen long enough to stand alone, not a shared group.
+        matches!(block.key, WindowKey::Window { .. }).then_some((block.period, Some(&block.key)))
     }));
     lines.extend(left_out(&all_blocks, &lines, |block| {
         Some((block.period, None))
@@ -716,6 +715,18 @@ mod tests {
         text: &str,
         role: Option<TextRole>,
     ) -> i64 {
+        let title = format!("{app} window");
+        frame_titled(store, minute, monitor, (app, &title), text, role).await
+    }
+
+    async fn frame_titled(
+        store: &SqliteStore,
+        minute: i64,
+        monitor: u32,
+        (app, title): (&str, &str),
+        text: &str,
+        role: Option<TextRole>,
+    ) -> i64 {
         let id = store
             .insert_frame(NewFrame {
                 captured_at: minute * 60_000,
@@ -725,7 +736,7 @@ mod tests {
                 image_path: format!("frames/{minute}-{monitor}.jpg"),
                 content_hash: format!("h{minute}-{monitor}"),
                 app_hint: Some(app.into()),
-                window_title: Some(format!("{app} window")),
+                window_title: Some(title.into()),
                 browser_url: None,
                 capture_trigger: None,
             })
@@ -918,6 +929,50 @@ mod tests {
                 format!("- 00:00: note [frame {}]", first_frames[0]),
                 format!("- 00:10: note [frame {}]", first_frames[1]),
                 format!("- 00:20: all about one thing [frame {last}]"),
+            ]
+        );
+    }
+
+    /// Two windows whose shown titles are cut to the same text are still two windows.
+    #[tokio::test]
+    async fn a_left_out_window_is_not_mistaken_for_one_with_the_same_heading() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let prefix = "long shared title ".repeat(6);
+        let mut first_frames = Vec::new();
+        for (window, name) in ["alpha", "beta", "gamma"].into_iter().enumerate() {
+            let title = format!("{prefix}{name}");
+            for minute in 0..4 {
+                let at = window as i64 * 10 + minute;
+                let id = frame_titled(&store, at, 0, ("Code", &title), "some work", None).await;
+                if minute == 0 {
+                    first_frames.push(id);
+                }
+            }
+        }
+        let cited = first_frames[0];
+        let model = Model::new(move |system: &str, context: &[RetrievedChunk]| {
+            if system == ACTIVITY_SYSTEM_PROMPT {
+                format!("- all about one thing [frame {cited}]")
+            } else {
+                obedient(system, context)
+            }
+        });
+        let output = memory(&store, &model, 60).await.unwrap();
+        let notes = model.prompts(NOTES_SYSTEM_PROMPT);
+        let headings: Vec<_> = notes.iter().map(|p| p.lines().next()).collect();
+        assert_eq!(headings.len(), 3);
+        assert_eq!(headings[0], headings[1], "the headings must collide");
+        let lines: Vec<&str> = output
+            .markdown
+            .lines()
+            .filter(|line| line.starts_with("- "))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                format!("- 00:00: all about one thing [frame {cited}]"),
+                format!("- 00:10: note [frame {}]", first_frames[1]),
+                format!("- 00:20: note [frame {}]", first_frames[2]),
             ]
         );
     }

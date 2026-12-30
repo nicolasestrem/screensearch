@@ -68,6 +68,26 @@ hold quoted text or repeat the quote. For the longest day and for the week the l
 **Not verified.** The Default answer tier (not installed); a Telegram send (switched off in the trial;
 the digest is covered by tests); other models.
 
+**Review follow-up (PR #200).** The step that restores a window the activity pass left out recognised
+windows by their heading. A heading is display text with a title cut at 80 characters, so two windows of a
+period could share one; a line about the first then hid the loss of the second, and the report stayed OK.
+Windows are now recognised by their full key. The new test
+`a_left_out_window_is_not_mistaken_for_one_with_the_same_heading`, before the fix and in the gate after it:
+
+```text
+  left: ["- 00:00: all about one thing [frame 1]", "- 00:20: note [frame 9]"]
+ right: ["- 00:00: all about one thing [frame 1]", "- 00:10: note [frame 5]", "- 00:20: note [frame 9]"]
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 374 filtered out
+
+FMT_OK
+clippy exit 0
+test exit 0
+91 suites passed=2030 failed=0 ignored=18
+BINDINGS_CLEAN
+```
+
+The replays above were not repeated for this change.
+
 ### 2026-12-30 - Report quality arc: replay tool and baseline (`06` #173-#176, A167 proposed)
 
 Branch `report-quality-2026-12`. No product code: the branch holds the A167 proposal and a dev-only
