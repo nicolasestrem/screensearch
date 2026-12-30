@@ -2462,7 +2462,8 @@ unchanged. Redact Bot API request URLs, including token-bearing path segments, f
 Derive a concise digest from `SavedReport.markdown` and its window/status/coverage; never invoke
 a second model. OK sends; PARTIAL sends with a prominent limitation that names its reason. The
 computed section is sent as plain lines, not as a table. Item quotes are screen text and are never
-sent (amended 2026-12, `06` #174). NO_DATA/BLOCKED/FAILED do
+sent (amended 2026-12, `06` #174); quoted text of 15 letters or digits or more in any other line
+is replaced by an ellipsis for the same reason. NO_DATA/BLOCKED/FAILED do
 not send; persist skipped delivery with the precise reason. Mask supported patterns for API
 keys/bearer tokens/password assignments before output. State that masking is not comprehensive
 PII detection; existing capture exclusions remain relevant. Do not claim arbitrary secrets are

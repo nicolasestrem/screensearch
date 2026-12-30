@@ -433,7 +433,7 @@ async fn generate_report_scoped(
         let Some(done) =
             run_map_reduce(&mut runner, groups, &final_prompt, budget, progress).await?
         else {
-            return Ok(empty_output(periods_total));
+            return Ok(blank_output(periods_total, &runner));
         };
         (done.markdown, done.frame_ids, ReportMode::MapReduce)
     };
@@ -523,7 +523,7 @@ async fn generate_memory_report(
     )
     .await?
     else {
-        return Ok(empty_output(grid.len() as u32));
+        return Ok(blank_output(grid.len() as u32, &runner));
     };
     let covered = grid
         .iter()
@@ -653,7 +653,7 @@ pub async fn generate_weekly_synthesis(
     )
     .await?
     else {
-        return Ok(empty_output(days.len() as u32));
+        return Ok(blank_output(days.len() as u32, &runner));
     };
     let covered = days
         .iter()
@@ -2209,6 +2209,18 @@ fn empty_output(periods_total: u32) -> ReportOutput {
         evidence_unreadable: false,
         no_cited_line: false,
         items_removed: 0,
+    }
+}
+
+/// An empty output that keeps what the model was asked: the service tells "nothing to read"
+/// from "the model wrote nothing" by the pass count.
+fn blank_output(periods_total: u32, runner: &PassRunner<'_>) -> ReportOutput {
+    ReportOutput {
+        passes: runner.passes,
+        pass_ceiling_reached: runner.ceiling,
+        blank_passes: runner.blank,
+        pass_retries: runner.retries,
+        ..empty_output(periods_total)
     }
 }
 

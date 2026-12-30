@@ -930,7 +930,7 @@ mod tests {
                 bail!("the model crashed");
             }
             tx.send(AnswerDelta::Token {
-                text: "# Report\n\nWrote the budget.".into(),
+                text: "# Report\n\n- Wrote the budget. [frame 1]".into(),
             })
             .await?;
             for chunk in context {

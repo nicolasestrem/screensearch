@@ -459,7 +459,7 @@ mod tests {
                     height: 1,
                     image_path: "unused.jpg".into(),
                     content_hash: captured_at.to_string(),
-                    app_hint: None,
+                    app_hint: Some("Code".into()),
                     window_title: None,
                     browser_url: None,
                     capture_trigger: None,
@@ -508,7 +508,13 @@ mod tests {
                 &AtomicBool::new(false),
             )
             .await;
-            assert!(matches!(result, Err(ReportError { code, .. }) if code == "GENERATION_FAILED"));
+            let error = result.err().expect("blank text is a failure");
+            assert_eq!(error.code, "GENERATION_FAILED");
+            assert!(
+                error.message.contains("no usable text"),
+                "{}",
+                error.message
+            );
         }
         let no_match = execute(
             &store,

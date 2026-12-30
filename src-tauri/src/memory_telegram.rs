@@ -153,7 +153,7 @@ fn digest_body(markdown: &str, daily_run_ids: &[String]) -> String {
                     out.push(time_line(line));
                 }
             }
-            _ => out.push((*line).to_string()),
+            _ => out.push(without_quoted_text(line)),
         }
     }
     if let Some(at) = items_at {
@@ -193,6 +193,38 @@ fn digest_body(markdown: &str, daily_run_ids: &[String]) -> String {
         }
     }
     out.join("\n")
+}
+
+/// Quoted text this long is taken for screen text, as in the engine's quote check (`03 §8c`).
+/// A shorter one is a name or a title.
+const SCREEN_QUOTE_CHARS: usize = 15;
+
+/// A line with the text between its first and its last quotation mark left out, when that is
+/// long enough to be text from the screen (`03 §8d`). One mark alone may be a quote cut short,
+/// so everything after it goes, up to the line's citations.
+fn without_quoted_text(line: &str) -> String {
+    let Some((open, mark)) = line.char_indices().find(|(_, c)| is_quotation_mark(*c)) else {
+        return line.to_string();
+    };
+    let start = open + mark.len_utf8();
+    let end = match line.rfind(is_quotation_mark) {
+        Some(close) if close > open => close,
+        _ => ["[frame ", "(daily run ", "(session "]
+            .iter()
+            .filter_map(|citation| line[start..].find(citation))
+            .min()
+            .map_or(line.len(), |at| start + at),
+    };
+    let quoted = line[start..end].chars().filter(|c| c.is_alphanumeric());
+    if quoted.count() < SCREEN_QUOTE_CHARS {
+        return line.to_string();
+    }
+    let gap = if line[end..].starts_with(['[', '(']) {
+        " "
+    } else {
+        ""
+    };
+    format!("{}\u{2026}{gap}{}", &line[..start], &line[end..])
 }
 
 /// One computed table row as `Code, main.rs: 1 h 05 min (09:12 to 11:40)`. A row of any
@@ -1164,6 +1196,34 @@ mod tests {
             let digest = body_of(&run);
             assert!(!digest.contains("SCREEN"));
             assert!(digest.ends_with("[Digest shortened; full report saved locally]"));
+        }
+    }
+
+    #[test]
+    fn screen_text_quoted_in_an_activity_line_is_not_sent() {
+        for (line, sent) in [
+            (
+                "- 10:05: Read \"SCREEN words are secret here\" in Mail [frame 1]",
+                "- 10:05: Read \"\u{2026}\" in Mail [frame 1]",
+            ),
+            (
+                "- 10:05: Read \u{ab} SCREEN \"words\" are secret \u{bb} [frame 1] (daily run d1)",
+                "- 10:05: Read \u{ab}\u{2026}\u{bb} [frame 1] (daily run d1)",
+            ),
+            (
+                "- 10:05: Read \"SCREEN words are secret here [frame 1]",
+                "- 10:05: Read \"\u{2026} [frame 1]",
+            ),
+            (
+                "- 10:05: Tested the \"Blue Kite\" card on the user's phone [frame 1]",
+                "- 10:05: Tested the \"Blue Kite\" card on the user's phone [frame 1]",
+            ),
+        ] {
+            let body =
+                format!("## Activity\n\n{line}\n\n## {REPORT_ITEMS_HEADING}\n\n{REPORT_NO_ITEMS}");
+            let digest = digest_body(&body, &["d1".into()]);
+            assert!(digest.contains(sent), "{digest}");
+            assert!(!digest.contains("SCREEN"), "{digest}");
         }
     }
 }
