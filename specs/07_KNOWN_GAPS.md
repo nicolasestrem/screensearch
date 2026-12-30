@@ -546,8 +546,13 @@ installation.
   days recorded. Correct by that rule, confusing to read.
 - **The insights read stops at 1,000 rows before the date filter.** Owner: agent. Status: open, small. With
   more rows than that, an insight that belongs to the window can be missed.
-- **A session recap estimates time from the session's own captures only.** Owner: none. Status: accepted.
-  A gap to a capture outside the session is not counted, so the estimate can be slightly low.
+- **A weekly line whose own words name another day of the week is removed.** Owner: maintainer. Status:
+  open. `03 §8e` asks a line to be traceable to the day it names, so "send it by Wednesday's date" goes,
+  even when it is a due date. A date inside the checked quote no longer counts.
+- **A run queued before the upgrade keeps its rule number.** Owner: none. Status: accepted. It can get the
+  new no-activity reason while its note still says `coverage_rule: 2`.
+- **Reports with a focus prompt skip the selection rules.** Owner: maintainer. Status: open. They keep the
+  relevance search, so left-out apps, film windows and other screens are not limited there.
 - **Frames whose only text is window chrome have no focus mark.** Owner: agent. Status: open, small. Their
   role is `chrome` or missing, so they are "undetermined" and keep the stored app and title. `unknown`
   also covers a focused window that capture could not resolve, which then reads as another screen.

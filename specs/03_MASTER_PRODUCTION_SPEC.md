@@ -2105,7 +2105,9 @@ for that increment.
     frame: its title names YouTube, Netflix, Prime Video, Twitch or Disney+, or the app is VLC.
     Frames from another screen form their own group per period, with up to 3 frames. LockApp,
     SearchHost, ShellHost, StartMenuExperienceHost and captures with no app are left out. Groups
-    are merged, smallest first, until the plan fits `MAX_REPORT_PASSES`; a Recall report, whose
+    are merged, smallest first, until each can have a frame of the quota and the plan fits
+    `MAX_REPORT_PASSES`; the plan leaves two passes free for retries. Another screen is never
+    merged with other groups: when only one group per period fits, it is left out. A Recall report, whose
     passes follow the amount of text, lowers the quotas instead. Frames without text never use
     quota. A focus-prompt report keeps its relevance search.
   - *Computed section* (amended 2026-12, `06` #173). Every report opens with a section written by code, never by the
@@ -2114,13 +2116,16 @@ for that increment.
     `reports.dwell_cap_secs`; what lies beyond the cap is unknown and is not counted. It is
     labelled as an estimate. It is not a score, carries no percentage of a day, and makes no
     claim about time without captures (`§7f.2`). What the selection leaves out is left out here
-    too. Windows below `reports.group_min_secs` are summed per app, and apps below it in one
-    row. The section has its own heading, outside the Activity and item headings, so promotion
+    too. An app shows its `reports.windows_per_app` largest windows of at least
+    `reports.group_min_secs`; its other windows are summed in one row, and apps below that time in
+    one row together. A session recap lists the session's own windows, and any later capture ends
+    a window's time. The section has its own heading, outside the Activity and item headings, so promotion
     and the citation check never read it as items.
   - *Labelled material* (amended 2026-12, `06` #173). Each piece of text a report pass reads carries its frame id, app
     and window title. The model never writes clock times: in a durable or weekly report, code
     writes the local time of the cited frame in front of each line and puts the lines in time
-    order. A frame counts as showing the focused window when it has a `content`, `background` or
+    order. A model line that names a clock time is kept only when that time stands in the text of a
+    frame it cites; otherwise it is removed and counted. A frame counts as showing the focused window when it has a `content`, `background` or
     `system` span, or UI Automation text. A frame with only `unknown` spans shows another
     screen: it is labelled "another screen" and never carries the focused window's app or title.
     Summaries passed on to a later pass are given as notes that keep their frame ids; they are
@@ -2353,7 +2358,8 @@ compatible; the daily-memory output framing uses the actual dated window, never 
 
 **Cited lines (amended 2026-12, `06` #173).** A durable report is written in two steps. The model takes short notes per
 window; from the notes it writes the activity bullets. A long window writes its Activity in
-parts, so notes are not cut to fit one pass. Every Activity bullet cites, as `[frame N]`, a frame
+parts, so notes are not cut to fit one pass; notes that no pass could turn into bullets stand as
+they are, and a report of a single notes pass uses its notes as the bullets. Every Activity bullet cites, as `[frame N]`, a frame
 the run showed to the model; a bullet that does not is removed. A window with its own group that
 the written bullets leave out keeps its first note, and so does an active period that no bullet
 speaks for. When a window gave no note that cites one of its captures, its uncited lines count as
@@ -2361,7 +2367,8 @@ removed. Code writes the headings; the model writes only
 the lines under them. A report written by the built-in model has one item list, headed "Possible
 decisions and follow-ups", in place of the three item headings. It holds at most 10 lines. Every
 line carries the cited frame's local time and a short exact quote, and code checks that the quote
-stands in the cited frame's stored text (letters and digits only, case ignored). An item that
+stands in the cited frame's stored text (letters and digits only, case ignored; at least 15 of
+them). A line that ends in an item quote but is no valid item is removed, never read as activity. An item that
 fails either check is removed before saving, and the note states how many lines were removed. Items
 are taken from the window notes; a later pass may select among them but never rewrites them. A
 quote proves the words were on screen, not that they are a decision; the heading says "possible"

@@ -50,7 +50,7 @@ use traits::{
 };
 
 use crate::report_facts::{computed_section, local_clock, window_groups, FactsConfig, WindowGroup};
-use crate::report_notes::{cites_any, normalize, spread, ShownFrame, ShownFrames};
+use crate::report_notes::{cited_frames, cites_any, normalize, spread, ShownFrame, ShownFrames};
 
 mod cited;
 
@@ -264,7 +264,7 @@ async fn generate_report_scoped(
     // --- Stored frame rows: labels, time on screen, selection (`03 §8b`) ---
     let rows = match &scope {
         CoverageScope::TimeRange => window_rows(store, start, end).await?,
-        CoverageScope::Session(ids) => store.report_frames_by_ids(ids).await?,
+        CoverageScope::Session(ids) => session_rows(store, ids, cfg.dwell_cap_secs).await?,
     };
     let facts = FactsConfig::from(&cfg);
     let time_section = computed_section(&rows, facts, timezone);
@@ -808,15 +808,10 @@ struct WeeklyDayProvenance<'a> {
 impl WeeklyDayProvenance<'_> {
     /// Whether `text` cites at least one of this day's provenance tokens.
     fn cited_in(&self, text: &str) -> bool {
+        let frames = cited_frames(text);
         self.run_ids.iter().any(|id| mentions_run_id(text, id))
-            || self
-                .frame_ids
-                .iter()
-                .any(|id| mentions_numeric_id(text, *id))
-            || self
-                .session_ids
-                .iter()
-                .any(|id| mentions_numeric_id(text, *id))
+            || self.frame_ids.iter().any(|id| frames.contains(id))
+            || self.session_ids.iter().any(|id| cites_session(text, *id))
     }
 }
 
@@ -859,14 +854,19 @@ fn mentions_run_id(text: &str, id: &str) -> bool {
     })
 }
 
-/// Whole-number match for a frame or session ID: only an adjacent digit makes it part
-/// of a larger number, so `frame 101`, `[101]` and `101, 102` all cite 101.
-fn mentions_numeric_id(text: &str, id: i64) -> bool {
+/// Whether `text` cites `session N` (or `sessions N`). A bare number is no citation: every
+/// weekly line opens with a date and a time, whose digits would match a small ID.
+fn cites_session(text: &str, id: i64) -> bool {
     let id = id.to_string();
-    text.match_indices(id.as_str()).any(|(at, matched)| {
-        let before = text[..at].chars().next_back();
-        let after = text[at + matched.len()..].chars().next();
-        !before.is_some_and(|c| c.is_ascii_digit()) && !after.is_some_and(|c| c.is_ascii_digit())
+    let words: Vec<&str> = text
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    words.windows(2).any(|pair| {
+        matches!(
+            pair[0].to_ascii_lowercase().as_str(),
+            "session" | "sessions"
+        ) && pair[1] == id
     })
 }
 
@@ -1012,6 +1012,16 @@ fn section_items(markdown: &str, wanted: impl Fn(&str) -> bool) -> Vec<String> {
     items
 }
 
+/// An item line without the `("quote")` that code wrote into it.
+fn without_item_quote(item: &str) -> String {
+    match (item.find("(\""), item.rfind("\")")) {
+        (Some(open), Some(close)) if open < close => {
+            format!("{}{}", &item[..open], &item[close + 2..])
+        }
+        _ => item.to_string(),
+    }
+}
+
 /// Whether one promotable item is traceable (`03 §8e`): an item that names a consumed
 /// local date must cite that day's provenance; an item that names no date must cite at
 /// least one consumed day's. An item naming a date that no consumed daily owns has no
@@ -1020,6 +1030,8 @@ fn weekly_item_is_traceable(
     item: &str,
     days: &std::collections::BTreeMap<String, WeeklyDayProvenance<'_>>,
 ) -> bool {
+    // A checked item's quote is screen text. A date in it, such as a due date, claims nothing.
+    let item = &without_item_quote(item);
     let mut names_day = false;
     for (date, day) in days {
         if mentions_local_date(item, date) {
@@ -1039,7 +1051,7 @@ fn weekly_item_is_traceable(
 /// top-level item naming a consumed local date is a day claim and must cite the same day.
 /// The service enforces the result as `GENERATION_FAILED`, so uncited prose is never
 /// persisted as a successful synthesis. Run IDs count only as whole tokens; frame and
-/// session IDs only when not part of a larger number.
+/// session IDs only when written as a citation.
 pub(crate) fn weekly_cites_consumed_daily(markdown: &str, consumed: &[ReportRun]) -> bool {
     let days = weekly_day_provenance(consumed);
     if days.is_empty() {
@@ -1064,6 +1076,7 @@ pub(crate) fn weekly_cites_consumed_daily(markdown: &str, consumed: &[ReportRun]
     // Each day claim: an item that names a consumed local date must cite that day. Prose
     // (a window-bounds line, a section banner) is not an item and cannot be promoted.
     !weekly_items(markdown).iter().any(|item| {
+        let item = &without_item_quote(item);
         days.iter()
             .any(|(date, day)| mentions_local_date(item, date) && !day.cited_in(item))
     })
@@ -1193,6 +1206,31 @@ async fn window_rows(store: &dyn Store, start: i64, end: i64) -> Result<Vec<Repo
     for (from, to) in uniform_periods(start, end, grid_size(start, end, MAX_PERIODS)) {
         rows.extend(store.report_frames_in_range(from, to).await?);
     }
+    Ok(rows)
+}
+
+/// A session's frames, with every other capture of its span as an empty row: a window's time
+/// ends at the next capture, whoever owns that one (`03 §8b` Computed section).
+async fn session_rows(
+    store: &dyn Store,
+    ids: &[i64],
+    dwell_cap_secs: u32,
+) -> Result<Vec<ReportFrame>> {
+    let own = store.report_frames_by_ids(ids).await?;
+    let times: HashSet<i64> = own.iter().map(|row| row.captured_at).collect();
+    let (Some(first), Some(last)) = (times.iter().min(), times.iter().max()) else {
+        return Ok(own);
+    };
+    let until = last.saturating_add(i64::from(dwell_cap_secs) * 1_000);
+    let mut rows = window_rows(store, *first, until).await?;
+    rows.retain(|row| !times.contains(&row.captured_at));
+    for row in &mut rows {
+        row.app_hint = None;
+        row.window_title = None;
+        row.text_len = 0;
+    }
+    rows.extend(own);
+    rows.sort_by_key(|row| (row.captured_at, row.frame_id));
     Ok(rows)
 }
 
@@ -4034,6 +4072,48 @@ mod tests {
         assert!(output.markdown.contains("prepared the plan"));
         assert!(!output.markdown.contains("moved to"));
         assert!(output.items_removed >= 1);
+    }
+
+    #[test]
+    fn digits_of_a_date_are_not_a_citation() {
+        let dates = week_dates();
+        let ok = ReportOutcome::Ok;
+        let mut monday = weekly_run("daily-mon", 0, DAY_MS, &dates[0], vec![101], false, ok);
+        monday.result.as_mut().unwrap().session_ids = vec![12];
+        let tuesday = weekly_run("daily-tue", 0, DAY_MS, &dates[1], vec![202], false, ok);
+        let runs = [monday, tuesday];
+        let days = weekly_day_provenance(&runs);
+        let line = |end: &str| format!("{} 09:12: agreed on {} {end}", dates[1], dates[0]);
+        for (end, holds) in [
+            ("[frame 202] (daily run daily-tue)", false),
+            ("[frame 202] [frame 101] (daily run daily-tue)", true),
+            ("(daily run daily-tue) (session 12)", true),
+        ] {
+            assert_eq!(weekly_item_is_traceable(&line(end), &days), holds, "{end}");
+        }
+        // A due date inside a checked quote names no day of the report.
+        let item = format!(
+            "{} 09:12: Send it (\"send it by {}\") [frame 202] (daily run daily-tue)",
+            dates[1], dates[0]
+        );
+        assert!(weekly_item_is_traceable(&item, &days));
+    }
+
+    #[tokio::test]
+    async fn a_session_table_ends_a_window_at_the_next_capture_of_any_session() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut own = Vec::new();
+        for minute in 0..10 {
+            let app = if minute % 2 == 0 { "Code" } else { "chrome" };
+            let ids = seed_window(&store, minute * 60_000, 1, app).await;
+            if app == "Code" {
+                own.extend(ids);
+            }
+        }
+        let rows = session_rows(&store, &own, 120).await.unwrap();
+        let section = computed_section(&rows, FactsConfig::from(&cfg()), Some("Etc/UTC"));
+        assert!(section.contains("| Code | main.rs | 5 min |"), "{section}");
+        assert!(!section.contains("chrome"));
     }
 
     /// A week of saved dailies: `quiet` measured nothing, `locked` saw only the lock screen.

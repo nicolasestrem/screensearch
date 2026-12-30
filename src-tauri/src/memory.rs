@@ -1660,6 +1660,8 @@ fn index_topic(bytes: &[u8]) -> String {
             && !line.starts_with(IN_PROGRESS_LEAD.trim_end())
             && !line.ends_with(COUNTS_LINE_END)
             && !is_removed_lines_sentence(line)
+            && *line != REPORT_NO_ACTIVITY
+            && *line != REPORT_NO_ITEMS
     });
     line.map(|line| {
         format!(
@@ -4605,6 +4607,10 @@ mod tests {
             topic(CITED_BODY, ReportOutcome::Ok),
             " — 09:12: Fixed the parser in main.rs frame 1"
         );
+        let empty = format!(
+            "## Activity\n\n{REPORT_NO_ACTIVITY}\n\n## Possible decisions and follow-ups\n\n{REPORT_NO_ITEMS}"
+        );
+        assert_eq!(topic(&empty, ReportOutcome::Partial), "");
         assert_eq!(
             topic(
                 &format!("**In-progress coverage:** as of noon.\n\n**Partial coverage:** {UNTRACED}.\n\n{CITED_BODY}"),

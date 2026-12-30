@@ -17,7 +17,7 @@ const LOCK_APP: &str = "lockapp";
 const VIDEO_TITLES: [&str; 5] = ["youtube", "netflix", "prime video", "twitch", "disney+"];
 const VIDEO_APP: &str = "vlc";
 /// Most frames one period gives from other screens.
-const OTHER_SCREEN_FRAMES: usize = 3;
+pub(crate) const OTHER_SCREEN_FRAMES: usize = 3;
 /// Longest window title shown, in characters.
 const TITLE_CHARS: usize = 80;
 const MINUTE_MS: i64 = 60_000;
@@ -331,37 +331,41 @@ fn thin_video_windows(frames: &mut Vec<ReportFrame>) {
 }
 
 /// Folds the smallest groups together until at most `max_groups` remain. Keeps order by first
-/// frame. Another screen is folded only when a single group may remain.
+/// frame. Another screen is never folded in, or its text would take the frames of the focused
+/// windows: when a single group may remain, it is left out instead.
 pub(crate) fn merge_smallest(groups: Vec<WindowGroup>, max_groups: usize) -> Vec<WindowGroup> {
     let max_groups = max_groups.max(1);
     if groups.len() <= max_groups {
         return groups;
     }
-    // One at most for a period; counted so that more of them cannot exceed the limit.
-    let other_screens = groups
-        .iter()
-        .filter(|group| group.key == WindowKey::OtherScreen)
-        .count();
     let (mut kept, mut rest): (Vec<_>, Vec<_>) = groups
         .into_iter()
-        .partition(|group| max_groups > other_screens && group.key == WindowKey::OtherScreen);
-    rest.sort_by_key(|group| Reverse(group.est_ms));
-    let mut folded = rest.split_off(max_groups - kept.len() - 1);
-    let key = folded_key(&folded);
-    // A larger group that already has the new key joins, so no key appears twice.
-    let (same, larger): (Vec<_>, Vec<_>) = rest.into_iter().partition(|group| group.key == key);
-    folded.extend(same);
-    kept.extend(larger);
-    kept.push(WindowGroup {
-        key,
-        est_ms: folded.iter().map(|group| group.est_ms).sum(),
-        video: folded.iter().all(|group| group.video),
-        frames: {
-            let mut frames: Vec<_> = folded.into_iter().flat_map(|group| group.frames).collect();
-            frames.sort_by_key(time_order);
-            frames
-        },
-    });
+        .partition(|group| group.key == WindowKey::OtherScreen);
+    if max_groups <= kept.len() {
+        kept.clear();
+    }
+    let room = max_groups - kept.len();
+    if rest.len() > room {
+        rest.sort_by_key(|group| Reverse(group.est_ms));
+        let mut folded = rest.split_off(room - 1);
+        let key = folded_key(&folded);
+        // A larger group that already has the new key joins, so no key appears twice.
+        let (same, larger): (Vec<_>, Vec<_>) = rest.into_iter().partition(|group| group.key == key);
+        folded.extend(same);
+        rest = larger;
+        rest.push(WindowGroup {
+            key,
+            est_ms: folded.iter().map(|group| group.est_ms).sum(),
+            video: folded.iter().all(|group| group.video),
+            frames: {
+                let mut frames: Vec<_> =
+                    folded.into_iter().flat_map(|group| group.frames).collect();
+                frames.sort_by_key(time_order);
+                frames
+            },
+        });
+    }
+    kept.extend(rest);
     sort_by_first_frame(&mut kept);
     kept
 }
@@ -960,7 +964,8 @@ mod tests {
         for max_groups in [0, 1] {
             let one = merge_smallest(groups(), max_groups);
             assert_eq!(times(&one), [(WindowKey::BriefVisits, 19 * MIN)]);
-            assert_eq!(ids(&one[0]), [0, 1, 10, 11, 15, 20, 21, 30, 31]);
+            // Another screen (frame 15) never takes the frames of the focused windows.
+            assert_eq!(ids(&one[0]), [0, 1, 10, 11, 20, 21, 30, 31]);
         }
         assert!(merge_smallest(Vec::new(), 3).is_empty());
         // Groups of two periods put together still respect every limit.
@@ -968,7 +973,8 @@ mod tests {
         for max_groups in 1..=10 {
             let merged = merge_smallest(two_periods.clone(), max_groups);
             assert!(merged.len() <= max_groups);
-            assert_eq!(merged.iter().map(|g| g.frames.len()).sum::<usize>(), 18);
+            let held: usize = merged.iter().map(|g| g.frames.len()).sum();
+            assert_eq!(held, if max_groups <= 2 { 16 } else { 18 });
         }
     }
 

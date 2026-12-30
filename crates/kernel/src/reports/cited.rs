@@ -17,7 +17,9 @@ use super::{
     BlankFinalPass, PassBudget, PassRunner, PassStage, ReportProgress, ShownFrame, ShownFrames,
     MAX_REPORT_PASSES, MIN_FRAMES_PER_PERIOD,
 };
-use crate::report_facts::{merge_smallest, select_frames, WindowGroup, WindowKey};
+use crate::report_facts::{
+    merge_smallest, select_frames, WindowGroup, WindowKey, OTHER_SCREEN_FRAMES,
+};
 use crate::report_notes::{
     activity_bullets, assemble, candidate_list, dedupe_items, item_bullets, parse_activity,
     parse_notes, select_items, spread, CitedLine, Item, ACTIVITY_SYSTEM_PROMPT,
@@ -27,8 +29,10 @@ use crate::report_notes::{
 /// Note lines one activity pass reads. Beyond this a small model merges away whole windows,
 /// so a long window is written in parts instead (`03 §8c`).
 const NOTE_LINES_PER_PART: usize = 40;
-/// Activity lines the notes prompt asks for, at most, per pass.
-const NOTE_LINES_PER_PASS: usize = 5;
+/// Note lines per pass the plan allows for. The prompt asks for 5 at most; some replies run over.
+const NOTE_LINES_PER_PASS: usize = 8;
+/// Passes the plan leaves free for retries, so that a complete report does not end at the limit.
+const SPARE_PASSES: usize = 2;
 /// Item candidates one selection pass reads.
 const MAX_CANDIDATES: usize = 40;
 
@@ -168,7 +172,18 @@ fn planned_passes(periods: &[Vec<WindowGroup>], budget: PassBudget) -> usize {
     } else {
         (notes * NOTE_LINES_PER_PASS).div_ceil(NOTE_LINES_PER_PART)
     };
-    notes + parts + 1
+    notes + parts + 1 + SPARE_PASSES
+}
+
+/// How many groups `quota` can give a frame each, after the few frames of another screen.
+fn groups_within(groups: &[WindowGroup], quota: usize) -> usize {
+    let other = groups
+        .iter()
+        .find(|group| group.key == WindowKey::OtherScreen)
+        .map_or(0, |group| group.frames.len().min(OTHER_SCREEN_FRAMES));
+    (quota + usize::from(other > 0))
+        .saturating_sub(other)
+        .max(1)
 }
 
 /// Selects the frames to read (`03 §8b` Selection by window): each period's quota is shared by
@@ -181,29 +196,40 @@ pub(super) fn select_periods(
     merge_first: bool,
     planned: impl Fn(&[Vec<WindowGroup>]) -> usize,
 ) -> Vec<Vec<WindowGroup>> {
+    let select = |max_groups: usize, cap: usize| -> Vec<Vec<WindowGroup>> {
+        let of = |period: &CitedPeriod| {
+            let quota = period.quota.min(cap);
+            let room = max_groups.min(groups_within(&period.groups, quota));
+            select_frames(merge_smallest(period.groups.clone(), room), quota)
+        };
+        periods.iter().map(of).collect()
+    };
+    let fits = |selected: &[Vec<WindowGroup>]| planned(selected) <= MAX_REPORT_PASSES as usize;
     let floor = MIN_FRAMES_PER_PERIOD as usize;
     let mut max_groups = periods.iter().map(|p| p.groups.len()).max().unwrap_or(0);
     let mut cap = periods.iter().map(|p| p.quota).max().unwrap_or(0);
-    loop {
-        let selected: Vec<Vec<WindowGroup>> = periods
-            .iter()
-            .map(|period| {
-                let groups = merge_smallest(period.groups.clone(), max_groups.max(1));
-                select_frames(groups, period.quota.min(cap))
-            })
-            .collect();
-        if planned(&selected) <= MAX_REPORT_PASSES as usize {
-            return selected;
+    let mut selected = select(max_groups, cap);
+    if merge_first && !fits(&selected) {
+        // The most groups that fit, by halving: a month can hold hundreds of groups a day.
+        let (mut low, mut high) = (1, max_groups);
+        selected = select(low, cap);
+        while high - low > 1 {
+            let middle = low + (high - low) / 2;
+            let candidate = select(middle, cap);
+            if fits(&candidate) {
+                (low, selected) = (middle, candidate);
+            } else {
+                high = middle;
+            }
         }
-        if merge_first && max_groups > 1 {
-            max_groups -= 1;
-        } else if cap > floor {
-            cap = (cap * 3 / 4).max(floor);
-            max_groups = max_groups.min(cap);
-        } else {
-            return selected;
-        }
+        max_groups = low;
     }
+    while !fits(&selected) && cap > floor {
+        cap = (cap * 3 / 4).max(floor);
+        max_groups = max_groups.min(cap);
+        selected = select(max_groups, cap);
+    }
+    selected
 }
 
 /// One notes pass per window, or several when its text does not fit one.
@@ -310,49 +336,40 @@ fn split_parts(blocks: Vec<NoteBlock>, content_budget: usize) -> Vec<Vec<NoteBlo
     parts
 }
 
-/// The first note of every window that stands alone and that no `written` line cites. A small
-/// model drops whole windows when it merges notes; the report still names each of them.
-fn left_out(part: &[NoteBlock], written: &[CitedLine]) -> Vec<CitedLine> {
+/// The first note of everything that no written line cites, by `key` (`None`: not looked at).
+/// Used twice: for the windows that stand alone, because a small model drops whole windows when
+/// it merges notes; and for the active periods, because in a long range the groups of a day are
+/// merged and a day could vanish while it counts as covered (`03 §8c`).
+fn left_out<'a>(
+    blocks: &'a [NoteBlock],
+    written: &[CitedLine],
+    key: impl Fn(&'a NoteBlock) -> Option<(usize, Option<&'a str>)>,
+) -> Vec<CitedLine> {
     let cited: HashSet<i64> = written
         .iter()
         .flat_map(|line| line.frame_ids.iter().copied())
         .collect();
-    part.iter()
-        .filter(|block| block.own_window)
+    let mut told: HashSet<_> = blocks
+        .iter()
         .filter(|block| {
             let mut frames = block.lines.iter().flat_map(|line| &line.frame_ids);
-            !frames.any(|id| cited.contains(id))
+            frames.any(|id| cited.contains(id))
         })
+        .filter_map(&key)
+        .collect();
+    blocks
+        .iter()
+        .filter(|block| key(block).is_some_and(|key| told.insert(key)))
         .filter_map(|block| block.lines.first().cloned())
-        .collect()
-}
-
-/// The first note of every period that no line cites. In a long range the groups of a day are
-/// merged, so none of its windows stands alone, and a day could vanish while it counts as
-/// covered (`03 §8c`: every active period is represented).
-fn silent_periods(notes: &[(usize, CitedLine)], lines: &[CitedLine]) -> Vec<CitedLine> {
-    let cited: HashSet<i64> = lines
-        .iter()
-        .flat_map(|line| line.frame_ids.iter().copied())
-        .collect();
-    let mut told: HashSet<usize> = notes
-        .iter()
-        .filter(|(_, note)| note.frame_ids.iter().any(|id| cited.contains(id)))
-        .map(|(period, _)| *period)
-        .collect();
-    notes
-        .iter()
-        .filter(|(period, _)| told.insert(*period))
-        .map(|(_, note)| note.clone())
         .collect()
 }
 
 /// Selects, reads and writes a cited report. `None` when no notes pass returned text and no
 /// line was written by code.
 ///
-/// Losses keep the engine's accounting ([`PassRunner`]): a blank pass and the pass ceiling
-/// make the report PARTIAL. A failed activity pass falls back to the notes it was given,
-/// which are already checked, so the material is still in the report; a failed selection only
+/// Losses keep the engine's accounting ([`PassRunner`]): a blank pass, and windows left unread
+/// at the pass ceiling, make the report PARTIAL. A failed activity pass falls back to the notes
+/// it was given, which are already checked, so the material is still in the report; a failed selection only
 /// leaves the items in the notes' own order and is not a loss.
 pub(super) async fn run_cited(
     store: &dyn Store,
@@ -415,10 +432,12 @@ pub(super) async fn run_cited(
         read.extend(packed);
         items_removed += notes.removed;
         candidates.extend(notes.items);
-        if notes.lines.is_empty() {
-            // Nothing else in the report speaks for this window, so its untraceable lines are
-            // counted like any other removed line (`03 §8c`).
+        if notes.lines.is_empty() || total == 1 {
+            // Nothing else in the report speaks for this window, or its notes are the Activity
+            // section: untraceable lines count like any other removed line (`03 §8c`).
             items_removed += notes.uncited;
+        }
+        if notes.lines.is_empty() {
             tracing::warn!(
                 window = done,
                 windows = total,
@@ -440,17 +459,15 @@ pub(super) async fn run_cited(
 
     emit(progress, "Writing report", total, total);
     let mut lines: Vec<CitedLine> = Vec::new();
-    let all_notes: Vec<(usize, CitedLine)> = blocks
-        .iter()
-        .flat_map(|block| block.lines.iter().map(|line| (block.period, line.clone())))
-        .collect();
+    let all_blocks = blocks.clone();
     if blocks.len() > 1 {
         let content = budget.content_budget(ACTIVITY_SYSTEM_PROMPT, &framing.instruction);
         let parts = split_parts(blocks, content);
         let (count, mut blank) = (parts.len(), 0);
         for part in parts {
-            let reply = if runner.passes >= MAX_REPORT_PASSES {
-                runner.ceiling = true;
+            // The last pass is the item selection. When none is left for a part, its notes stand
+            // as they are: everything read is still in the report, so nothing is lost.
+            let reply = if runner.passes + 1 >= MAX_REPORT_PASSES {
                 None
             } else {
                 let chunks: Vec<RetrievedChunk> = part
@@ -469,14 +486,21 @@ pub(super) async fn run_cited(
                 blank += usize::from(reply.is_none());
                 reply
             };
-            let (written, removed) =
-                reply.map_or((Vec::new(), 0), |(text, _)| parse_activity(&text, shown));
+            let given: HashSet<i64> = part
+                .iter()
+                .flat_map(|block| &block.lines)
+                .flat_map(|line| line.frame_ids.iter().copied())
+                .collect();
+            let (written, removed) = reply.map_or((Vec::new(), 0), |(text, _)| {
+                parse_activity(&text, &given, shown)
+            });
             items_removed += removed;
             if written.is_empty() {
-                tracing::info!("an activity pass wrote nothing traceable; its notes are kept");
+                tracing::info!(
+                    "no activity pass wrote a traceable line for this part; its notes are kept"
+                );
                 lines.extend(part.into_iter().flat_map(|block| block.lines));
             } else {
-                lines.extend(left_out(&part, &written));
                 lines.extend(written);
             }
         }
@@ -486,7 +510,14 @@ pub(super) async fn run_cited(
     } else {
         lines.extend(blocks.into_iter().flat_map(|block| block.lines));
     }
-    lines.extend(silent_periods(&all_notes, &lines));
+    lines.extend(left_out(&all_blocks, &lines, |block| {
+        block
+            .own_window
+            .then(|| (block.period, Some(block.heading.as_str())))
+    }));
+    lines.extend(left_out(&all_blocks, &lines, |block| {
+        Some((block.period, None))
+    }));
 
     let items = choose_items(runner, candidates, shown, budget).await?;
     let mut keep = |line: &String| {
@@ -1015,5 +1046,163 @@ mod tests {
         let error = failed.err().expect("nothing to write about");
         assert_eq!(error.code, "GENERATION_FAILED");
         assert!(error.message.contains("lock screen"), "{}", error.message);
+    }
+
+    #[tokio::test]
+    async fn another_screen_never_pushes_out_a_days_own_work() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let long = "text of the second monitor ".repeat(20);
+        for day in 0..30 {
+            for app in 0..3 {
+                for minute in 0..4 {
+                    let at = day * 1_440 + app * 10 + minute;
+                    let name = format!("app{app}");
+                    let here = Some(TextRole::Content);
+                    frame_with(&store, at, 0, &name, "own work", here).await;
+                    let elsewhere = Some(TextRole::Unknown);
+                    frame_with(&store, at, 1, &name, &long, elsewhere).await;
+                }
+            }
+        }
+        let model = Model::new(obedient);
+        let output = memory(&store, &model, 30 * 1_440).await.unwrap();
+        assert_eq!(output.periods_covered, 30);
+        assert!(!output.truncated);
+        let own = model.prompts(NOTES_SYSTEM_PROMPT);
+        assert_eq!(own.iter().filter(|p| p.contains("own work")).count(), 30);
+    }
+
+    #[tokio::test]
+    async fn many_windows_do_not_exceed_the_quota() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        for app in 0..40 {
+            for minute in 0..4 {
+                let name = format!("app{app}");
+                frame(&store, app * 10 + minute, 0, &name, "some work").await;
+            }
+        }
+        let few = ReportConfig {
+            daily_top_k: 12,
+            ..cfg()
+        };
+        let output = generate_report(
+            &store,
+            &Model::new(obedient),
+            ReportRange::MemoryDaily,
+            0,
+            600 * 60_000,
+            None,
+            Some("Etc/UTC"),
+            few,
+            None,
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(output.frames_sampled, 12);
+    }
+
+    /// Replies a little longer than asked must not turn a complete report into a partial one.
+    #[tokio::test]
+    async fn long_replies_still_fit_the_planned_passes() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        for day in 0..14 {
+            for app in 0..9 {
+                for minute in 0..4 {
+                    let at = day * 1_440 + app * 10 + minute;
+                    frame(&store, at, 0, &format!("app{app}"), "some work").await;
+                }
+            }
+        }
+        let model = Model::new(|system: &str, context: &[RetrievedChunk]| {
+            if system == NOTES_SYSTEM_PROMPT {
+                let line = format!("- [frame {}] note", context[0].frame_id);
+                vec![line; 8].join("\n")
+            } else {
+                obedient(system, context)
+            }
+        });
+        let output = memory(&store, &model, 14 * 1_440).await.unwrap();
+        assert!(!output.truncated, "{} passes", output.passes);
+    }
+
+    #[tokio::test]
+    async fn a_window_read_in_several_passes_is_written_once() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        for minute in 0..12 {
+            let text = format!("page {minute} {}", "long text ".repeat(600));
+            frame(&store, minute, 0, "Code", &text).await;
+        }
+        let model = Model::new(|system: &str, context: &[RetrievedChunk]| {
+            if system == ACTIVITY_SYSTEM_PROMPT {
+                "- all of it [frame 1]".to_string()
+            } else {
+                obedient(system, context)
+            }
+        });
+        let output = memory(&store, &model, 60).await.unwrap();
+        assert!(model.prompts(NOTES_SYSTEM_PROMPT).len() > 1);
+        assert_eq!(output.markdown.matches("\n- ").count(), 1);
+    }
+
+    /// However much the model writes, a report that read everything is not marked partial.
+    #[tokio::test]
+    async fn running_out_of_activity_passes_keeps_the_notes_and_is_no_loss() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        for day in 0..11 {
+            for app in 0..9 {
+                for minute in 0..4 {
+                    let at = day * 1_440 + app * 10 + minute;
+                    frame(&store, at, 0, &format!("app{app}"), "some work").await;
+                }
+            }
+        }
+        let model = Model::new(|system: &str, context: &[RetrievedChunk]| {
+            if system == NOTES_SYSTEM_PROMPT {
+                let line = format!("- [frame {}] note", context[0].frame_id);
+                vec![line; 30].join("\n")
+            } else {
+                obedient(system, context)
+            }
+        });
+        let output = memory(&store, &model, 11 * 1_440).await.unwrap();
+        let read = model.prompts(NOTES_SYSTEM_PROMPT).len();
+        assert!(!output.truncated);
+        assert!(output.passes <= MAX_REPORT_PASSES);
+        assert_eq!(output.markdown.matches(": note [frame").count(), read * 30);
+    }
+
+    #[test]
+    fn a_month_with_hundreds_of_windows_a_day_is_planned_in_few_steps() {
+        let group = |app: usize| WindowGroup {
+            key: WindowKey::OtherWindows {
+                app: format!("app{app}"),
+            },
+            est_ms: 1_000 * app as i64,
+            video: false,
+            frames: vec![ReportFrame {
+                frame_id: app as i64,
+                captured_at: app as i64,
+                monitor_index: 0,
+                app_hint: Some(format!("app{app}")),
+                window_title: None,
+                text_len: 10,
+                focus: traits::FrameFocus::Here,
+            }],
+        };
+        let period = CitedPeriod {
+            groups: (0..400).map(group).collect(),
+            quota: 400,
+        };
+        let steps = std::cell::Cell::new(0);
+        let selected = select_periods(&vec![period; 31], true, |selected| {
+            steps.set(steps.get() + 1);
+            selected.iter().map(Vec::len).sum()
+        });
+        assert!(steps.get() < 20, "{} steps", steps.get());
+        assert!(
+            selected.iter().all(|groups| groups.len() == 2),
+            "2 * 31 fit"
+        );
     }
 }
