@@ -537,10 +537,11 @@ installation.
 - **Writing the Activity of a long window in parts is not measured.** Owner: agent, Part 1 build.
   Status: open. On a busy day the prototype cut 78 and 82 notes to fit one final pass (`06` A167).
   The change that should prevent it has not been tried on a real day.
-- **A window with nothing but left-out captures fails instead of saying so.** Owner: maintainer. Status:
-  open. When every capture is the lock screen, the Windows shell or has no app, the run ends FAILED
-  (`GENERATION_FAILED`) with a message that gives the reason. A167 does not say which outcome this
-  should be, and a day that fails this way makes its week PARTIAL.
+- **A window with nothing but left-out captures fails instead of saying so.** Owner: agent, next small PR.
+  Status: decided 2026-12-30, not built. When every capture is the lock screen, the Windows shell or has no
+  app, the run ends FAILED (`GENERATION_FAILED`) with a message that gives the reason, and a day that fails
+  this way makes its week PARTIAL. Maintainer's ruling: such a window says "nothing to report". The
+  existing outcome for that is NO_DATA; `03 §8c` needs the sentence, and the effect on the week goes with it.
 - **A week with pruned days can read "0 frames sampled, 14 summarized".** Owner: maintainer. Status: open.
   `03 §8c` makes the count equal to the full frame-id list, which also holds the frames that pruned
   days recorded. Correct by that rule, confusing to read.
