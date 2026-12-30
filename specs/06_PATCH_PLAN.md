@@ -47,3 +47,157 @@ Rows #154–#168 ship in v0.4.7 (archived with their A-blocks) and row #170 in v
 | # | Priority | Issue | Source | Fix | Status |
 |---|---|---|---|---|---|
 | 172 | P1 | The desktop updater resolves `zip` 4.6.1. | Dependabot #45–47, `03` §11b | Upgrade `tauri-plugin-updater` to 2.14.1 and keep the resolver on the Tauri 2.12 series. The updater and inference share `zip` 9.9.0. | Candidate fix. Locked Cargo resolution verified. Windows CI build and test passed on `3d10b14` (Actions run 52147796730). A signed old-to-new update installation has not been observed (`07`). |
+
+## 2026-12-30 report quality arc, Part 1 (proposed, not approved)
+
+The maintainer approved the arc's design on 2026-12-30: repair the report step first, a report
+writer chosen from a model server on this PC later (its own amendment), two extra report types
+after that. The rows and A167 below are the Part 1 amendment proposal. No product code is written
+before the maintainer approves A167.
+
+| # | Priority | Issue | Source (spec §, file:line) | Fix | Status |
+|---|---|---|---|---|---|
+| 173 | P1 | **Memory reports come out empty or thin although captured data is fine.** The model reads bare text under `[frame N]` with no clock time, app or window; frames are picked evenly by row rank; and in a map-reduce run the final pass sees section numbers instead of frame ids, so it cannot cite. | `03 §8b`, `§8c`, `§8e`; `crates/traits/src/domain.rs:601`; `crates/store/src/frames.rs:67`; `crates/kernel/src/reports.rs:2016` | A167 (a), (b), (c), (d), (h) | proposed |
+| 174 | P1 | **A report that says "no activity" over captured frames is saved as OK.** OK counts frames only; the text is never looked at. | `03 §8c` Coverage outcome; `src-tauri/src/memory.rs:1217`; `src-tauri/src/memory_telegram.rs:107` | A167 (e), (g) | proposed |
+| 175 | P2 | **A 30-day insight is attached to a one-day report.** Rows are selected by overlap with the generation window, and every generated row carries the same 30-day window. | `crates/kernel/src/reports.rs:2287`; `crates/store/src/insights.rs:277`; `crates/kernel/src/insights.rs:46` | A167 (f) | proposed |
+| 176 | P2 | **Text from the second monitor is reported under the focused window's title.** Capture reads one foreground app and title per cycle and stores them on every monitor's frame. Frame 47079 (monitor 1) carries the title of the window on monitor 0. | `crates/capture/src/lib.rs:568,674`; `crates/textfilter/src/lib.rs:170` | A167 (c): the report stops trusting those labels, using stored span roles. The capture side is recorded in `07`. | proposed |
+
+#### A167: report repair (rows #173–#176)
+
+**1. Current governing text (verbatim)**
+
+- `03:2088-2094` (§8b, Sampling depth): "Each active period's quota is `reports.daily_top_k`. […] After hydration and before any model call, the engine evenly thins each period's sample, keeping `MIN_FRAMES_PER_PERIOD` (3) per active period, until the planned map + reduce + final passes fit `MAX_REPORT_PASSES` (64). […] Planner and inference packer reserve identical prompt costs, so every frame planned into a batch is packed."
+- `03:2289` (§8c, Coverage outcome): "Sampling is not loss: `frames_sampled` is the evenly spread sample the engine planned to read (`§8b`)."
+- `03:2290`: "OK requires all of: every sampled frame summarized (`frames_summarized = frames_sampled`), every active period with usable text represented, and no stop at the pass ceiling."
+- `03:2291`: "PARTIAL is real loss: sampled evidence left unsummarized, the pass ceiling reached, a pass still blank after its retry, recorded evidence no longer retained, or an in-progress range."
+- `03:2310-2312` (§8c): "Body headings cover activity, explicitly evidenced decisions, open questions and next steps; tentative screen text is never promoted into a commitment. Existing manual report prose stays compatible; the daily-memory output framing uses the actual dated window, never hardcoded today."
+- `03:2395` (§8d): "OK sends; PARTIAL sends with a prominent limitation."
+- `03:2521-2524` (§8e): "Every item cites frame/session/daily-run IDs; tentative screen text is never stated as a commitment."
+- `03:1229` (§7f.2, coverage API): "No work-duration/activity scoring, no fabricated percentage of a person's day."
+- **Not in `03`:** the prompt sentences, the `OK — sampled coverage` digest line, and any rule for the insights block.
+
+**2. Code that implements today's behaviour**
+
+- Sampling: `sample_frames_in_range` (`crates/store/src/frames.rs:67`), once per period (`crates/kernel/src/reports.rs:336`). It does not look at text, so a frame without text uses quota and is dropped later.
+- Label: `RetrievedChunk::prompt_header` (`crates/traits/src/domain.rs:601`) prints `[frame N]`. Ask uses the same function, and tests in `crates/inference/src/answer.rs` pin it.
+- Final pass: `nodes_as_chunks` (`reports.rs:2016`) numbers the section summaries 0, 1, 2 as if they were frame ids.
+- Outcome: `save_execution` (`src-tauri/src/memory.rs:1217`), `save_weekly_execution` (`:1328`).
+- Weekly citation check: `weekly_cites_consumed_daily` (`reports.rs:1113`). One uncited item fails the run.
+
+**3. Proposed normative text**
+
+(a) `03 §8b`, Sampling depth: replace "evenly thins each period's sample" and add:
+
+> - **Selection by window (amended 2026-12, `06` #173).** Inside each active period, frames with
+>   usable text are grouped by app and window. The period quota is shared between groups in
+>   proportion to their estimated on-screen time (`§8b` Computed section), at least one frame per
+>   group. Inside a group the frames are spread over its time, and the one with the most text is
+>   taken from each part. An app's `reports.windows_per_app` largest windows of at least
+>   `reports.group_min_secs` get their own group; its other windows share one. Apps below
+>   `reports.group_min_secs` share one "brief visits" group. A film or video window gets one frame.
+>   Groups are merged, smallest first, until the plan fits `MAX_REPORT_PASSES`; every active period
+>   keeps `MIN_FRAMES_PER_PERIOD`. Frames without text never use quota. The selection is sampling,
+>   not truncation.
+
+(b) `03 §8b`, new bullet, and `§8c` body:
+
+> - **Computed section.** Every report opens with a section written by code, never by the model:
+>   a table of app, window, estimated on-screen time, first and last local clock time. Estimated
+>   on-screen time is the gap from one capture to the next, capped at `reports.dwell_cap_secs`;
+>   what lies beyond the cap is unknown and is not counted. It is labelled as an estimate. It is
+>   not a score, carries no percentage of a day, and makes no claim about time without captures
+>   (`§7f.2`). The lock screen, Windows shell surfaces and captures with no app are left out.
+>   Windows below `reports.group_min_secs` are summed in one row. The section has its own heading,
+>   outside the four item headings, so promotion and the citation check never read it as items.
+
+(c) `03 §8b`, new bullet:
+
+> - **Labelled material.** Each piece of text a report pass reads carries its frame id, local clock
+>   time, app and window title. A frame counts as showing the focused window when it has a
+>   `content`, `background` or `system` span, or UI Automation text. A frame with `unknown` spans
+>   shows another screen: it is labelled "another screen" and never carries the focused window's
+>   app or title. Summaries passed on to a later pass are given as notes that keep their frame
+>   ids; they are never numbered as frames. The window is stated in local time and as exact bounds.
+>   Labels are part of the prompt cost the planner and the packer share. Ask is unchanged.
+
+(d) `03 §8c`, after the body-headings sentence:
+
+> Every item under `Explicitly evidenced decisions`, `Open questions` and `Next steps` cites, as
+> `[frame N]`, a frame the run showed to the model. An item without such a citation is removed
+> before saving, and the note states how many were removed. `cited_frame_ids` keeps its meaning:
+> the frames the model was given, not the ids parsed from its text.
+
+(e) `03 §8c`, Coverage outcome: "evenly spread sample" becomes "sample", and add:
+
+> PARTIAL also covers one failure that is not loss: the written part reports no activity although
+> frames were summarized. The banner names that reason, the computed section is kept, `truncated`
+> stays false, and there is no automatic retry. Runs under this rule carry `coverage_rule: 3`.
+
+(f) `03 §8b`, new bullet:
+
+> - **Insights context.** An insight is given to a report only when its own dates lie inside the
+>   report window: first and last touched for thread activity, opened for an open loop, both
+>   sightings for a recurrence, the session and every neighbour for a semantic neighbour, both
+>   ends for a resumption. The generation window of the row is never used for this.
+
+(g) `03 §8d`, Digest: add "A PARTIAL digest names its reason. The computed section is sent as
+plain lines, not as a table."
+
+(h) `03 §8e`: the weekly synthesis follows (b), (c), (d), (e) and (f). Its material is still the
+saved dailies' recorded evidence. Its computed section covers the week and is computed from stored
+captures. A day whose daily is PARTIAL for reason (e) makes the week PARTIAL, as any other PARTIAL
+daily does today.
+
+`03 §8` settings table, three file-only rows: `reports.dwell_cap_secs` (120, clamp 10..=600),
+`reports.group_min_secs` (120, clamp 0..=3600), `reports.windows_per_app` (3, clamp 1..=20).
+
+**Decisions needed (recommendation first)**
+
+- **Q1, Recall on-demand reports and session recaps.** They write free prose without the four
+  headings. (a) **They get (a), (b), (c) and (f); a reply that cites no shown frame at all is
+  marked in the response** (recommended; keeps "existing manual report prose stays compatible").
+  (b) They also get the four headings and rules (d) and (e).
+- **Q2, how "reports no activity" is detected.** (a) **Activity holds no bullet that cites a shown
+  frame** (recommended). It is wider than "the text says no activity": it also catches an Activity
+  section that is vague and cites nothing. (b) Phrase matching inside Activity only.
+- **Q3, items without a valid citation.** (a) **Removed and counted** (recommended). (b) Kept and
+  marked "no frame cited".
+- **Q4, frames from another screen.** (a) **Their own group per period, up to 3 frames**
+  (recommended). (b) Left out of reports.
+- **Q5, exclusions and video windows.** (a) **Fixed lists in the spec** (recommended): LockApp,
+  SearchHost, ShellHost, StartMenuExperienceHost and captures with no app are excluded; a window is
+  video when its title names YouTube, Netflix, Prime Video, Twitch or Disney+, or the app is VLC.
+  (b) User settings.
+- **Q6, weekly items without a citation.** Today one uncited item fails the whole week. (a) **Remove
+  the item, and fail only when no cited item is left** (recommended, same rule as Q3). (b) Keep
+  failing the run.
+
+**4. Contract impact**
+
+- **Schema:** none. Everything needed is stored (`frames.monitor_index`, `text_spans.role`,
+  `frame_text.primary_source`). `schema_version` stays 15.
+- **Settings:** three file-only keys. The 26-key UI ceiling is untouched.
+- **IPC / ts-rs:** `AdvancedConfig` binding gains the three keys. Under Q1(a), `ReportResponse`
+  gains one optional field.
+- **HTTP / MCP:** no shape change and no new outcome. The markdown of a saved report changes: it
+  opens with the computed section, and PARTIAL can carry the new reason.
+- **Vault and Telegram:** `Index.md` topic lines skip the computed section. The digest names the
+  reason. Saved reports are never rewritten.
+- **UI:** banner copy for the new reason, table rendering in the report view.
+
+**5. Verification a PR needs**
+
+- **Failing-first unit tests:** labels carry time, app and window; an `unknown`-span frame never
+  carries the focused title; a frame without text uses no quota; time share decides the quota; a day
+  with 600 windows stays within 64 passes; the final pass sees real frame ids; an uncited item is
+  removed and counted; no cited Activity bullet gives PARTIAL with its reason; an insight outside the
+  window is dropped, one inside is kept; the computed section is not promoted; Ask prompts are
+  byte-identical.
+- **Gates:** the full `CLAUDE.md` build/verify sequence.
+- **Real model, on a copy of the maintainer's database:** 2026-12-29, 2026-12-24 to 12-29, then
+  every day from 2026-12-14 to 12-29. Decision and open-item lines of 2026-12-29 are checked by hand
+  against the stored text.
+- **Cannot be verified:** 2026-10-25 and 2026-10-31, named in the design, have no frames left in the
+  database (the oldest is 2026-12-14). The Default answer tier is not installed on this PC.
+- **Acceptance:** the maintainer reads one week of daily reports (`07`, "Real installed-model
+  report quality").

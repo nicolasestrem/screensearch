@@ -23,7 +23,8 @@ that only Settings reaches. Promote any of them here when it enters an approved 
 
 ## Current arc
 
-Nothing in flight. The 2026-11-09 throttle section ships in v0.4.7 and is archived;
+The 2026-12 report quality arc: Part 1 is proposed (`06` #173-#176, A167) and waits for the maintainer;
+its gaps are the last section of this file. The 2026-11-09 throttle section ships in v0.4.7 and is archived;
 the open items of the 2026-12 reliability arc are at the end of this file.
 
 ## Open, carried forward
@@ -502,3 +503,20 @@ The maintainer must observe a signed old-to-new update installation on Windows b
 shipping the updater dependency change; none has been observed. Windows CI build and
 test passed on `3d10b14` (Actions run 52147796730), which does not exercise an update
 installation.
+
+## 2026-12-30: Report quality arc, gaps found while planning
+
+- **An excluded app on another monitor is still captured.** Owner: maintainer. Status: open, outside
+  this arc. The excluded-apps gate checks only the focused window (`crates/capture/src/lib.rs:569`),
+  so an excluded app that is visible but not focused on another monitor is stored and searchable.
+- **Capture stores the focused window's app and title on every monitor's frame.** Owner: maintainer.
+  Status: open. The report repair stops trusting those labels (`06` #176); search, sessions, export
+  and the graph still read them. Of 51,094 frames in the maintainer's database on 2026-12-30, 7,669
+  carry a title from another monitor. A capture change needs its own approval.
+- **Two windows named in the design cannot be checked.** Owner: none. Status: closed as not possible.
+  The database holds no frames for 2026-10-25 and 2026-10-31; the oldest frame is from 2026-12-14.
+- **The Default answer tier is not checked for report quality.** Owner: maintainer. Status: open. Only
+  the Quality tier (Qwen3 4B) is installed on the maintainer's PC.
+- **Three spec texts are out of step with the code.** Owner: agent, with the next spec change to each.
+  Status: open. `01 §8` names v0.4.7 as the latest published release; `03 §8e` says two headings were
+  added to the daily ones, though `§8c` lists all four; `03 §8c` omits `SavedReport.daily_run_ids`.
