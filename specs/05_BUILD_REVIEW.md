@@ -8,6 +8,66 @@ stabilisation, the memory-pressure relief, `evalfixture` and the 2026-12 reliabi
 
 ## Current arc
 
+### 2026-12-30 - Report quality arc, Part 1: build and verification (`06` #173-#176, A167)
+
+Branch `report-quality-2026-12`, after maintainer approval of A167. Four independent reviews (silent
+failures, A167 line by line, code, test quality) were answered in code; what was left is in `07`.
+
+**Gate**, in CI order; the counts are summed over all test binaries. After it, only one test phrase in
+`src-tauri/src/memory_telegram.rs` changed (`18a2717`); fmt, clippy and the 260 app tests were rerun and pass:
+
+```text
+fmt 0
+ui lint 0
+✓ built in 3.81s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 25.13s
+test 0
+91 suites, 2029 passed, 0 failed, 18 ignored
+bindings 0
+```
+
+`cargo clippy --workspace --all-targets -- -D warnings` on the same code:
+`Finished `dev` profile [unoptimized + debuginfo] target(s) in 8.80s`. `npm ci` ran on the branch before it.
+
+**Replay of the new engine** (Quality tier, database copy, graphics card partly shared):
+
+| Window | Runs | Seconds | Passes | Frames selected and read | Periods covered |
+|---|---|---|---|---|---|
+| 2026-12-29 | 5 | 71 to 85 | 18 | 40 of 40 | 1 of 1 |
+| 2026-12-24 | 1 | 222 | 45 | 40 of 40 | 1 of 1 |
+| 2026-12-14 to 12-29 | 1 | 273 | 55 | 64 of 64 | 16 of 16 |
+| Each day 2026-12-14 to 12-20 and 12-28 | 8 | 49 to 370 | 18 to 44 | 40 of 40 | 1 of 1 |
+| Recall, focus prompt, session recap | 3 | 16 to 36 | 7 to 10 | all | all |
+
+No run failed, was truncated or had a blank pass. On 2026-12-29 the runs wrote 21 to 31 activity lines and
+5 to 10 items and removed 2 to 13 lines; the 16-day report has 175 activity lines, 4 to 23 for each day.
+Code writes the clock times; the check script found 299 of 299 within 5 minutes of the cited capture.
+Frame 47079 is cited by none of the five 2026-12-29 reports.
+
+**Items judged by hand** (the 43 items of the five 2026-12-29 runs, against the stored screen text): 27
+useful, 13 noise (page menus, generic instructions), 3 wrong about their state (two present an
+assistant's proposal as the user's decision, one lists a finished step as still to come). No quote was
+invented. This is the limit of the installed 4B model, not of the check: a real quote does not prove that
+the sentence in front of it reads it correctly.
+
+**Trial in the app.** `npm run dev` with its own identifier on a database copy; Telegram off, output in a
+scratch folder. The schedule's catch-up wrote seven dailies (2026-12-23 to 12-29) and two more were run by
+hand for 12-21 and 12-22: nine runs, all OK, 18 to 45 passes. The saved files, `Index.md`, the history and the
+report view were checked in the running app; the time table fits without sideways scrolling.
+The weekly run for 2026-W52 ended PARTIAL and named 12-21 and 12-22, as `03 §8e` asks: runs of chosen dates are
+not consumed. All 108 of its lines trace to the day they name (52 passes, 110 of 110 frames).
+To check a full week too, the two hand-made runs were relabelled as scheduled ones directly in the test database
+and the week was run again: OK, 7 of 7 days, 132 lines that all trace to their day (50 passes, 84 of 84 frames).
+That run shows the engine on seven days, not what the app does by itself with such runs.
+
+**Digest on real reports.** `digest_chunks` was run over the ten saved reports by a throwaway test, sending
+nothing: no item quote appears in any of the ten texts, and 5 item lines were left out because their own words
+hold quoted text or repeat the quote. For the longest day and for the week the length bound cuts the text before the items, for another day inside them
+(`07`).
+
+**Not verified.** The Default answer tier (not installed); a Telegram send (switched off in the trial;
+the digest is covered by tests); other models.
+
 ### 2026-12-30 - Report quality arc: replay tool and baseline (`06` #173-#176, A167 proposed)
 
 Branch `report-quality-2026-12`. No product code: the branch holds the A167 proposal and a dev-only

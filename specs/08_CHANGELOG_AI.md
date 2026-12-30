@@ -15,7 +15,8 @@ Durable and weekly reports are written from notes per window, and code checks ev
 computed (`report_facts.rs`) from two new store reads (`crates/store/src/report_frames.rs`). Recall
 reports and session recaps keep free prose and get the same table, labels and insights rule. The app
 adds the PARTIAL reason, `coverage_rule: 3`, a digest without item quotes and promotion of the new list;
-the UI shows the new marks. No schema change (stays 15). Normative text in `03 §8`, `§8b` to `§8e`.
+the UI shows the new marks. After review, a model that answers nothing is named as the cause of a failed
+report, and longer quoted text in any digest line becomes an ellipsis. No schema change (stays 15). Normative text in `03 §8`, `§8b` to `§8e`.
 
 ### 2026-12-30 - Report quality arc, Part 1 proposal and replay tool (`06` #173-#176)
 

@@ -546,6 +546,19 @@ installation.
   days recorded. Correct by that rule, confusing to read.
 - **The insights read stops at 1,000 rows before the date filter.** Owner: agent. Status: open, small. With
   more rows than that, an insight that belongs to the window can be missed.
+- **An item can misread its own quote.** Owner: maintainer. Status: open. The check proves that the quote was
+  on screen, not that the model read it right: in a hand check 3 of 43 items were wrong about who decided or
+  whether a step was done, and 13 were noise (`05`). A larger model (Part 2) is the planned answer.
+- **A long time table pushes the follow-ups out of the Telegram digest.** Owner: maintainer. Status: open,
+  next small PR. The computed section comes first and can fill the digest's length bound: on real reports the
+  longest day and the week sent no item. The saved report is complete. A limit on the table lines of the digest
+  needs a ruling (`03 §8d` sends the computed section whole).
+- **The time table of a week is long.** Owner: maintainer. Status: open. A real week gave 89 rows, many of them
+  "other windows" rows under one minute, because an app above the limit always gets that row.
+- **Rules of the cited engine that no test would miss.** Owner: none. Status: open, next small PR. Breaking
+  the insight date rule per kind, the note labels of later passes, the saved time zone, the focus-prompt
+  labels, the pass-ceiling mark or the weekly evidence limit fails no kernel test. No test feeds real engine
+  output through the digest and promotion.
 - **A weekly line whose own words name another day of the week is removed.** Owner: maintainer. Status:
   open. `03 §8e` asks a line to be traceable to the day it names, so "send it by Wednesday's date" goes,
   even when it is a due date. A date inside the checked quote no longer counts.
