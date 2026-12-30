@@ -526,8 +526,11 @@ installation.
   Owner: maintainer, Part 2 (a report writer from a model server on this PC). Status: open, limited by
   `06` A167 Q7. A checked quote proves the words were on screen, not that they are a decision. The
   single "Possible decisions and follow-ups" list lowers the claim; it does not make the items right.
+- **A report can cite real frames and still leave out most of the day.** Owner: maintainer, with A167.
+  Status: open. Run 49 of the baseline did so and said nothing else happened (`06` A167). The proposed
+  PARTIAL rule does not catch it; the computed section would show what is missing.
 - **Activity lines often cannot be promoted into the project note.** Owner: agent, Part 1 build. Status:
-  open, proposed in `06` A167 (d). Promotion looks for a section named exactly `Activity`; 30 of 42
+  open, proposed in `06` A167 (d). Promotion looks for a section named exactly `Activity`; 38 of 50
   measured reports and 3 of 4 saved ones name it otherwise. Found by code
   reading; no promotion was run to confirm it. Reports already saved are not rewritten, so theirs stay so.
 - **Writing the Activity of a long window in parts is not measured.** Owner: agent, Part 1 build.
@@ -535,5 +538,5 @@ installation.
   The change that should prevent it has not been tried on a real day.
 - **The multi-day baseline of today's engine is not finished.** Owner: agent. Status: open. Until it is,
   before-and-after comparisons hold for one day only (2026-12-29).
-- **The one-day baseline is one day on one PC.** Owner: maintainer. Status: open. One empty report in 42
+- **The one-day baseline is one day on one PC.** Owner: maintainer. Status: open. One empty report in 50
   runs shows that the fault exists; it is not a reliable failure rate for other days.

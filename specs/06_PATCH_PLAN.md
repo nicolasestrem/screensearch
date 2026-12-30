@@ -209,31 +209,39 @@ daily does today.
 All runs used a copy of the maintainer's database and the built-in Quality model (Qwen3 4B
 Thinking, Q4). The repository is public, so report text and screen text are not quoted here.
 
-*Today's engine*, one day (2026-12-29), 42 runs of the 50 planned when this was written, through
+*Today's engine*, one day (2026-12-29), 50 runs, through
 `ssv2c-evalfixture report`. Every run summarized 35 of 35 frames in 4 passes, with no retry, no blank
 pass and no truncation, so every one of them counts as OK under today's rule.
 
 | Measure | Result |
 |---|---|
-| Reports that say there was no activity | 1 of 42 (run 5) |
-| Reports without a section named exactly `Activity` | 30 of 42 |
-| Reports without the three item headings | 5 of 42 |
-| Decision, question and next-step lines that cite a shown frame | 0 of 192 |
-| Activity sections with any clock time | 14 of 42 |
-| Reports that mention the insights block | 27 of 42 |
-| Seconds per run, median and maximum | 31.8 and 53.0 |
+| Reports that say there was no activity | 1 of 50 (run 5) |
+| Reports that name two topics and say nothing else happened | 1 of 50 (run 49) |
+| Reports without a section named exactly `Activity` | 38 of 50 |
+| Reports without the three item headings | 6 of 50 |
+| Decision, question and next-step lines that cite a shown frame | 0 of 216 |
+| Activity sections with any clock time | 16 of 50 |
+| Reports that mention the insights block | 33 of 50 |
+| Seconds per run, median and maximum | 33.5 and 53.6 |
 
 The `Activity` section is usually there under another name, such as "Key Activities by Time". Two
 instructions disagree: the final system prompt asks for "a short overview, then the key activities and
 topics" (`reports.rs:104-109`), and the memory instruction asks for `Activity` (`:2061`). Promotion
 matches the heading exactly (`promotion.rs:694`, `memory_files.rs:620`), so by code reading the
-Activity lines of those 30 reports cannot be promoted into the project note's `## Log`. In the database
+Activity lines of those 38 reports cannot be promoted into the project note's `## Log`. In the database
 copy, 3 of the 4 saved reports have no `## Activity` heading either. No promotion was run to confirm it.
 
-A phrase search flagged 5 runs as "no activity". Read by eye, 4 of the 5 were false alarms: normal
-reports that say one kind of activity was absent. This is evidence against Q2(b), phrase matching.
-Two of those four also state that captured activity was absent, or lay outside the window, when it
-did not. The seconds were measured while a second measurement shared the GPU for part of the time.
+A phrase search flagged 7 runs as "no activity". Read by eye, run 5 is empty, run 49 is described
+below, and 5 are false alarms: normal reports that say one kind of activity was absent. This is
+evidence against Q2(b), phrase matching. Two of those five still state that captured activity was
+absent, or lay outside the window, which is wrong.
+
+Run 49 cites two real frames in its activity part and says nothing else happened, over a day with
+other work on screen. **Q2(a) does not catch this**, because cited Activity bullets exist. Under A167
+the computed section would still list the other windows, and Activity written from every window's
+notes should make it rarer. Neither is a check, so such a report could still be saved as OK.
+
+The seconds were measured while a second measurement shared the GPU for part of the time.
 
 *Prototype 1* (scratch script, not product code; frames grouped by window and labelled; the model
 writes times and ids), same day, 2 runs. 79 of 80 final lines cite a frame that was shown. But 0 of 64
@@ -261,7 +269,7 @@ evidence for Q7.
 cut to fit the final pass, and only 8 and 9 Activity lines were left. This is the reason (d) writes
 the Activity of a long window in parts. That change itself is **not measured**.
 
-*Not finished when this was written:* the last 8 one-day runs, and today's engine on 2026-12-24 to
+*Not finished when this was written:* today's engine on 2026-12-24 to
 12-29 (10 runs) and 2026-12-14 to 12-29 (2 runs).
 
 **4. Contract impact**

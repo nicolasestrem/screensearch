@@ -15,7 +15,7 @@ checked citations and quotes, a PARTIAL reason for reports that say nothing happ
 to the report window. Q7 is decided as one "Possible decisions and follow-ups" list and Q8 as quotes
 in the saved report but never in Telegram; Q1 to Q6 are open. Added the dev-only `ssv2c-evalfixture
 report` subcommand (`crates/evalfixture/src/report.rs`; the answer-sidecar setup in `serve.rs` is now
-shared) and measured today's engine and two prototypes with the results recorded in A167. Known gaps
+shared) and measured today's engine (50 runs of one day) and two prototypes with the results recorded in A167. Known gaps
 in `07`, build record in `05`, usage in `docs/TESTING.md`. Branch `report-quality-2026-12`.
 
 ### 2026-12-27 - CSS selector parser security update

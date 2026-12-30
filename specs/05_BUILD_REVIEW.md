@@ -38,28 +38,28 @@ test exit 0
 
 The full workspace gate and the UI build have not been run on this branch. They are due before a PR.
 
-**Baseline.** Today's engine on 2026-12-29, output of the scoring script at 42 of 50 runs (its
+**Baseline.** Today's engine on 2026-12-29, output of the scoring script over all 50 runs (its
 `examples` line is left out because it quotes report text):
 
 ```text
-  runs: 42
-  Activity has a clock time: 14
-  items: 192
+  runs: 50
+  Activity has a clock time: 16
+  items: 216
   items citing a shown frame: 0
-  mentions insights block: 27
-  headings differ from the required five: 31
-  no-activity claim in Overview/Activity: 5
+  mentions insights block: 33
+  headings differ from the required five: 39
+  no-activity claim in Overview/Activity: 7
   Activity under 40 words, no bullets: 1
-  seconds: median 31.8, max 53.0
+  seconds: median 33.5, max 53.6
 ```
 
-The five "no-activity" flags were read by eye: run 5 is an empty report over 35 summarized frames, the
-other four are false alarms. The "required five" line overstates the problem: it also demands an
+The seven "no-activity" flags were read by eye: run 5 is an empty report over 35 summarized frames,
+run 49 names two topics and wrongly says nothing else happened, the other five are false alarms. The "required five" line overstates the problem: it also demands an
 Overview, which `03 §8c` does not require. Counted against the four headings of `03 §8c`:
 
 ```text
-runs 42 all four asked-for headings present 12 missing one or more 30
-Counter({'activity': 30, 'explicitly evidenced decisions': 5, 'open questions': 5, 'next steps': 5})
+runs 50 all four asked-for headings present 12 missing one or more 38
+Counter({'activity': 38, 'explicitly evidenced decisions': 6, 'open questions': 6, 'next steps': 6})
 ```
 
 The Activity section is mostly renamed, not missing; the cause and its effect on promotion are in A167.
