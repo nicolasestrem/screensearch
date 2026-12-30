@@ -50,6 +50,9 @@ export interface ReportViewProps {
 /** How many citation chips to render before collapsing the rest into a count. */
 const CITATION_CAP = 24;
 
+/** Table cells up to this many characters (app names, times, durations) stay on one line. */
+const SHORT_CELL_CHARS = 24;
+
 /** The report body with the footer appended as a trailing block, so the copied/saved
  *  file is self-describing. No footer (no-evidence report) → the bare body. */
 function withFooter(markdown: string, footer: string | null): string {
@@ -137,7 +140,17 @@ export function ReportView({
         </div>
       </div>
 
-      <div className="prose prose-deck max-w-none break-words">
+      {/* Partial: the text exists, but no part of it can be traced (`03 §8b`). */}
+      {report.uncited && (
+        <p
+          role="status"
+          className="min-w-0 border-l-2 border-status-warn-border bg-status-warn-bg px-3 py-2 text-t-sm text-status-warn-fg"
+        >
+          This report does not point to any capture, so nothing in it could be checked.
+        </p>
+      )}
+
+      <div className="prose prose-deck min-w-0 max-w-none break-words">
         <Markdown
           remarkPlugins={[remarkGfm]}
           components={{
@@ -154,6 +167,25 @@ export function ReportView({
               >
                 {children}
               </a>
+            ),
+            // Long window titles wrap inside their cell, so a table normally fits the pane.
+            // If it still cannot, it scrolls in its own box and never widens the page.
+            table: ({ children }) => (
+              <div className="min-w-0 overflow-x-auto">
+                <table className="my-0">{children}</table>
+              </div>
+            ),
+            td: ({ children, style }) => (
+              <td
+                style={style}
+                className={
+                  typeof children === "string" && children.length <= SHORT_CELL_CHARS
+                    ? "whitespace-nowrap"
+                    : "[overflow-wrap:anywhere]"
+                }
+              >
+                {children}
+              </td>
             ),
             // Saved reports can embed images; never fetch them inside the app shell.
             img: ({ alt }) => (

@@ -1,7 +1,7 @@
 // Promotion parsing and ordering for the single project note (specs/03 §8e, G4).
 //
 // The saved report is the selectable surface: only top-level `- ` bullets under the
-// four source headings become items, and each source heading maps to one fixed
+// source headings become items, and each source heading maps to one fixed
 // target section of the note. This module is pure (no DOM, no IPC) so the mapping
 // can be unit-tested and so the component never guesses what "verbatim" means:
 // `item.text` is exactly the text after `- ` in the saved markdown, which is what
@@ -9,9 +9,19 @@
 import type { PromotionItem } from "../bindings/PromotionItem";
 import type { PromotionSection } from "../bindings/PromotionSection";
 
-/** Source heading (as written in the saved report) → target note section. */
+/**
+ * The single item list of a report the built-in model wrote (`03 §8c`), lower-cased.
+ * It does not say which kind an item is, so its lines go to the Log (`03 §8e`).
+ */
+export const POSSIBLE_ITEMS_HEADING = "possible decisions and follow-ups";
+
+/**
+ * Source heading (as written in the saved report) → target note section. The last three
+ * belong to reports that sort their items, such as those saved before the single list.
+ */
 export const SOURCE_SECTION: Record<string, PromotionSection> = {
   activity: "log",
+  [POSSIBLE_ITEMS_HEADING]: "log",
   "explicitly evidenced decisions": "decisions",
   "open questions": "open_questions",
   "next steps": "next_steps",
@@ -110,7 +120,7 @@ function createMarkdownFence(): { containsLine(line: string): boolean } {
 }
 
 /**
- * Extract every top-level `- ` bullet under the four promotion source headings.
+ * Extract every top-level `- ` bullet under the promotion source headings.
  *
  * Deliberately narrow: nested bullets, continuation paragraphs and fenced code are
  * not selectable because `prepare_promotion` accepts exactly the top-level bullets
@@ -156,15 +166,19 @@ export function parsePromotableItems(markdown: string): PromotableItem[] {
   return items;
 }
 
-/** Group parsed items for display, keeping the report's heading order. */
+/**
+ * Group parsed items for display, keeping the report's heading order. Groups follow the
+ * source heading, not the target: Activity and the possible items share the Log.
+ */
 export function groupPromotableItems(items: PromotableItem[]): PromotableGroup[] {
   const groups: PromotableGroup[] = [];
-  const bySection = new Map<PromotionSection, PromotableGroup>();
+  const byHeading = new Map<string, PromotableGroup>();
   for (const item of items) {
-    let group = bySection.get(item.section);
+    const key = item.heading.toLowerCase();
+    let group = byHeading.get(key);
     if (!group) {
       group = { section: item.section, heading: item.heading, items: [] };
-      bySection.set(item.section, group);
+      byHeading.set(key, group);
       groups.push(group);
     }
     group.items.push(item);

@@ -199,7 +199,9 @@ test("latest weekly status and older missed weeks stay distinct from the daily s
   assert.match(html, /Weekly schedule: 09:00 in Europe\/Paris/);
   assert.match(html, /Last daily run: 2026-10-17 · OK/);
   assert.match(html, /Last weekly synthesis: 2026-W41 · PARTIAL/);
-  assert.match(html, /Saved daily coverage, evidence, or output is incomplete; see the saved synthesis for limitations/);
+  // PARTIAL is not always lost data (`03 §8c`), so the line points to the reason instead of guessing it.
+  assert.match(html, /The saved synthesis gives the reason\./);
+  assert.doesNotMatch(html, /is incomplete/);
   assert.doesNotMatch(html, /Last daily run: 2026-W41/);
   assert.match(html, /Older missed daily windows/);
   assert.match(html, /Missed weeks/);

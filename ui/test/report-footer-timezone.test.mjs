@@ -80,6 +80,7 @@ const reportResponse = (run) => ({
   passes: run.result.passes,
   truncated: run.result.truncated,
   model: run.result.model,
+  uncited: false,
 });
 
 test("a saved Tokyo daily run exports its Tokyo-local date, not the UTC-local span", () => {
