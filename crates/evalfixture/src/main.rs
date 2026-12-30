@@ -8,14 +8,20 @@
 //! ssv2c-evalfixture export --db <path> --out <file.json>
 //! ssv2c-evalfixture serve  --db <path> --data <dir> [--port <n>] [--embed] [--no-answer]
 //! ssv2c-evalfixture graph  --db <path>
+//! ssv2c-evalfixture report --db <file> --scratch <dir> --models <dir> --binary <exe>
+//!                          --from <YYYY-MM-DD> --to <YYYY-MM-DD> --tz <IANA zone>
+//!                          --tier default|quality --out <dir> [--runs <n>]
+//!                          [--kind memory|daily|weekly|custom] [--focus <text>]
+//!                          [--session <id>]
 //! ```
 //!
-//! Exit code 0 on success, 1 when generation, export, serving or the graph backfill fails.
+//! Exit code 0 on success, 1 when generation, export, serving, the graph backfill or any
+//! report run fails.
 
 use std::process::ExitCode;
 
 use anyhow::{bail, Result};
-use evalfixture::{export, gen, graph, serve};
+use evalfixture::{export, gen, graph, report, serve};
 
 const USAGE: &str = "\
 ssv2c-evalfixture - dev-only 0.4.5 evaluation fixture (never shipped)
@@ -28,6 +34,11 @@ USAGE:
   ssv2c-evalfixture export --db <path> --out <file.json>
   ssv2c-evalfixture serve  --db <path> --data <dir> [--port <n>] [--embed] [--no-answer]
   ssv2c-evalfixture graph  --db <path>
+  ssv2c-evalfixture report --db <file> --scratch <dir> --models <dir> --binary <exe>
+                           --from <YYYY-MM-DD> --to <YYYY-MM-DD> --tz <IANA zone>
+                           --tier default|quality --out <dir> [--runs <n>]
+                           [--kind memory|daily|weekly|custom] [--focus <text>]
+                           [--session <id>]
 
 COMMANDS:
   gen     Build the seeded synthetic v15 history (frames, sessions, text, embeddings,
@@ -48,6 +59,9 @@ COMMANDS:
           over the fixture database (read-write), printing the completion log line with the
           five table counts (P5 acceptance evidence). Run it twice over the same database:
           the second pass must print identical counts.
+  report  Run the production report engine N times over a COPY of a database with the real
+          local answer model, writing run-NNN.md and runs.jsonl. Refuses any path inside
+          the installed app's data folder; never downloads. See `report --help`.
 ";
 
 fn main() -> ExitCode {
@@ -72,6 +86,12 @@ fn run() -> Result<()> {
             runtime.block_on(serve::run(&args[1..]))
         }
         Some("graph") => graph::run(&args[1..]),
+        Some("report") => {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(report::run(&args[1..]))
+        }
         Some("-h" | "--help" | "help") | None => {
             print!("{USAGE}");
             Ok(())

@@ -66,7 +66,8 @@ use async_trait::async_trait;
 use inference::{AnswerSidecar, ModelSupervisor, SupervisorConfig};
 use store::SqliteStore;
 use traits::{
-    AnswerProvider, ExportFrameRow, FrameDetail, ResumeContext, RetrievedChunk, Settings, Store,
+    AdvancedConfig, AnswerProvider, ExportFrameRow, FrameDetail, ResumeContext, RetrievedChunk,
+    Settings, Store,
 };
 
 use api::{ApiHost, ApiServer, FrameImage, SharedToken};
@@ -264,6 +265,43 @@ pub async fn start(opts: &ServeOptions) -> Result<ServedFixture> {
     Ok(ServedFixture { server, supervisor })
 }
 
+/// Constructs the model supervisor with the app's configuration around an engine that is
+/// already on disk: it never downloads. Shared by `serve` and `report`, which differ only
+/// in where the engine, the pidfile and the log live.
+pub(crate) async fn start_supervisor(
+    binary: PathBuf,
+    reap_binaries: Vec<PathBuf>,
+    pidfile: PathBuf,
+    sidecar_log: PathBuf,
+    advanced: &AdvancedConfig,
+) -> Result<Arc<ModelSupervisor>> {
+    // Probe once for the memory-tuning flags this engine accepts (a blocking `--help`
+    // spawn, hence the blocking pool); a failed probe falls back to the conservative
+    // caps, exactly like the app.
+    let binary_for_probe = binary.clone();
+    let caps = tokio::task::spawn_blocking(move || inference::probe_caps(&binary_for_probe))
+        .await
+        .unwrap_or_else(|_| inference::SidecarCaps::conservative());
+
+    let config = SupervisorConfig {
+        binary,
+        reap_binaries,
+        pidfile,
+        sidecar_log: Some(sidecar_log),
+        idle_ttl: Duration::from_secs(u64::from(advanced.sidecar.idle_ttl_secs)),
+        // The app's SIDECAR_HEALTH_TIMEOUT.
+        health_timeout: SIDECAR_HEALTH_TIMEOUT,
+        caps,
+        recycle_ceiling_bytes: inference::resolve_recycle_ceiling(
+            advanced.sidecar.recycle_enabled,
+            advanced.sidecar.recycle_rss_mb,
+        ),
+    };
+    // The supervisor owns the Job-Object no-orphan lifecycle and performs its own
+    // startup reap of a stray sidecar.
+    ModelSupervisor::new(config).context("initializing the model supervisor")
+}
+
 /// Builds and preloads the answer lane exactly like the composition root's
 /// `init_inference` (`src-tauri/src/lib.rs`): ensure the llama-server engine, construct
 /// the supervisor with the app's configuration, resolve the configured answer tier, then
@@ -284,35 +322,18 @@ async fn build_answer_sidecar(
 
     let mut reap_binaries = inference::download::installed_binary_candidates(&sidecar_dir);
     reap_binaries.push(binary.clone());
-    // Probe once for the memory-tuning flags this engine accepts (a blocking `--help`
-    // spawn, hence the blocking pool); a failed probe falls back to the conservative
-    // caps, exactly like the app.
-    let binary_for_probe = binary.clone();
-    let caps = tokio::task::spawn_blocking(move || inference::probe_caps(&binary_for_probe))
-        .await
-        .unwrap_or_else(|_| inference::SidecarCaps::conservative());
-
     // `sidecar.idle_ttl_secs` / `sidecar.recycle_*` are file-only, resolved once at
     // supervisor construction (`03 §8`, 0.4.5 D6) - the app's exact path. The fixture
     // directory has no advanced.toml, so this resolves the documented defaults.
     let advanced = kernel::settings::load_advanced_config(data);
-    let config = SupervisorConfig {
+    let supervisor = start_supervisor(
         binary,
         reap_binaries,
-        pidfile: sidecar_dir.join("llama-server.pid"),
-        sidecar_log: Some(sidecar_dir.join("llama-server.log")),
-        idle_ttl: Duration::from_secs(u64::from(advanced.sidecar.idle_ttl_secs)),
-        // The app's SIDECAR_HEALTH_TIMEOUT.
-        health_timeout: SIDECAR_HEALTH_TIMEOUT,
-        caps,
-        recycle_ceiling_bytes: inference::resolve_recycle_ceiling(
-            advanced.sidecar.recycle_enabled,
-            advanced.sidecar.recycle_rss_mb,
-        ),
-    };
-    // The supervisor owns the Job-Object no-orphan lifecycle and performs its own
-    // startup reap of a stray sidecar.
-    let supervisor = ModelSupervisor::new(config).context("initializing the model supervisor")?;
+        sidecar_dir.join("llama-server.pid"),
+        sidecar_dir.join("llama-server.log"),
+        &advanced,
+    )
+    .await?;
 
     let settings = kernel::settings::load_settings(store).await;
     let params = traits::SidecarParams::from(&advanced);
@@ -539,7 +560,7 @@ pub async fn run(args: &[String]) -> Result<()> {
 
 /// Wall-clock unix epoch ms (the kernel clock unit); the same one-liner the api fixture
 /// example uses.
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
