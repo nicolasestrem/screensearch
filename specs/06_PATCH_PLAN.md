@@ -81,7 +81,7 @@ and A167 as a whole is not approved.
 
 - Sampling: `sample_frames_in_range` (`crates/store/src/frames.rs:67`), once per period (`crates/kernel/src/reports.rs:336`). It does not look at text, so a frame without text uses quota and is dropped later.
 - Label: `RetrievedChunk::prompt_header` (`crates/traits/src/domain.rs:601`) prints `[frame N]`. Ask uses the same function, and tests in `crates/inference/src/answer.rs` pin it.
-- Headings: two prompts that disagree (`reports.rs:105`, `:2063`), and nothing checks the result.
+- Headings: two prompts that disagree (`reports.rs:104`, `:2061`), and nothing checks the result.
 - Final pass: `nodes_as_chunks` (`reports.rs:2016`) numbers the section summaries 0, 1, 2 as if they were frame ids.
 - Outcome: `save_execution` (`src-tauri/src/memory.rs:1217`), `save_weekly_execution` (`:1328`).
 - Weekly citation check: `weekly_cites_consumed_daily` (`reports.rs:1113`). One uncited item fails the run.
@@ -110,7 +110,7 @@ and A167 as a whole is not approved.
 >   not a score, carries no percentage of a day, and makes no claim about time without captures
 >   (`§7f.2`). The lock screen, Windows shell surfaces and captures with no app are left out.
 >   Windows below `reports.group_min_secs` are summed in one row. The section has its own heading,
->   outside the four item headings, so promotion and the citation check never read it as items.
+>   outside the Activity and item headings, so promotion and the citation check never read it as items.
 
 (c) `03 §8b`, new bullet:
 
@@ -140,8 +140,8 @@ and A167 as a whole is not approved.
 
 and, in `03 §8e` (Headings; Project note and promotion):
 
-> A weekly synthesis written by the built-in model uses the same single list, and reads that list
-> from its dailies. Lines promoted from it are appended under the project note's `## Log`, because
+> A weekly synthesis written by the built-in model uses the same single list, written from the
+> dailies' recorded evidence under the same checks, never copied from the dailies' own lists. Lines promoted from it are appended under the project note's `## Log`, because
 > the list does not say which kind an item is. Reports saved before this rule keep their three
 > headings and still promote into `## Decisions`, `## Open questions` and `## Next steps`. The
 > note's four fixed sections do not change.
@@ -172,10 +172,10 @@ daily does today.
 
 **Decisions needed (recommendation first)**
 
-- **Q1, Recall on-demand reports and session recaps.** They write free prose without the four
-  headings. (a) **They get (a), (b), (c) and (f); a reply that cites no shown frame at all is
+- **Q1, Recall on-demand reports and session recaps.** They write free prose without the Activity
+  and item headings. (a) **They get (a), (b), (c) and (f); a reply that cites no shown frame at all is
   marked in the response** (recommended; keeps "existing manual report prose stays compatible").
-  (b) They also get the four headings and rules (d) and (e).
+  (b) They also get those headings and rules (d) and (e).
 - **Q2, how "reports no activity" is detected.** (a) **Activity holds no bullet that cites a shown
   frame** (recommended). It is wider than "the text says no activity": it also catches an Activity
   section that is vague and cites nothing. (b) Phrase matching inside Activity only.
@@ -197,8 +197,9 @@ daily does today.
   line with its time and quote.** It replaces the three item headings for built-in-model reports, so
   `02:326`, `03:2310`, `03:2521`, the promotion parser (`src-tauri/src/promotion.rs:438`) and the
   weekly material change with it. (b) Leave the three sections empty until a stronger model writes
-  the report (Part 2). (c) Keep the three headings and accept the noise. The cap of 10 lines and the
-  `## Log` target for promoted lines are the agent's proposals under this choice; neither is measured.
+  the report (Part 2). (c) Keep the three headings and accept the noise. The cap of 10 lines, the
+  `## Log` target for promoted lines and code-written headings are the agent's proposals under this
+  choice. The maintainer has not ruled on them and none is measured.
 - **Q8, quotes in the saved report. DECIDED 2026-12-30 by the maintainer: (a).** They are screen text,
   so they also reach the vault file and anyone who can read saved reports over the API. (a) **Shown
   in the saved report, never in Telegram.** (b) Used for the check only and not saved.
@@ -224,9 +225,10 @@ pass and no truncation, so every one of them counts as OK under today's rule.
 
 The `Activity` section is usually there under another name, such as "Key Activities by Time". Two
 instructions disagree: the final system prompt asks for "a short overview, then the key activities and
-topics" (`reports.rs:105-110`), and the memory instruction asks for `Activity` (`:2063`). Promotion
-matches the heading exactly (`promotion.rs:694`), so the Activity lines of those 30 reports cannot be
-promoted into the project note's `## Log`.
+topics" (`reports.rs:104-109`), and the memory instruction asks for `Activity` (`:2061`). Promotion
+matches the heading exactly (`promotion.rs:694`, `memory_files.rs:620`), so by code reading the
+Activity lines of those 30 reports cannot be promoted into the project note's `## Log`. In the database
+copy, 3 of the 4 saved reports have no `## Activity` heading either. No promotion was run to confirm it.
 
 A phrase search flagged 5 runs as "no activity". Read by eye, 4 of the 5 were false alarms: normal
 reports that say one kind of activity was absent. This is evidence against Q2(b), phrase matching.

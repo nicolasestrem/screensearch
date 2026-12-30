@@ -528,7 +528,8 @@ installation.
   single "Possible decisions and follow-ups" list lowers the claim; it does not make the items right.
 - **Activity lines often cannot be promoted into the project note.** Owner: agent, Part 1 build. Status:
   open, proposed in `06` A167 (d). Promotion looks for a section named exactly `Activity`; 30 of 42
-  measured reports name it otherwise. Reports already saved are not rewritten, so theirs stay so.
+  measured reports and 3 of 4 saved ones name it otherwise. Found by code
+  reading; no promotion was run to confirm it. Reports already saved are not rewritten, so theirs stay so.
 - **Writing the Activity of a long window in parts is not measured.** Owner: agent, Part 1 build.
   Status: open. On a busy day the prototype cut 78 and 82 notes to fit one final pass (`06` A167).
   The change that should prevent it has not been tried on a real day.
