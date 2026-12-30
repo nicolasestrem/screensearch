@@ -513,7 +513,7 @@ pub(super) async fn run_cited(
     lines.extend(left_out(&all_blocks, &lines, |block| {
         block
             .own_window
-            .then(|| (block.period, Some(block.heading.as_str())))
+            .then_some((block.period, Some(block.heading.as_str())))
     }));
     lines.extend(left_out(&all_blocks, &lines, |block| {
         Some((block.period, None))
