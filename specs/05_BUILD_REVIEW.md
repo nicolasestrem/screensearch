@@ -70,7 +70,18 @@ in `06` A167, Measurements.
 Comparing its clock times with the stored capture times gave 0 of 64 within 5 minutes, so A167 (c) and
 (d) were rewritten: code writes the times, and items need a quote that code can find.
 
-**Not verified.** The multi-day baselines were still running; writing Activity in parts was not tried;
+**Multi-day baseline, finished later the same day** (same engine; the graphics card was shared with
+other test runs, so the times are upper bounds):
+
+| Window | Runs | Seconds | Passes | Frames sampled | Runs marked truncated | Runs citing no frame |
+|---|---|---|---|---|---|---|
+| 2026-12-24 to 12-29 | 10 | 119 to 419 | 37 to 39 | 192 | 2 (136 of 192 summarized) | 9 |
+| 2026-12-14 to 12-29 | 2 | 394, 544 | 42, 43 | 188 | 1 (159 of 188, 14 of 16 days) | 1 (the other cites one frame) |
+
+One of the ten six-day reports has a section named exactly `Activity`, and neither long one does.
+Several name days that lie outside the window or skip days inside it.
+
+**Not verified.** Writing Activity in parts was not tried;
 the Default answer tier is not installed; two October windows named in the design have no frames left.
 
 ### 2026-12-27 - CSS selector parser security update

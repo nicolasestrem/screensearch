@@ -23,9 +23,9 @@ that only Settings reaches. Promote any of them here when it enters an approved 
 
 ## Current arc
 
-The 2026-12 report quality arc: Part 1 is proposed (`06` #173-#176, A167; Q7 and Q8 decided, Q1 to Q6
-open) and waits for the maintainer;
-its gaps are the last section of this file. The 2026-11-09 throttle section ships in v0.4.7 and is archived;
+The 2026-12 report quality arc: Part 1 (`06` #173-#176, A167) was approved on 2026-12-30 and is built
+on branch `report-quality-2026-12`; push, PR and merge wait for the maintainer. Its gaps are the last
+section of this file. The 2026-11-09 throttle section ships in v0.4.7 and is archived;
 the open items of the 2026-12 reliability arc are at the end of this file.
 
 ## Open, carried forward
@@ -527,16 +527,25 @@ installation.
   `06` A167 Q7. A checked quote proves the words were on screen, not that they are a decision. The
   single "Possible decisions and follow-ups" list lowers the claim; it does not make the items right.
 - **A report can cite real frames and still leave out most of the day.** Owner: maintainer, with A167.
-  Status: open. Run 49 of the baseline did so and said nothing else happened (`06` A167). The proposed
-  PARTIAL rule does not catch it; the computed section would show what is missing.
+  Status: narrowed. Run 49 of the baseline did so and said nothing else happened (`06` A167). The
+  PARTIAL rule does not catch it. The computed section now shows where the time went, and a window
+  with its own group that the activity lines leave out keeps its first note.
 - **Activity lines often cannot be promoted into the project note.** Owner: agent, Part 1 build. Status:
-  open, proposed in `06` A167 (d). Promotion looks for a section named exactly `Activity`; 38 of 50
-  measured reports and 3 of 4 saved ones name it otherwise. Found by code
-  reading; no promotion was run to confirm it. Reports already saved are not rewritten, so theirs stay so.
+  fixed for new reports: code writes the headings. Promotion looks for a section named exactly
+  `Activity`; 38 of 50 measured reports and 3 of 4 saved ones name it otherwise. Reports already saved
+  are not rewritten, so theirs stay so.
 - **Writing the Activity of a long window in parts is not measured.** Owner: agent, Part 1 build.
   Status: open. On a busy day the prototype cut 78 and 82 notes to fit one final pass (`06` A167).
   The change that should prevent it has not been tried on a real day.
-- **The multi-day baseline of today's engine is not finished.** Owner: agent. Status: open. Until it is,
-  before-and-after comparisons hold for one day only (2026-12-29).
+- **A window with nothing but left-out captures fails instead of saying so.** Owner: maintainer. Status:
+  open. When every capture is the lock screen, the Windows shell or has no app, the run ends FAILED
+  (`GENERATION_FAILED`, "no usable text"). A167 does not say which outcome this should be.
+- **A session recap estimates time from the session's own captures only.** Owner: none. Status: accepted.
+  A gap to a capture outside the session is not counted, so the estimate can be slightly low.
+- **Frames whose only text is window chrome have no focus mark.** Owner: agent. Status: open, small. Their
+  role is `chrome` or missing, so they are "undetermined" and keep the stored app and title. `unknown`
+  also covers a focused window that capture could not resolve, which then reads as another screen.
+- **Finding frames with only `unknown` spans is slow on long ranges.** Owner: agent. Status: narrowed.
+  `text_spans.role` has no index and a schema change is outside this arc; long ranges are read in slices.
 - **The one-day baseline is one day on one PC.** Owner: maintainer. Status: open. One empty report in 50
   runs shows that the fault exists; it is not a reliable failure rate for other days.

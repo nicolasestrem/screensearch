@@ -270,7 +270,7 @@ evidence for Q7.
 cut to fit the final pass, and only 8 and 9 Activity lines were left. This is the reason (d) writes
 the Activity of a long window in parts. That change itself is **not measured**.
 
-*Not finished when this was written:* today's engine on 2026-12-24 to
+*Finished after approval, results in `05`:* today's engine on 2026-12-24 to
 12-29 (10 runs) and 2026-12-14 to 12-29 (2 runs).
 
 **4. Contract impact**
