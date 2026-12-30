@@ -52,6 +52,7 @@ mod memory;
 #[cfg(test)]
 mod reader_tests;
 mod records;
+mod report_frames;
 mod report_pages;
 mod schema;
 mod search;
@@ -622,6 +623,16 @@ impl Store for SqliteStore {
     }
     async fn ocr_texts(&self, frame_ids: &[i64]) -> Result<std::collections::HashMap<i64, String>> {
         SqliteStore::ocr_texts(self, frame_ids).await
+    }
+    async fn report_frames_in_range(
+        &self,
+        start: i64,
+        end: i64,
+    ) -> Result<Vec<traits::ReportFrame>> {
+        SqliteStore::report_frames_in_range(self, start, end).await
+    }
+    async fn report_frames_by_ids(&self, frame_ids: &[i64]) -> Result<Vec<traits::ReportFrame>> {
+        SqliteStore::report_frames_by_ids(self, frame_ids).await
     }
     async fn sample_frames_in_range(
         &self,

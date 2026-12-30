@@ -38,7 +38,8 @@ function reportDates(run: ReportRun) {
 
 /**
  * SavedReport → the shared `ReportView` response shape. Coverage counts and the body
- * stay exactly as persisted; the run's own window supplies the range label.
+ * stay exactly as persisted; the run's own window supplies the range label. A saved report
+ * names an untraceable body in its own PARTIAL banner, so `uncited` stays false here.
  */
 function savedReportResponse(run: ReportRun): ReportResponse | null {
   const saved = run.result;
@@ -54,6 +55,7 @@ function savedReportResponse(run: ReportRun): ReportResponse | null {
     passes: saved.passes,
     truncated: saved.truncated,
     model: saved.model,
+    uncited: false,
   };
 }
 
@@ -159,7 +161,7 @@ function RunDetails({ runId }: { runId: string }) {
         {(retry.isError || regenerate.isError) && <p role="alert" className="text-status-warn-fg">{memoryError(retry.error ?? regenerate.error)}</p>}
         {savedReport && run.result && <>
           <p className={run.outcome === "PARTIAL" ? "text-status-warn-fg" : "text-fg-secondary"}>
-            {run.outcome === "PARTIAL" && "Partial coverage. "}
+            {run.outcome === "PARTIAL" && "Marked PARTIAL. The saved report gives the reason. "}
             {run.result.frames_summarized} frames summarized;{" "}
             {run.result.frames_sampled} frames sampled;
             {" "}{run.result.periods_covered}/{run.result.periods_total} periods covered.
@@ -556,7 +558,7 @@ export function MemoryPanel({ initialSettings }: { initialSettings?: MemorySetti
             {weeklyLatest ? (
               <p>
                 Last weekly synthesis: {reportDates(weeklyLatest)} · {weeklyLatest.outcome ?? weeklyLatest.phase}.
-                {weeklyLatest.outcome === "PARTIAL" && " Saved daily coverage, evidence, or output is incomplete; see the saved synthesis for limitations."}
+                {weeklyLatest.outcome === "PARTIAL" && " The saved synthesis gives the reason."}
                 {weeklyLatest.outcome === "NO_DATA" && " No usable weekly evidence was available, so no weekly Telegram digest was sent."}
                 {weeklyLatest.error && ` ${weeklyLatest.error.message}`}
                 {" "}Open report history below and filter to weekly synthesis for coverage and separate delivery receipts.

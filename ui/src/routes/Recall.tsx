@@ -362,7 +362,7 @@ function ReportBody({
       <EmptyState
         icon={<IconInsights size={28} />}
         title="Build a recall report"
-        description="Pick a range above and Generate. Reports summarize your captured content — not toolbars or app chrome — and cite the frames behind every point."
+        description="Pick a range above and Generate. Reports summarize your captured content — not toolbars or app chrome — and point to the captures behind them."
       />
     );
   }

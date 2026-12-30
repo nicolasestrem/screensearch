@@ -1,6 +1,6 @@
 //! # `ssv2c-evalfixture` - dev-only evaluation fixture for 0.4.5 P4/P5/P6
 //!
-//! Four subcommands, all dev-only and none reachable from the app:
+//! Five subcommands, all dev-only and none reachable from the app:
 //!
 //! - `gen` builds a **seeded, synthetic v15 history** through the production Store writers:
 //!   a working-day timeline of frames, sessions, OCR text and optional embeddings across many
@@ -26,6 +26,11 @@
 //!   run_to_completion`) to completion over that fixture database, so the P5 completion
 //!   line with the five table counts and the second-pass idempotence check come from the
 //!   shipped backfill driver, not from a harness-side re-implementation.
+//! - `report` runs the **production report engine** (`kernel::report_service::execute`, or
+//!   `kernel::reports::generate_session_recap`) N times over a *copy* of a database with the
+//!   real local answer model and writes each result to disk, so report quality can be
+//!   compared before and after an engine change. It refuses every path inside the installed
+//!   app's data folder and never downloads.
 //!
 //! Why the fixture exists at all (`docs/kickoffs/P4.md`, extended for the threshold task):
 //! there is no real history to measure on this machine, and the P5/P6 acceptance thresholds
@@ -54,6 +59,7 @@
 pub mod export;
 pub mod gen;
 pub mod graph;
+pub mod report;
 pub mod serve;
 
 use std::path::{Path, PathBuf};

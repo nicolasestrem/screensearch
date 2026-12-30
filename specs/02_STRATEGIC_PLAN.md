@@ -323,8 +323,9 @@ IANA timezone; DST weeks are 167/169 hours, never 24·7 UTC hours), uniqueness
 statuses reuse the daily set (`NO_DATA`/`PARTIAL`/`BLOCKED`/`FAILED`/`OK`, `03 §8c`); the weekly
 note is `ScreenSearch/Weekly/YYYY-Www.md` with entries added to the existing
 `ScreenSearch/Index.md`, frontmatter v1 → v2 (`kind`, `daily_run_ids`, `window_local_dates`; v1
-daily notes must still parse) under headings `Activity`, `Explicitly evidenced decisions`,
-`Open questions`, `Next steps`, every item citing frame/session/daily-run IDs; exactly one
+daily notes must still parse) under headings `Activity` and `Possible decisions and follow-ups`
+(amended 2026-12, `06` #173; older notes keep `Explicitly evidenced decisions`, `Open questions`
+and `Next steps`), every item citing frame/session/daily-run IDs; exactly one
 user-created project note (`ScreenSearch/Projects/<slug>.md`), written only through explicit
 user-confirmed promotion as an append-only ledger (never invented, renamed or deleted; user edits
 surface as conflicts, rejected proposals are not persisted); the first eligible weekly window is

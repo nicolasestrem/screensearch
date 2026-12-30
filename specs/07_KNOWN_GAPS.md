@@ -23,7 +23,9 @@ that only Settings reaches. Promote any of them here when it enters an approved 
 
 ## Current arc
 
-Nothing in flight. The 2026-11-09 throttle section ships in v0.4.7 and is archived;
+The 2026-12 report quality arc: Part 1 (`06` #173-#176, A167) was approved on 2026-12-30 and is built
+on branch `report-quality-2026-12`; push, PR and merge wait for the maintainer. Its gaps are the last
+section of this file. The 2026-11-09 throttle section ships in v0.4.7 and is archived;
 the open items of the 2026-12 reliability arc are at the end of this file.
 
 ## Open, carried forward
@@ -502,3 +504,77 @@ The maintainer must observe a signed old-to-new update installation on Windows b
 shipping the updater dependency change; none has been observed. Windows CI build and
 test passed on `3d10b14` (Actions run 52147796730), which does not exercise an update
 installation.
+
+## 2026-12-30: Report quality arc, gaps found while planning
+
+- **An excluded app on another monitor is still captured.** Owner: maintainer. Status: open, outside
+  this arc. The excluded-apps gate checks only the focused window (`crates/capture/src/lib.rs:569`),
+  so an excluded app that is visible but not focused on another monitor is stored and searchable.
+- **Capture stores the focused window's app and title on every monitor's frame.** Owner: maintainer.
+  Status: open. The report repair stops trusting those labels (`06` #176); search, sessions, export
+  and the graph still read them. Of 51,094 frames in the maintainer's database on 2026-12-30, 7,669
+  carry a title from another monitor. A capture change needs its own approval.
+- **Two windows named in the design cannot be checked.** Owner: none. Status: closed as not possible.
+  The database holds no frames for 2026-10-25 and 2026-10-31; the oldest frame is from 2026-12-14.
+- **The Default answer tier is not checked for report quality.** Owner: maintainer. Status: open. Only
+  the Quality tier (Qwen3 4B) is installed on the maintainer's PC.
+- **Three spec texts are out of step with the code.** Owner: agent, with the next spec change to each.
+  Status: open. `01 §8` names v0.4.7 as the latest published release; `03 §8e` says two headings were
+  added to the daily ones, though `§8c` lists all four; `03 §8c` omits `SavedReport.daily_run_ids`.
+
+- **The built-in 4B model cannot sort screen text into decisions, open questions and next steps.**
+  Owner: maintainer, Part 2 (a report writer from a model server on this PC). Status: open, limited by
+  `06` A167 Q7. A checked quote proves the words were on screen, not that they are a decision. The
+  single "Possible decisions and follow-ups" list lowers the claim; it does not make the items right.
+- **A report can cite real frames and still leave out most of the day.** Owner: maintainer, with A167.
+  Status: narrowed. Run 49 of the baseline did so and said nothing else happened (`06` A167). The
+  PARTIAL rule does not catch it. The computed section now shows where the time went, and a window
+  with its own group that the activity lines leave out keeps its first note.
+- **Activity lines often cannot be promoted into the project note.** Owner: agent, Part 1 build. Status:
+  fixed for new reports: code writes the headings. Promotion looks for a section named exactly
+  `Activity`; 38 of 50 measured reports and 3 of 4 saved ones name it otherwise. Reports already saved
+  are not rewritten, so theirs stay so.
+- **Writing the Activity of a long window in parts is not measured.** Owner: agent, Part 1 build.
+  Status: open. On a busy day the prototype cut 78 and 82 notes to fit one final pass (`06` A167).
+  The change that should prevent it has not been tried on a real day.
+- **A window with nothing but left-out captures fails instead of saying so.** Owner: agent, next small PR.
+  Status: decided 2026-12-30, not built. When every capture is the lock screen, the Windows shell or has no
+  app, the run ends FAILED (`GENERATION_FAILED`) with a message that gives the reason, and a day that fails
+  this way makes its week PARTIAL. Maintainer's ruling: such a window says "nothing to report". The
+  existing outcome for that is NO_DATA; `03 §8c` needs the sentence, and the effect on the week goes with it.
+- **A week with pruned days can read "0 frames sampled, 14 summarized".** Owner: maintainer. Status: open.
+  `03 §8c` makes the count equal to the full frame-id list, which also holds the frames that pruned
+  days recorded. Correct by that rule, confusing to read.
+- **The insights read stops at 1,000 rows before the date filter.** Owner: agent. Status: open, small. With
+  more rows than that, an insight that belongs to the window can be missed.
+- **An item can misread its own quote.** Owner: maintainer. Status: open. The check proves that the quote was
+  on screen, not that the model read it right: in a hand check 3 of 43 items were wrong about who decided or
+  whether a step was done, and 13 were noise (`05`). A larger model (Part 2) is the planned answer.
+- **A long time table pushes the follow-ups out of the Telegram digest.** Owner: maintainer. Status: open,
+  next small PR. The computed section comes first and can fill the digest's length bound: on real reports the
+  longest day and the week sent no item. The saved report is complete. A limit on the table lines of the digest
+  needs a ruling (`03 §8d` sends the computed section whole).
+- **The ellipsis rule of the Telegram digest.** Owner: maintainer. Status: decided 2026-12-30, the maintainer
+  keeps the rule; built in PR #200. Quoted text of 15 letters or digits or more in any line other than an item is sent as an ellipsis
+  (`03 §8d`). A167 covers item quotes only; the rule was added because the model can quote the screen in
+  an activity line too.
+- **The time table of a week is long.** Owner: maintainer. Status: open. A real week gave 89 rows, many of them
+  "other windows" rows under one minute, because an app above the limit always gets that row.
+- **Rules of the cited engine that no test would miss.** Owner: none. Status: open, next small PR. Breaking
+  the insight date rule per kind, the note labels of later passes, the saved time zone, the focus-prompt
+  labels, the pass-ceiling mark or the weekly evidence limit fails no kernel test. No test feeds real engine
+  output through the digest and promotion.
+- **A weekly line whose own words name another day of the week is removed.** Owner: maintainer. Status:
+  open. `03 §8e` asks a line to be traceable to the day it names, so "send it by Wednesday's date" goes,
+  even when it is a due date. A date inside the checked quote no longer counts.
+- **A run queued before the upgrade keeps its rule number.** Owner: none. Status: accepted. It can get the
+  new no-activity reason while its note still says `coverage_rule: 2`.
+- **Reports with a focus prompt skip the selection rules.** Owner: maintainer. Status: open. They keep the
+  relevance search, so left-out apps, film windows and other screens are not limited there.
+- **Frames whose only text is window chrome have no focus mark.** Owner: agent. Status: open, small. Their
+  role is `chrome` or missing, so they are "undetermined" and keep the stored app and title. `unknown`
+  also covers a focused window that capture could not resolve, which then reads as another screen.
+- **Finding frames with only `unknown` spans is slow on long ranges.** Owner: agent. Status: narrowed.
+  `text_spans.role` has no index and a schema change is outside this arc; long ranges are read in slices.
+- **The one-day baseline is one day on one PC.** Owner: maintainer. Status: open. One empty report in 50
+  runs shows that the fault exists; it is not a reliable failure rate for other days.

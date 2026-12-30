@@ -1,6 +1,6 @@
 // PromotionPanel — the selectable surface of a saved report (specs/03 §8e, G4).
 //
-// Every top-level bullet under the four source headings becomes a checkbox. Ticks
+// Every top-level bullet under a source heading becomes a checkbox. Ticks
 // build a `PromotionSelection`; `prepare_promotion` returns the exact entry blocks
 // that a confirmation would append, and only `confirm_promotion` writes. All states
 // are defined here: loading (note status / preview), empty (no promotable bullets),
@@ -11,6 +11,7 @@ import { Button, Chip } from "../primitives";
 import { PromotionDialog } from "./PromotionDialog";
 import { cn } from "../../lib/cn";
 import {
+  POSSIBLE_ITEMS_HEADING,
   SECTION_LABELS,
   groupPromotableItems,
   parsePromotableItems,
@@ -160,7 +161,7 @@ export function PromotionPanel({ run }: PromotionPanelProps) {
 
       {run.outcome === "PARTIAL" && (
         <p className="text-t-sm text-status-warn-fg">
-          Partial coverage. Entries reflect only the periods and frames this report
+          This report is marked PARTIAL and gives the reason. Entries reflect only what it
           covered.
         </p>
       )}
@@ -176,8 +177,8 @@ export function PromotionPanel({ run }: PromotionPanelProps) {
       ) : items.length === 0 ? (
         <p className="text-t-sm text-fg-secondary">
           This report has no promotable items. Promotion reads the top-level bullets
-          under Activity, Explicitly evidenced decisions, Open questions and Next
-          steps.
+          under Activity, Possible decisions and follow-ups, Explicitly evidenced
+          decisions, Open questions and Next steps.
         </p>
       ) : (
         <>
@@ -258,10 +259,16 @@ export function PromotionPanel({ run }: PromotionPanelProps) {
 
           <div className="flex flex-col gap-4">
             {groups.map((group) => (
-              <fieldset key={group.section} className="flex min-w-0 flex-col gap-1">
+              <fieldset key={group.heading} className="flex min-w-0 flex-col gap-1">
                 <legend className="mb-1 text-t-xs font-medium text-fg-secondary">
                   {group.heading} → {SECTION_LABELS[group.section]}
                 </legend>
+                {group.heading.toLowerCase() === POSSIBLE_ITEMS_HEADING && (
+                  <p className="text-t-xs text-fg-secondary">
+                    These lines go to the Log section of the note. The report cannot
+                    tell which of them are decisions, so check each one first.
+                  </p>
+                )}
                 <ul className="flex flex-col">
                   {group.items.map((item) => {
                     const checked = selectedIds.has(item.id);

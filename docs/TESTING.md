@@ -362,6 +362,29 @@ images, no full captured text**. The same database always produces a byte-identi
 - Size: two weeks at 300 frames per week stays well under the 1 MB budget (the six-persona demo
   lives in the git-ignored `harness-data/personas-demo/`).
 
+### Report replay (`report`)
+
+Runs the shipped report engine several times over the same window and keeps every result, to measure
+report quality before and after a change:
+
+```sh
+cargo run -p evalfixture -- report --db <copy>/screensearch.db --scratch <dir> --models <dir> \
+  --binary <llama-server.exe> --from 2026-12-28 --to 2026-12-28 --tz Europe/Paris \
+  --tier quality --runs 5 --out <dir>
+```
+
+- **Use a copy of the database** (`cargo run -p harness -- backup --to <dir>`). The store opens it
+  read-write. `--db`, `--scratch` and `--out` are refused inside the installed app's data folder.
+- `--kind memory` (default) makes the call of the scheduled daily report; `daily`, `weekly` and
+  `custom` make the call of the Recall page, with `--focus` as its optional prompt; `--session <id>`
+  runs a session recap instead of a window.
+- Each run writes `run-NNN.md` (the engine's markdown, without the banners the app adds on saving) and
+  one line in `runs.jsonl` with the counts, times and errors. A later call with the same `--out`
+  continues the numbering.
+- It needs the model files and `llama-server.exe` on disk, downloads nothing, and does not touch the
+  app's own model server. It does share the GPU with it.
+- The output is personal screen history. Keep it, and the database copy, outside the repository.
+
 ## 🟢 The no-orphan gate (P4's must-pass)
 
 Proves the sidecar can't outlive the app:

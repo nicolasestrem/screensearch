@@ -81,6 +81,9 @@ impl AdvancedConfig {
         self.reports.first_token_timeout_secs =
             clamp_u32(self.reports.first_token_timeout_secs, 10, 600);
         self.reports.run_deadline_secs = clamp_u32(self.reports.run_deadline_secs, 600, 21_600);
+        self.reports.dwell_cap_secs = clamp_u32(self.reports.dwell_cap_secs, 10, 600);
+        self.reports.group_min_secs = clamp_u32(self.reports.group_min_secs, 0, 3_600);
+        self.reports.windows_per_app = clamp_u32(self.reports.windows_per_app, 1, 20);
 
         self.resume.min_dwell_secs = clamp_u32(self.resume.min_dwell_secs, 10, 86_400);
 
@@ -293,9 +296,15 @@ impl Default for OverlayAdvanced {
 #[ts(export, export_to = "../../../ui/src/bindings/")]
 #[serde(default)]
 pub struct ReportsAdvanced {
+    /// `reports.dwell_cap_secs` - longest gap between two captures counted as time on screen
+    /// in a report's computed section (`03 §8b`), clamp 10..=600.
+    pub dwell_cap_secs: u32,
     /// `reports.first_token_timeout_secs` - a report pass with no response data this long
     /// after dispatch fails and is retried once (`03 §8b`), clamp 10..=600. Ask is unaffected.
     pub first_token_timeout_secs: u32,
+    /// `reports.group_min_secs` - estimated time from which a window or an app is grouped and
+    /// listed on its own (`03 §8b`), clamp 0..=3600.
+    pub group_min_secs: u32,
     /// `reports.map_reduce_min_frames` - frame count above which a range uses map-reduce.
     pub map_reduce_min_frames: u32,
     /// `reports.reply_budget` - per-pass reply reservation of every report pass, clamp
@@ -306,16 +315,22 @@ pub struct ReportsAdvanced {
     pub run_deadline_secs: u32,
     /// `reports.weekly_top_k` - summed sampled-frame cap for windows of two or more periods.
     pub weekly_top_k: u32,
+    /// `reports.windows_per_app` - windows of one app that can have their own group
+    /// (`03 §8b`), clamp 1..=20.
+    pub windows_per_app: u32,
 }
 
 impl Default for ReportsAdvanced {
     fn default() -> Self {
         Self {
+            dwell_cap_secs: 120,
             first_token_timeout_secs: 120,
+            group_min_secs: 120,
             map_reduce_min_frames: 20,
             reply_budget: 2_048,
             run_deadline_secs: 3_600,
             weekly_top_k: 200,
+            windows_per_app: 3,
         }
     }
 }

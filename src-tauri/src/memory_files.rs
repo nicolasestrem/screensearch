@@ -5,6 +5,7 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 use traits::{MemoryReportRange, ReportOutcome, ReportRun, ReportRunKind};
 
 #[derive(Debug)]
@@ -71,8 +72,9 @@ pub struct Frontmatter {
     #[serde(default)]
     pub base_run_id: Option<String>,
     /// `03 §8c` Coverage outcome: `2` on notes of runs generated under the rule that
-    /// sampling is not loss. Additive with a default like `requested_range`, so no schema
-    /// bump; absent on older notes, whose stored status keeps its original meaning.
+    /// sampling is not loss, `3` since PARTIAL also covers untraced activity. Additive with
+    /// a default like `requested_range`, so no schema bump; absent on older notes. The
+    /// stored status of an older note keeps its original meaning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coverage_rule: Option<u32>,
     pub schema: u32,
@@ -131,10 +133,60 @@ fn run_coverage_rule(run: &ReportRun) -> Option<u32> {
         .and_then(|rule| u32::try_from(rule).ok())
 }
 
+/// Opens the as-of paragraph of an in-progress range (`03 §8c`).
+pub const IN_PROGRESS_LEAD: &str = "**In-progress coverage:** ";
+/// Opens the paragraph naming why a report is PARTIAL (`03 §8c` Coverage outcome).
+pub const PARTIAL_LEAD: &str = "**Partial coverage:** ";
+/// The one PARTIAL cause that is not loss (`03 §8c` Coverage outcome): frames were
+/// summarized, but no Activity bullet cites a shown one.
+pub const UNTRACED_CAUSE: &str =
+    "the written part does not name any activity that can be traced to a capture";
+
+/// The saved markdown split into the reasons its code-written leads state and the body
+/// after them. Saving prepends the leads in a fixed order and only to a PARTIAL report, so
+/// a lead-looking paragraph anywhere else is report prose and stays in the body.
+pub fn split_partial_leads(markdown: &str, outcome: ReportOutcome) -> (Vec<&str>, &str) {
+    let mut reasons = Vec::new();
+    let mut body = markdown;
+    if outcome == ReportOutcome::Partial {
+        for lead in [IN_PROGRESS_LEAD, PARTIAL_LEAD] {
+            if let Some((reason, rest)) = body
+                .strip_prefix(lead)
+                .and_then(|text| text.split_once("\n\n"))
+            {
+                reasons.push(reason);
+                body = rest;
+            }
+        }
+    }
+    (reasons, body)
+}
+
+/// Whether untraced activity is the only stated reason, so nothing was lost.
+pub fn only_untraced(reasons: &[&str]) -> bool {
+    matches!(reasons, [reason] if reason.strip_suffix('.') == Some(UNTRACED_CAUSE))
+}
+
+/// The engine's sentence counting the lines it removed (`03 §8c`), matched whole.
+pub fn is_removed_lines_sentence(line: &str) -> bool {
+    static PATTERN: OnceLock<regex::Regex> = OnceLock::new();
+    PATTERN
+        .get_or_init(|| {
+            regex::Regex::new(
+                r"^[0-9]+ lines? (?:was|were) removed because (?:its|their) source could not be checked\.$",
+            )
+            .expect("constant sentence pattern")
+        })
+        .is_match(line)
+}
+
+/// Closes the coverage counts line of every OK/PARTIAL note.
+pub const COUNTS_LINE_END: &str = "A sample is not an exhaustive account of captured activity.";
+
 /// `03 §8c`: every OK/PARTIAL note states its sampled and summarized counts.
 fn coverage_counts_line(report: &traits::SavedReport) -> String {
     format!(
-        "\n\nCoverage: {} frames sampled, {} summarized. A sample is not an exhaustive account of captured activity.",
+        "\n\nCoverage: {} frames sampled, {} summarized. {COUNTS_LINE_END}",
         report.frames_sampled, report.frames_summarized
     )
 }
@@ -252,7 +304,13 @@ pub fn daily_note(run: &ReportRun, base_run_id: Option<&str>) -> anyhow::Result<
         report_label(run)
     );
     if status == ReportOutcome::Partial {
-        text.push_str("> PARTIAL — coverage is incomplete; this is not an exhaustive account.\n\n");
+        // `03 §8c`: untraced activity is not loss, so it never reads as incomplete coverage.
+        let (reasons, _) = split_partial_leads(&r.markdown, status);
+        text.push_str(if only_untraced(&reasons) {
+            "> PARTIAL: see the reason below; this is not an exhaustive account.\n\n"
+        } else {
+            "> PARTIAL — coverage is incomplete; this is not an exhaustive account.\n\n"
+        });
     }
     text.push_str(&r.markdown);
     if status != ReportOutcome::NoData {

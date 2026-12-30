@@ -80,5 +80,7 @@ export function buildReportFooter(
   if (report.truncated) {
     segments.push("range trimmed to fit — more was captured than summarized");
   }
+  // Travels with Copy and Download, where the notice above the body does not.
+  if (report.uncited) segments.push("points to no capture, not checkable");
   return segments.join(" · ");
 }

@@ -8,6 +8,28 @@ those archives are frozen and this live file carries only the current arc.
 
 ## Current arc
 
+### 2026-12-30 - Report quality arc, Part 1 build (`06` #173-#176, A167 approved)
+
+Durable and weekly reports are written from notes per window, and code checks every citation and quote
+(`crates/kernel/src/reports/cited.rs`, `report_notes.rs`); the time table and the frame selection are
+computed (`report_facts.rs`) from two new store reads (`crates/store/src/report_frames.rs`). Recall
+reports and session recaps keep free prose and get the same table, labels and insights rule. The app
+adds the PARTIAL reason, `coverage_rule: 3`, a digest without item quotes and promotion of the new list;
+the UI shows the new marks. After review, a model that answers nothing is named as the cause of a failed
+report, and longer quoted text in any digest line becomes an ellipsis. After the PR review, a window left out of Activity
+is recognised by its full identity, not by its cut title; a line speaks only for the references it shows; and
+the ellipsis rule covers window titles in the digest. No schema change (stays 15). Normative text in `03 §8`, `§8b` to `§8e`.
+
+### 2026-12-30 - Report quality arc, Part 1 proposal and replay tool (`06` #173-#176)
+
+Proposed amendment A167 (approved later the same day): labelled material, a computed time section,
+checked citations and quotes, a PARTIAL reason for reports that say nothing happened, insights limited
+to the report window. Q7 is decided as one "Possible decisions and follow-ups" list and Q8 as quotes
+in the saved report but never in Telegram; Q1 to Q6 are open. Added the dev-only `ssv2c-evalfixture
+report` subcommand (`crates/evalfixture/src/report.rs`; the answer-sidecar setup in `serve.rs` is now
+shared) and measured today's engine (50 runs of one day) and two prototypes with the results recorded in A167. Known gaps
+in `07`, build record in `05`, usage in `docs/TESTING.md`. Branch `report-quality-2026-12`.
+
 ### 2026-12-27 - CSS selector parser security update
 
 Raised the UI override floor for `postcss-selector-parser` to 7.1.8 and

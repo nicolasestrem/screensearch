@@ -513,6 +513,24 @@ pub trait Store: Send + Sync {
         Ok(std::collections::HashMap::new())
     }
 
+    /// Every frame captured in `[start, end)`, oldest first (ties by id), as report selection
+    /// and the computed section need it (`03 §8b`): labels, text length and which window it
+    /// shows, never the text. An empty or invalid window yields no rows. Default returns empty
+    /// for stores without frame browsing.
+    async fn report_frames_in_range(
+        &self,
+        _start: i64,
+        _end: i64,
+    ) -> Result<Vec<crate::ReportFrame>> {
+        Ok(Vec::new())
+    }
+
+    /// The same rows as [`Store::report_frames_in_range`] for the given ids, oldest first
+    /// (ties by id); ids with no stored frame are left out. Any number of ids is allowed.
+    async fn report_frames_by_ids(&self, _frame_ids: &[i64]) -> Result<Vec<crate::ReportFrame>> {
+        Ok(Vec::new())
+    }
+
     /// Up to `limit` frames sampled **evenly across** `[start, end)` by
     /// `captured_at` ascending (chronological), for temporal-coverage report
     /// sampling (`03 §8b`). Unlike a newest-first capped list, this spreads the

@@ -80,6 +80,11 @@ per-phase work pointer that used to sit here is preserved in `specs/archive/01_S
 defined past 0.4.5** — no next arc is approved yet, so stop and ask before starting any other arc
 work (`§5`). The per-increment pointers below stay valid for follow-up work on those areas.
 
+**Report quality arc (Part 1 approved 2026-12-30, A167):** Part 1 repairs the report step in place. Read
+`06` #173-#176 and block A167 (decisions and measurements), then the amended `03 §8b`, `§8c`, `§8d`
+and `§8e`. `docs/TESTING.md` describes the replay tool. Part 2 (a report writer chosen from a model
+server on this PC) and Part 3 (extra report types) each need their own amendment and approval.
+
 **For deeper memory (F3, approved 2026-10-17; shipped in v0.4.2):** also read `02 §5i` and the normative `03 §8e`
 (weekly synthesis + project note), plus `03 §8b`/`§8c`/`§8d` where `§8e` extends them and
 `UI_REFERENCE §11` for the memory-report UI. Hard constraints: **exactly one schema migration**

@@ -1,5 +1,5 @@
 // Promotion lane checks (`03 §8e`, G4): the parser must expose exactly the
-// top-level bullets of the four source headings; the IPC wrappers must call the
+// top-level bullets of the source headings; the IPC wrappers must call the
 // frozen command names with the frozen argument keys; the panel/dialog must render
 // every state without a DOM harness.
 import assert from "node:assert/strict";
@@ -103,7 +103,7 @@ function renderPanel(markdown, noteStatus, overrides = {}) {
   return html;
 }
 
-test("parser selects only top-level dash bullets under the four source headings", () => {
+test("parser selects only top-level dash bullets under the source headings", () => {
   const items = parsePromotableItems(MARKDOWN);
   assert.equal(items.length, 7);
   assert.deepEqual(
@@ -157,6 +157,90 @@ test("grouping keeps report order; selection is emitted in canonical note order"
     ["decisions", "next_steps", "log"],
   );
   assert.equal(wire[0].text, "Keep promotion append-only [4]");
+});
+
+// A body written under `03 §8b`/`§8c` as amended by A167: a computed table, cited
+// Activity lines and one list of possible items, closed by the removed-lines note.
+const LABELLED_MARKDOWN = `## Estimated time on screen
+
+This table is an estimate from the time between captures.
+
+| App | Window | Estimated time | First seen | Last seen |
+|---|---|---|---|---|
+| Code | main.rs | 1 h 05 min | 09:12 | 11:40 |
+
+## Activity
+
+- 09:12: Fixed the parser in main.rs [frame 101]
+
+## Possible decisions and follow-ups
+
+- 10:05: Keep the old format ("we keep the old format for now") [frame 120]
+- 11:20: Ask for a second review ("needs another review") [frame 131]
+
+2 lines were removed because their source could not be checked.
+`;
+
+test("possible items go to the Log with their exact text; the computed section is never offered", () => {
+  const items = parsePromotableItems(LABELLED_MARKDOWN);
+  assert.deepEqual(
+    items.map((item) => [item.section, item.heading, item.text]),
+    [
+      ["log", "Activity", "09:12: Fixed the parser in main.rs [frame 101]"],
+      [
+        "log",
+        "Possible decisions and follow-ups",
+        '10:05: Keep the old format ("we keep the old format for now") [frame 120]',
+      ],
+      [
+        "log",
+        "Possible decisions and follow-ups",
+        '11:20: Ask for a second review ("needs another review") [frame 131]',
+      ],
+    ],
+  );
+  // Even a bulleted computed section stays out: its heading is not a source.
+  assert.deepEqual(
+    parsePromotableItems("## Estimated time on screen\n\n- Code, main.rs, 1 h 05 min\n"),
+    [],
+  );
+  const wire = selectedPromotionItems(items, new Set([items[1].id]));
+  assert.deepEqual(wire, [{ section: "log", text: items[1].text }]);
+});
+
+test("two headings that share the Log stay separate groups; a repeated heading stays one", () => {
+  const groups = groupPromotableItems(parsePromotableItems(LABELLED_MARKDOWN));
+  assert.deepEqual(
+    groups.map((group) => [group.heading, group.section, group.items.length]),
+    [
+      ["Activity", "log", 1],
+      ["Possible decisions and follow-ups", "log", 2],
+    ],
+  );
+  const repeated = groupPromotableItems(
+    parsePromotableItems("## Activity\n- one\n## Next steps\n- two\n## activity\n- three\n"),
+  );
+  assert.deepEqual(
+    repeated.map((group) => [group.heading, group.items.length]),
+    [["Activity", 2], ["Next steps", 1]],
+  );
+});
+
+test("the panel says that possible items go to the Log, and only for that list", () => {
+  const html = renderPanel(LABELLED_MARKDOWN, NOTE);
+  assert.equal((html.match(/type="checkbox"/g) ?? []).length, 3);
+  assert.match(html, /Activity → Log/);
+  assert.match(html, /Possible decisions and follow-ups → Log/);
+  assert.match(html, /These lines go to the Log section of the note/);
+  assert.doesNotMatch(html, /1 h 05 min|lines were removed/);
+
+  assert.doesNotMatch(renderPanel(MARKDOWN, NOTE), /These lines go to the Log section/);
+});
+
+test("a PARTIAL report is not described as lost coverage in the promotion panel", () => {
+  const html = renderPanel(LABELLED_MARKDOWN, NOTE, { outcome: "PARTIAL" });
+  assert.match(html, /This report is marked PARTIAL and gives the reason\./);
+  assert.doesNotMatch(html, /Partial coverage|periods and frames/);
 });
 
 test("promotion commands use the frozen snake_case names and argument keys", async () => {
@@ -221,6 +305,7 @@ test("populated report: one checkbox per promotable bullet and an explicit targe
 test("empty and blocked states are honest before any selection exists", () => {
   const empty = renderPanel("## Activity\n\nNo evidence in this window.\n", NOTE);
   assert.match(empty, /no promotable items/i);
+  assert.match(empty, /Possible decisions and follow-ups/);
   assert.doesNotMatch(empty, /type="checkbox"/);
 
   const blocked = renderPanel(MARKDOWN, NOTE, { outcome: "NO_DATA" });

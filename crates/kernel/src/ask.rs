@@ -88,6 +88,7 @@ pub async fn ask_context(
                 score: hit.score,
                 captured_at: hit.captured_at,
                 session: None,
+                label: traits::ChunkLabel::Frame,
             }
         })
         .collect())
@@ -665,6 +666,7 @@ fn assemble_chunks(
             score: hit.score,
             captured_at: hit.captured_at,
             session,
+            label: traits::ChunkLabel::Frame,
         };
         let cost = chunk.prompt_cost();
         if let Some(budget) = budget {
@@ -728,6 +730,7 @@ mod tests {
                 id,
                 label: format!("session {id} label"),
             }),
+            label: traits::ChunkLabel::Frame,
         }
     }
 

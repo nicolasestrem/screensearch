@@ -5,7 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use crate::memory_files::{native_path, path_string};
+use crate::memory_files::{
+    heading_title, is_removed_lines_sentence, native_path, path_string, COUNTS_LINE_END,
+    IN_PROGRESS_LEAD, PARTIAL_LEAD, UNTRACED_CAUSE,
+};
 use crate::{now_ms, AppState};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -363,15 +366,16 @@ struct RunSnapshot {
     /// configuration.
     #[serde(default)]
     advanced: Option<RunAdvancedSnapshot>,
-    /// The coverage rule the run is generated under (`03 §8c` Coverage outcome): `2` for
-    /// every run enqueued since sampling stopped counting as loss. Absent in older
-    /// snapshots; the saved note's frontmatter carries it when present.
+    /// The coverage rule the run is generated under (`03 §8c` Coverage outcome): `2` since
+    /// sampling stopped counting as loss, `3` since PARTIAL also covers untraced activity.
+    /// Absent in older snapshots; the saved note's frontmatter carries it when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     coverage_rule: Option<u32>,
 }
 
-/// The `03 §8c` coverage rule stamped on new runs: PARTIAL means real loss, never sampling.
-pub(crate) const COVERAGE_RULE: u32 = 2;
+/// The `03 §8c` coverage rule stamped on new runs: PARTIAL means real loss, never sampling,
+/// or a written part that names no activity traceable to a capture.
+pub(crate) const COVERAGE_RULE: u32 = 3;
 
 /// The `file-only` slice a saved report depends on (`03 §8`, 0.4.5 D6): report depth and
 /// the answer sidecar launch parameters. Captured at enqueue so Retry/restart keeps the
@@ -390,6 +394,12 @@ struct RunAdvancedSnapshot {
     first_token_timeout_secs: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     run_deadline_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dwell_cap_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group_min_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    windows_per_app: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ngl: Option<u32>,
     /// Captured device selector. The outer option is "was it captured", the inner one is
@@ -427,6 +437,9 @@ impl RunAdvancedSnapshot {
             reply_budget: Some(advanced.reports.reply_budget),
             first_token_timeout_secs: Some(advanced.reports.first_token_timeout_secs),
             run_deadline_secs: Some(advanced.reports.run_deadline_secs),
+            dwell_cap_secs: Some(advanced.reports.dwell_cap_secs),
+            group_min_secs: Some(advanced.reports.group_min_secs),
+            windows_per_app: Some(advanced.reports.windows_per_app),
             ngl: Some(advanced.sidecar.ngl),
             device: Some(advanced.sidecar.device.clone()),
             ctx_size: Some(advanced.sidecar.ctx_size),
@@ -453,6 +466,15 @@ impl RunAdvancedSnapshot {
         }
         if let Some(value) = self.run_deadline_secs {
             effective.reports.run_deadline_secs = value;
+        }
+        if let Some(value) = self.dwell_cap_secs {
+            effective.reports.dwell_cap_secs = value;
+        }
+        if let Some(value) = self.group_min_secs {
+            effective.reports.group_min_secs = value;
+        }
+        if let Some(value) = self.windows_per_app {
+            effective.reports.windows_per_app = value;
         }
         if let Some(value) = self.ngl {
             effective.sidecar.ngl = value;
@@ -535,6 +557,9 @@ fn legacy_advanced(snapshot: &str) -> Option<RunAdvancedSnapshot> {
         reply_budget: None,
         first_token_timeout_secs: None,
         run_deadline_secs: None,
+        dwell_cap_secs: None,
+        group_min_secs: None,
+        windows_per_app: None,
         ngl: legacy.sidecar_ngl,
         device,
         ctx_size: legacy.sidecar_ctx_size,
@@ -1222,10 +1247,12 @@ fn save_execution(
     let out = execution.output;
     let in_progress = requested_range_in_progress(run)?;
     let missing_evidence = !evidence.missing_frame_ids.is_empty();
-    let partial =
-        out.truncated || missing_evidence || (in_progress && out.mode != ReportMode::Empty);
+    let partial = out.truncated
+        || missing_evidence
+        || activity_untraced(&out)
+        || (in_progress && out.mode != ReportMode::Empty);
     let as_of = if in_progress {
-        format!("**In-progress coverage:** Selected dates are covered only as of {} (UTC); the final selected day was still in progress at enqueue time.\n\n", chrono::DateTime::<chrono::Utc>::from_timestamp_millis(run.window_end).ok_or_else(||fail("INVALID_CONFIG","Invalid saved cutoff."))?.to_rfc3339())
+        format!("{IN_PROGRESS_LEAD}Selected dates are covered only as of {} (UTC); the final selected day was still in progress at enqueue time.\n\n", chrono::DateTime::<chrono::Utc>::from_timestamp_millis(run.window_end).ok_or_else(||fail("INVALID_CONFIG","Invalid saved cutoff."))?.to_rfc3339())
     } else {
         String::new()
     };
@@ -1240,7 +1267,7 @@ fn save_execution(
         markdown: format!(
             "{as_of}{}{}",
             if partial {
-                loss_banner(engine_loss_causes(&out, missing_evidence))
+                partial_banner(partial_causes(&out, missing_evidence))
             } else {
                 String::new()
             },
@@ -1256,8 +1283,9 @@ fn save_execution(
         periods_covered: out.periods_covered,
         passes: out.passes,
         // `truncated` carries the report engine's own truncation flag. The other
-        // PARTIAL causes (in-progress range, deleted retained evidence) stay framed
-        // by the run outcome and coverage fields, never by this metadata (`03 §8c`).
+        // PARTIAL causes (in-progress range, deleted retained evidence, untraced
+        // activity) stay framed by the run outcome and coverage fields, never by this
+        // metadata (`03 §8c`).
         truncated: out.truncated,
         daily_run_ids: Vec::new(),
     });
@@ -1291,19 +1319,35 @@ fn engine_loss_causes(out: &ReportOutput, missing_evidence: bool) -> Vec<String>
     causes
 }
 
-/// `**Partial coverage:** cause; cause.` — empty when no loss is named (an in-progress
+/// Frames were summarized, but the written part names no activity traceable to one (`03 §8c`
+/// Coverage outcome). An empty window has nothing to trace and stays NO_DATA.
+fn activity_untraced(out: &ReportOutput) -> bool {
+    out.no_cited_line && out.mode != ReportMode::Empty
+}
+
+/// Every cause a PARTIAL report names: the losses, then untraced activity, which is not a
+/// loss (`03 §8c` Coverage outcome) and so never stands in for the generic loss cause.
+fn partial_causes(out: &ReportOutput, missing_evidence: bool) -> Vec<String> {
+    let mut causes = engine_loss_causes(out, missing_evidence);
+    if activity_untraced(out) {
+        causes.push(UNTRACED_CAUSE.into());
+    }
+    causes
+}
+
+/// `**Partial coverage:** cause; cause.`, empty when no cause is named (an in-progress
 /// range is explained by its own as-of lead).
-fn loss_banner(causes: Vec<String>) -> String {
+fn partial_banner(causes: Vec<String>) -> String {
     if causes.is_empty() {
         String::new()
     } else {
-        format!("**Partial coverage:** {}.\n\n", causes.join("; "))
+        format!("{PARTIAL_LEAD}{}.\n\n", causes.join("; "))
     }
 }
 
 /// The weekly PARTIAL lead names the concrete gaps (`03 §8e`): days without complete saved
-/// daily coverage, then the engine's own losses (`03 §8c` Coverage outcome). Sampling is
-/// never named.
+/// daily coverage, then the engine's own losses and untraced activity (`03 §8c` Coverage
+/// outcome). Sampling is never named. The days stay first: the weekly digest reads them.
 fn weekly_partial_banner(
     out: &ReportOutput,
     missing_evidence: bool,
@@ -1316,15 +1360,15 @@ fn weekly_partial_banner(
             missing_local_dates.join(", ")
         ));
     }
-    causes.extend(engine_loss_causes(out, missing_evidence));
-    loss_banner(causes)
+    causes.extend(partial_causes(out, missing_evidence));
+    partial_banner(causes)
 }
 
 /// Saves a weekly synthesis with the `03 §8e` truthful statuses: `NO_DATA` for a week
 /// with no saved dailies and no evidence, `PARTIAL` whenever a day lacks its saved
-/// daily report, the output is truncated or recorded evidence is missing, and `OK`
-/// only with complete measured coverage. Blocked and failed runs never reach this
-/// save; `process_run` classifies them.
+/// daily report, the output is truncated, recorded evidence is missing or no activity can
+/// be traced to a capture, and `OK` only with complete measured coverage. Blocked and
+/// failed runs never reach this save; `process_run` classifies them.
 fn save_weekly_execution(
     run: &mut ReportRun,
     execution: kernel::report_service::WeeklyExecution,
@@ -1333,7 +1377,10 @@ fn save_weekly_execution(
     let out = execution.output;
     let missing_local_dates = execution.missing_local_dates;
     let missing_evidence = !evidence.missing_frame_ids.is_empty();
-    let partial = out.truncated || missing_evidence || !missing_local_dates.is_empty();
+    let partial = out.truncated
+        || missing_evidence
+        || activity_untraced(&out)
+        || !missing_local_dates.is_empty();
     run.outcome = Some(if out.mode == ReportMode::Empty {
         ReportOutcome::NoData
     } else if partial {
@@ -1590,23 +1637,38 @@ async fn file_delivery(
     update_delivery(store, &mut item, ReportDeliveryState::Sending).await?;
     Ok(item)
 }
+/// The first real line of a note's report, as its index topic (`03 §8c`/`§8e`). The computed
+/// section (`03 §8b`) is skipped whole, and so are the sentences code writes around the
+/// report: they say nothing about what the day held.
 fn index_topic(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let body = text
         .split_once("\n---\n")
         .map(|(_, body)| body)
         .unwrap_or("");
+    let mut computed = false;
     let line = body.lines().map(str::trim).find(|line| {
-        !line.is_empty()
+        if let Some(title) = heading_title(line) {
+            computed = title.trim().eq_ignore_ascii_case(REPORT_TIME_HEADING);
+        }
+        !computed
+            && !line.is_empty()
             && !line.starts_with('#')
             && !line.starts_with('>')
             && !line.starts_with("Evidence IDs")
             && !line.starts_with("**Partial")
+            && !line.starts_with(IN_PROGRESS_LEAD.trim_end())
+            && !line.ends_with(COUNTS_LINE_END)
+            && !is_removed_lines_sentence(line)
+            && *line != REPORT_NO_ACTIVITY
+            && *line != REPORT_NO_ITEMS
     });
     line.map(|line| {
         format!(
             " — {}",
-            line.chars()
+            line.strip_prefix("- ")
+                .unwrap_or(line)
+                .chars()
                 .filter(|c| !matches!(c, '[' | ']' | '(' | ')' | '<' | '>' | '`' | '*' | '_'))
                 .take(100)
                 .collect::<String>()
@@ -3297,6 +3359,8 @@ mod tests {
                 pass_retries: 0,
                 frames_unsummarized: 0,
                 evidence_unreadable: false,
+                no_cited_line: false,
+                items_removed: 0,
             },
             model: Some("local-model".into()),
         };
@@ -3603,7 +3667,7 @@ mod tests {
     }
 
     #[test]
-    fn new_runs_carry_coverage_rule_2_and_old_runs_parse_without_it() {
+    fn new_runs_carry_coverage_rule_3_and_older_runs_keep_their_own() {
         let snapshot = RunSnapshot {
             version: 1,
             memory: MemorySettings::default(),
@@ -3614,15 +3678,28 @@ mod tests {
         };
         let json = serde_json::to_string(&snapshot).unwrap();
         let value: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(value["coverage_rule"], 2);
+        assert_eq!(value["coverage_rule"], 3);
         // The note frontmatter reads the stamp from the run's snapshot.
         let mut run = run_fixture();
         run.config_snapshot = json;
         run.outcome = Some(ReportOutcome::Ok);
         let note = crate::memory_files::daily_note(&run, None).unwrap();
         let metadata = crate::memory_files::parse_frontmatter(&note).unwrap();
-        assert_eq!(metadata.coverage_rule, Some(2));
+        assert_eq!(metadata.coverage_rule, Some(3));
         assert_eq!(metadata.schema, 1, "an additive key needs no schema bump");
+        // A run enqueued under rule 2 keeps that stamp in its note.
+        let mut rule_2_value = value.clone();
+        rule_2_value["coverage_rule"] = 2.into();
+        let mut rule_2 = run_fixture();
+        rule_2.config_snapshot = rule_2_value.to_string();
+        rule_2.outcome = Some(ReportOutcome::Ok);
+        let note = crate::memory_files::daily_note(&rule_2, None).unwrap();
+        assert_eq!(
+            crate::memory_files::parse_frontmatter(&note)
+                .unwrap()
+                .coverage_rule,
+            Some(2)
+        );
         // A snapshot written before the stamp still parses and carries none.
         let mut old_value = value.clone();
         old_value
@@ -3892,6 +3969,8 @@ mod tests {
                 pass_retries: 0,
                 frames_unsummarized: 0,
                 evidence_unreadable: false,
+                no_cited_line: false,
+                items_removed: 0,
             },
             model: Some("local-model".into()),
             daily_run_ids: vec!["daily-run-a".into(), "daily-run-b".into()],
@@ -3917,6 +3996,9 @@ mod tests {
                     map_reduce_min_frames: 24,
                     reply_budget: traits::ReportsAdvanced::default().reply_budget,
                     first_token_timeout_secs: 120,
+                    dwell_cap_secs: 120,
+                    group_min_secs: 120,
+                    windows_per_app: 3,
                 },
             },
             || async {
@@ -4172,6 +4254,8 @@ mod tests {
             pass_retries: 0,
             frames_unsummarized: frames_sampled - frames_summarized,
             evidence_unreadable: false,
+            no_cited_line: false,
+            items_removed: 0,
         }
     }
 
@@ -4220,6 +4304,341 @@ mod tests {
         assert_eq!(run.outcome, Some(ReportOutcome::Ok));
         assert_eq!(run.result.as_ref().unwrap().markdown, "Observed activity");
         assert!(!run.result.as_ref().unwrap().truncated);
+    }
+
+    /// The body shape of a cited report (`03 §8b` Computed section, `§8c`), invented text.
+    const CITED_BODY: &str = "## Estimated time on screen\n\nTime is estimated from the gaps between captures.\n\n| App | Window | Estimated time | First seen | Last seen |\n|---|---|---|---|---|\n| Code | main.rs | 1 h 05 min | 09:12 | 11:40 |\n\n## Activity\n\n- 09:12: Fixed the parser in main.rs [frame 1]\n\n## Possible decisions and follow-ups\n\n- 10:05: Keep the old format (\"we keep the old format for now\") [frame 1]\n\n2 lines were removed because their source could not be checked.";
+    const UNTRACED: &str =
+        "the written part does not name any activity that can be traced to a capture";
+
+    #[test]
+    fn untraced_activity_is_partial_without_claiming_a_loss() {
+        // `03 §8c` Coverage outcome: every frame was summarized, yet no Activity bullet
+        // cites one. PARTIAL, named, and `truncated` stays the engine's own flag.
+        let mut output = daily_output(40, 40);
+        output.no_cited_line = true;
+        output.markdown = CITED_BODY.into();
+        let run = save_daily(output, vec![]);
+        assert_eq!(run.outcome, Some(ReportOutcome::Partial));
+        let saved = run.result.as_ref().unwrap();
+        assert!(!saved.truncated);
+        assert_eq!(
+            saved.markdown,
+            format!("**Partial coverage:** {UNTRACED}.\n\n{CITED_BODY}")
+        );
+        let note = crate::memory_files::daily_note(&run, None).unwrap();
+        assert!(
+            !note.contains("coverage is incomplete"),
+            "nothing was lost, so the note must not say coverage is incomplete: {note}"
+        );
+        assert!(note.contains("> PARTIAL"));
+        // Removed items alone are not a PARTIAL cause; the engine's sentence states them.
+        let mut output = daily_output(40, 40);
+        output.items_removed = 2;
+        assert_eq!(save_daily(output, vec![]).outcome, Some(ReportOutcome::Ok));
+    }
+
+    #[test]
+    fn untraced_activity_combines_with_losses_and_the_in_progress_lead() {
+        let mut output = daily_output(40, 31);
+        output.no_cited_line = true;
+        let run = save_daily(output, vec![7]);
+        assert_eq!(
+            run.result.as_ref().unwrap().markdown,
+            format!("**Partial coverage:** 9 of 40 sampled frames could not be summarized; some recorded evidence is no longer retained; {UNTRACED}.\n\nObserved activity")
+        );
+        let note = crate::memory_files::daily_note(&run, None).unwrap();
+        assert!(note.contains("coverage is incomplete"));
+        // A truncated run with no specific cause still names its own loss as well.
+        let mut output = daily_output(40, 40);
+        output.truncated = true;
+        output.no_cited_line = true;
+        let run = save_daily(output, vec![]);
+        assert!(run.result.as_ref().unwrap().markdown.starts_with(&format!(
+            "**Partial coverage:** some planned evidence could not be summarized; {UNTRACED}."
+        )));
+
+        let mut run = run_fixture();
+        run.requested_range = Some(MemoryReportRange {
+            start_date: "1970-01-01".into(),
+            end_date: "1970-01-01".into(),
+        });
+        run.window_end = 43_200_000;
+        let mut output = daily_output(1, 1);
+        output.no_cited_line = true;
+        save_execution(
+            &mut run,
+            kernel::report_service::ReportExecution {
+                output,
+                model: Some("local-model".into()),
+            },
+            ReportEvidence {
+                session_ids: vec![],
+                missing_frame_ids: vec![],
+            },
+        )
+        .unwrap();
+        let markdown = &run.result.as_ref().unwrap().markdown;
+        assert!(markdown.starts_with("**In-progress coverage:** "));
+        assert!(markdown.ends_with(&format!(
+            "enqueue time.\n\n**Partial coverage:** {UNTRACED}.\n\nObserved activity"
+        )));
+        let digest = crate::memory_telegram::digest_chunks(&run)
+            .unwrap()
+            .join("");
+        assert!(digest.contains("only as of 1970-01-01T12:00:00+00:00"));
+        assert!(digest.contains(UNTRACED));
+    }
+
+    #[test]
+    fn untraced_flag_on_an_empty_output_stays_no_data() {
+        let mut output = daily_output(0, 0);
+        output.mode = ReportMode::Empty;
+        output.no_cited_line = true;
+        let run = save_daily(output, vec![]);
+        assert_eq!(run.outcome, Some(ReportOutcome::NoData));
+        assert_eq!(run.result.as_ref().unwrap().markdown, "Observed activity");
+        let mut week = weekly_run_fixture();
+        let mut execution = weekly_execution(ReportMode::Empty, false, vec![]);
+        execution.output.no_cited_line = true;
+        save_weekly_execution(
+            &mut week,
+            execution,
+            ReportEvidence {
+                session_ids: vec![],
+                missing_frame_ids: vec![],
+            },
+        )
+        .unwrap();
+        assert_eq!(week.outcome, Some(ReportOutcome::NoData));
+        assert_eq!(
+            week.result.as_ref().unwrap().markdown,
+            "Weekly synthesis body"
+        );
+    }
+
+    #[test]
+    fn untraced_week_is_partial_and_keeps_the_missing_days_readable() {
+        let save = |missing: Vec<String>| {
+            let mut run = weekly_run_fixture();
+            let mut execution = weekly_execution(ReportMode::MapReduce, false, missing);
+            execution.output.no_cited_line = true;
+            save_weekly_execution(
+                &mut run,
+                execution,
+                ReportEvidence {
+                    session_ids: vec![],
+                    missing_frame_ids: vec![],
+                },
+            )
+            .unwrap();
+            run
+        };
+        let run = save(vec![]);
+        assert_eq!(run.outcome, Some(ReportOutcome::Partial));
+        assert!(!run.result.as_ref().unwrap().truncated);
+        assert_eq!(
+            run.result.as_ref().unwrap().markdown,
+            format!("**Partial coverage:** {UNTRACED}.\n\nWeekly synthesis body")
+        );
+        let digest = crate::memory_telegram::digest_chunks(&run)
+            .unwrap()
+            .join("");
+        assert!(digest.contains("Coverage: 7/7 days covered\n"));
+        assert!(digest.contains(UNTRACED));
+
+        let run = save(vec!["2026-10-13".into(), "2026-10-15".into()]);
+        let digest = crate::memory_telegram::digest_chunks(&run)
+            .unwrap()
+            .join("");
+        assert!(digest.contains(
+            "Coverage: 5/7 days covered; missing or partial saved dailies: 2026-10-13, 2026-10-15\n"
+        ));
+        assert!(digest.contains(UNTRACED));
+    }
+
+    /// Returns one fixed weekly body from every pass; no model is involved.
+    struct FixedAnswer(String);
+
+    #[async_trait::async_trait]
+    impl AnswerProvider for FixedAnswer {
+        async fn answer(
+            &self,
+            _query: &str,
+            _context: &[RetrievedChunk],
+            _opts: AnswerOpts,
+            tx: tokio::sync::mpsc::Sender<AnswerDelta>,
+        ) -> anyhow::Result<()> {
+            let _ = tx
+                .send(AnswerDelta::Token {
+                    text: self.0.clone(),
+                })
+                .await;
+            Ok(())
+        }
+        async fn summarize(
+            &self,
+            _system: &str,
+            _instruction: &str,
+            context: &[RetrievedChunk],
+            _opts: AnswerOpts,
+        ) -> anyhow::Result<(String, Vec<i64>)> {
+            let read = context.iter().map(|chunk| chunk.frame_id).collect();
+            Ok((self.0.clone(), read))
+        }
+    }
+
+    /// A UTC week of seven saved dailies over real stored frames, then the weekly run.
+    /// `untraced` names the day whose daily has no traceable activity.
+    async fn week_over_dailies(untraced: Option<usize>) -> (Vec<String>, ReportRun) {
+        const DAY: i64 = 86_400_000;
+        let store = SqliteStore::open_in_memory().unwrap();
+        let start = stamp("2026-10-12T00:00:00Z");
+        let mut body = String::from("## Activity\n\n");
+        for day in 0..7usize {
+            let date = format!("2026-10-{}", 12 + day);
+            let at = start + day as i64 * DAY + 3_600_000;
+            let frame = store
+                .insert_frame(NewFrame {
+                    captured_at: at,
+                    monitor_index: 0,
+                    width: 1920,
+                    height: 1080,
+                    image_path: format!("frames/{at}.jpg"),
+                    content_hash: format!("h{at}"),
+                    app_hint: Some("Code".into()),
+                    window_title: None,
+                    browser_url: None,
+                    capture_trigger: None,
+                })
+                .await
+                .unwrap();
+            store
+                .insert_ocr(
+                    frame,
+                    OcrResult {
+                        text: format!("invented notes for {date}"),
+                        mean_confidence: -1.0,
+                        engine: "test".into(),
+                        spans: Vec::new(),
+                    },
+                )
+                .await
+                .unwrap();
+            let mut output = daily_output(1, 1);
+            output.frame_ids = vec![frame];
+            output.cited_frame_ids = vec![frame];
+            output.no_cited_line = untraced == Some(day);
+            let mut run = saved_daily_run(&format!("daily-{date}"), &date);
+            save_execution(
+                &mut run,
+                kernel::report_service::ReportExecution {
+                    output,
+                    model: Some("local-model".into()),
+                },
+                ReportEvidence {
+                    session_ids: vec![],
+                    missing_frame_ids: vec![],
+                },
+            )
+            .unwrap();
+            store.create_report_run(run).await.unwrap();
+            body.push_str(&format!(
+                "- {date}: Reviewed notes [frame {frame}] (daily run daily-{date})\n"
+            ));
+        }
+        let mut week = weekly_run_fixture();
+        week.window_start = start;
+        week.window_end = start + 7 * DAY;
+        week.timezone = "UTC".into();
+        let answer: Arc<dyn AnswerProvider> = Arc::new(FixedAnswer(body));
+        let execution = kernel::report_service::execute_weekly(
+            &store,
+            kernel::report_service::WeeklyExecutionRequest {
+                start: week.window_start,
+                end: week.window_end,
+                timezone: "UTC",
+                config: ReportConfig::from_settings(24, &traits::ReportsAdvanced::default()),
+            },
+            || async move { Ok(answer) },
+            None,
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+        let missing = execution.missing_local_dates.clone();
+        let evidence = store
+            .report_evidence(execution.output.frame_ids.clone())
+            .await
+            .unwrap();
+        save_weekly_execution(&mut week, execution, evidence).unwrap();
+        (missing, week)
+    }
+
+    #[tokio::test]
+    async fn untraced_daily_makes_its_week_partial() {
+        // `03 §8e`: a day whose daily is PARTIAL because its activity cannot be traced is an
+        // incomplete day like any other PARTIAL daily, though its `truncated` is false.
+        let (missing, week) = week_over_dailies(Some(3)).await;
+        assert_eq!(missing, vec!["2026-10-15".to_string()]);
+        assert_eq!(week.outcome, Some(ReportOutcome::Partial));
+        assert!(week.result.as_ref().unwrap().markdown.starts_with(
+            "**Partial coverage:** the week is missing complete saved daily coverage for 2026-10-15"
+        ));
+        let (missing, week) = week_over_dailies(None).await;
+        assert!(missing.is_empty(), "the control week misses no day");
+        assert_eq!(week.outcome, Some(ReportOutcome::Ok));
+    }
+
+    #[test]
+    fn index_topic_skips_the_computed_section() {
+        let topic = |markdown: &str, outcome: ReportOutcome| {
+            let mut run = run_fixture();
+            run.outcome = Some(outcome);
+            let result = run.result.as_mut().unwrap();
+            result.markdown = markdown.into();
+            index_topic(
+                crate::memory_files::daily_note(&run, None)
+                    .unwrap()
+                    .as_bytes(),
+            )
+        };
+        assert_eq!(
+            topic(CITED_BODY, ReportOutcome::Ok),
+            " — 09:12: Fixed the parser in main.rs frame 1"
+        );
+        let empty = format!(
+            "## Activity\n\n{REPORT_NO_ACTIVITY}\n\n## Possible decisions and follow-ups\n\n{REPORT_NO_ITEMS}"
+        );
+        assert_eq!(topic(&empty, ReportOutcome::Partial), "");
+        assert_eq!(
+            topic(
+                &format!("**In-progress coverage:** as of noon.\n\n**Partial coverage:** {UNTRACED}.\n\n{CITED_BODY}"),
+                ReportOutcome::Partial
+            ),
+            " — 09:12: Fixed the parser in main.rs frame 1"
+        );
+        // Nothing real after the section: no topic, never the table or the counts line.
+        let computed_only = CITED_BODY.split("\n\n## Activity").next().unwrap();
+        for tail in [
+            "",
+            "\n\n## Activity\n\n",
+            "\n\n## Activity\n\n1 line was removed because its source could not be checked.",
+        ] {
+            assert_eq!(
+                topic(&format!("{computed_only}{tail}"), ReportOutcome::Partial),
+                "",
+                "{tail:?}"
+            );
+        }
+        // Reports saved before the computed section keep their first line.
+        assert_eq!(
+            topic(
+                "**Partial coverage:** the pass limit was reached.\n\n## Activity\n\nReviewed the *draft* plan.",
+                ReportOutcome::Partial
+            ),
+            " — Reviewed the draft plan."
+        );
     }
 
     #[tokio::test]

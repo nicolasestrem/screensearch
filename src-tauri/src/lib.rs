@@ -817,6 +817,7 @@ async fn generate_report(
         passes: out.passes,
         truncated: out.truncated,
         model,
+        uncited: out.no_cited_line,
     })
 }
 
@@ -911,6 +912,7 @@ async fn session_recap(
         passes: out.passes,
         truncated: out.truncated,
         model,
+        uncited: out.no_cited_line,
     })
 }
 
@@ -931,6 +933,7 @@ fn empty_report_response(range_label: String) -> ReportResponse {
         passes: 0,
         truncated: false,
         model: None,
+        uncited: false,
     }
 }
 

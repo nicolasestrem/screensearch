@@ -426,11 +426,12 @@ async fn reconcile_intent(
 
 const EDITED_AFTER_CONFIRM: &str = "The project note changed after a confirmed promotion whose ownership update did not finish; nothing was appended. Reconcile the note before promoting again.";
 
-/// A promotable section: the report heading it comes from and the project-note
-/// heading it is appended under (`03 §8e`, fixed note sections).
+/// A promotable section: the report headings it comes from and the project-note
+/// heading it is appended under (`03 §8e`, fixed note sections). A target has one spec
+/// whatever its number of sources, so a selection is checked once, against all of them.
 struct SectionSpec {
     section: PromotionSection,
-    source: &'static str,
+    sources: &'static [&'static str],
     target: &'static str,
 }
 
@@ -438,22 +439,23 @@ struct SectionSpec {
 const SECTIONS: [SectionSpec; 4] = [
     SectionSpec {
         section: PromotionSection::Decisions,
-        source: "Explicitly evidenced decisions",
+        sources: &["Explicitly evidenced decisions"],
         target: "Decisions",
     },
     SectionSpec {
         section: PromotionSection::OpenQuestions,
-        source: "Open questions",
+        sources: &["Open questions"],
         target: "Open questions",
     },
     SectionSpec {
         section: PromotionSection::NextSteps,
-        source: "Next steps",
+        sources: &["Next steps"],
         target: "Next steps",
     },
     SectionSpec {
         section: PromotionSection::Log,
-        source: "Activity",
+        // The single item list does not say which kind an item is, so it feeds the log.
+        sources: &[REPORT_ACTIVITY_HEADING, REPORT_ITEMS_HEADING],
         target: "Log",
     },
 ];
@@ -832,9 +834,15 @@ fn build_entries(
         if selected.is_empty() {
             continue;
         }
-        let available = section_bullets(&result.markdown, spec.source);
-        // Count the persisted occurrences: an identical bullet may legitimately
-        // repeat in a report, but the selection may not invent extra copies.
+        let available: Vec<String> = spec
+            .sources
+            .iter()
+            .flat_map(|source| section_bullets(&result.markdown, source))
+            .collect();
+        let source_names = spec.sources.join("\" or \"");
+        // Count the persisted occurrences over every source heading: an identical bullet
+        // may legitimately repeat in a report, but the selection may not invent extra
+        // copies.
         let mut remaining: std::collections::HashMap<&str, usize> =
             std::collections::HashMap::new();
         for bullet in &available {
@@ -853,8 +861,7 @@ fn build_entries(
                     return Err(fail(
                         "INVALID_CONFIG",
                         &format!(
-                            "The selection repeats an item more times than the saved report contains under \"{}\".",
-                            spec.source
+                            "The selection repeats an item more times than the saved report contains under \"{source_names}\"."
                         ),
                     ))
                 }
@@ -862,8 +869,7 @@ fn build_entries(
                     return Err(fail(
                         "INVALID_CONFIG",
                         &format!(
-                            "A selected item is no longer a bullet under \"{}\" in the saved report.",
-                            spec.source
+                            "A selected item is no longer a bullet under \"{source_names}\" in the saved report."
                         ),
                     ))
                 }
@@ -1815,6 +1821,131 @@ mod tests {
         );
         assert_eq!(std::fs::read(&note).unwrap(), Vec::<u8>::new());
         assert!(store.list_report_files().await.unwrap().is_empty());
+    }
+
+    const CITED_REPORT: &str = "## Estimated time on screen\n\nTime is estimated from the gaps between captures.\n\n| App | Window | Estimated time | First seen | Last seen |\n|---|---|---|---|---|\n| Code | main.rs | 1 h 05 min | 09:12 | 11:40 |\n\n## Activity\n\n- 09:12: Fixed the parser in main.rs [frame 101]\n- Same line\n\n## Possible decisions and follow-ups\n\n- 10:05: Keep the old format (\"we keep the old format for now\") [frame 102]\n- Same line\n\n2 lines were removed because their source could not be checked.\n";
+
+    fn log_selection(texts: &[&str]) -> PromotionSelection {
+        PromotionSelection {
+            run_id: "run-fixture".into(),
+            items: texts
+                .iter()
+                .map(|text| PromotionItem {
+                    section: PromotionSection::Log,
+                    text: (*text).into(),
+                })
+                .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn possible_items_are_promoted_under_the_note_log() {
+        // `03 §8e`: the single item list does not say which kind an item is, so its lines
+        // go to `## Log`, in the same entry as selected Activity lines.
+        for kind in [ReportRunKind::Daily, ReportRunKind::WeeklySynthesis] {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path().join("vault");
+            let store = store_with_folder(&folder).await;
+            let note = seed_note(&folder);
+            store
+                .create_report_run(run_fixture(kind, CITED_REPORT))
+                .await
+                .unwrap();
+            let item =
+                "10:05: Keep the old format (\"we keep the old format for now\") [frame 102]";
+            let selection =
+                log_selection(&["09:12: Fixed the parser in main.rs [frame 101]", item]);
+            let proposal = prepare(&store, &selection, 1_760_000_000_000)
+                .await
+                .unwrap();
+            assert_eq!(proposal.entries.len(), 1);
+            assert_eq!(proposal.entries[0].section, PromotionSection::Log);
+            confirm(&store, &proposal).await.unwrap();
+            let written = std::fs::read_to_string(&note).unwrap();
+            assert!(written.starts_with("## Log\n"), "{written}");
+            assert_eq!(written.matches("### ").count(), 1);
+            assert!(written.contains(&format!("- {item}\n")));
+        }
+    }
+
+    #[test]
+    fn log_selection_counts_copies_over_both_source_headings() {
+        let run = run_fixture(ReportRunKind::Daily, CITED_REPORT);
+        let result = run.result.unwrap();
+        let build = |texts: &[&str]| {
+            build_entries(&result, &log_selection(texts), "2026-10-12", "Source: x.")
+        };
+        let blocks = build(&["Same line", "Same line"]).ok().unwrap();
+        assert_eq!(blocks[0].items.len(), 2);
+        let error = build(&["Same line", "Same line", "Same line"])
+            .err()
+            .unwrap();
+        assert!(
+            error
+                .message
+                .contains("more times than the saved report contains"),
+            "{}",
+            error.message
+        );
+        // The computed section and the removed-lines sentence are never items.
+        for text in [
+            "| Code | main.rs | 1 h 05 min | 09:12 | 11:40 |",
+            "Code",
+            "2 lines were removed because their source could not be checked.",
+        ] {
+            let error = build(&[text]).err().unwrap();
+            assert!(
+                error.message.contains("no longer a bullet"),
+                "{}",
+                error.message
+            );
+        }
+        // The new list feeds the log only, never the three old targets.
+        let mut wrong = log_selection(&["Same line"]);
+        wrong.items[0].section = PromotionSection::Decisions;
+        assert!(build_entries(&result, &wrong, "2026-10-12", "Source: x.").is_err());
+    }
+
+    #[test]
+    fn reports_with_the_three_old_headings_promote_as_before() {
+        let markdown = "## Activity\n\n- did\n\n## Explicitly evidenced decisions\n\n- chose\n\n## Open questions\n\n- asked\n\n## Next steps\n\n- plan\n";
+        let result = run_fixture(ReportRunKind::WeeklySynthesis, markdown)
+            .result
+            .unwrap();
+        let selection = PromotionSelection {
+            run_id: "run-fixture".into(),
+            items: [
+                (PromotionSection::Log, "did"),
+                (PromotionSection::NextSteps, "plan"),
+                (PromotionSection::OpenQuestions, "asked"),
+                (PromotionSection::Decisions, "chose"),
+            ]
+            .into_iter()
+            .map(|(section, text)| PromotionItem {
+                section,
+                text: text.into(),
+            })
+            .collect(),
+        };
+        let blocks = build_entries(&result, &selection, "2026-10-12", "Source: x.")
+            .ok()
+            .unwrap();
+        let built: Vec<(&str, &str)> = blocks
+            .iter()
+            .map(|block| (block.target, block.block.as_str()))
+            .collect();
+        assert_eq!(
+            built,
+            vec![
+                ("Decisions", "### 2026-10-12\n\n- chose\n\n*Source: x.*"),
+                (
+                    "Open questions",
+                    "### 2026-10-12\n\n- asked\n\n*Source: x.*"
+                ),
+                ("Next steps", "### 2026-10-12\n\n- plan\n\n*Source: x.*"),
+                ("Log", "### 2026-10-12\n\n- did\n\n*Source: x.*"),
+            ]
+        );
     }
 
     #[test]

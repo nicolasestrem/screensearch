@@ -8,6 +8,178 @@ stabilisation, the memory-pressure relief, `evalfixture` and the 2026-12 reliabi
 
 ## Current arc
 
+### 2026-12-30 - Report quality arc, Part 1: build and verification (`06` #173-#176, A167)
+
+Branch `report-quality-2026-12`, after maintainer approval of A167. Four independent reviews (silent
+failures, A167 line by line, code, test quality) were answered in code; what was left is in `07`.
+
+**Gate**, in CI order; the counts are summed over all test binaries. After it, only one test phrase in
+`src-tauri/src/memory_telegram.rs` changed (`18a2717`); fmt, clippy and the 260 app tests were rerun and pass:
+
+```text
+fmt 0
+ui lint 0
+✓ built in 3.81s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 25.13s
+test 0
+91 suites, 2029 passed, 0 failed, 18 ignored
+bindings 0
+```
+
+`cargo clippy --workspace --all-targets -- -D warnings` on the same code:
+`Finished `dev` profile [unoptimized + debuginfo] target(s) in 8.80s`. `npm ci` ran on the branch before it.
+
+**Replay of the new engine** (Quality tier, database copy, graphics card partly shared):
+
+| Window | Runs | Seconds | Passes | Frames selected and read | Periods covered |
+|---|---|---|---|---|---|
+| 2026-12-29 | 5 | 71 to 85 | 18 | 40 of 40 | 1 of 1 |
+| 2026-12-24 | 1 | 222 | 45 | 40 of 40 | 1 of 1 |
+| 2026-12-14 to 12-29 | 1 | 273 | 55 | 64 of 64 | 16 of 16 |
+| Each day 2026-12-14 to 12-20 and 12-28 | 8 | 49 to 370 | 18 to 44 | 40 of 40 | 1 of 1 |
+| Recall, focus prompt, session recap | 3 | 16 to 36 | 7 to 10 | all | all |
+
+No run failed, was truncated or had a blank pass. On 2026-12-29 the runs wrote 21 to 31 activity lines and
+5 to 10 items and removed 2 to 13 lines; the 16-day report has 175 activity lines, 4 to 23 for each day.
+Code writes the clock times; the check script found 299 of 299 within 5 minutes of the cited capture.
+Frame 47079 is cited by none of the five 2026-12-29 reports.
+
+**Items judged by hand** (the 43 items of the five 2026-12-29 runs, against the stored screen text): 27
+useful, 13 noise (page menus, generic instructions), 3 wrong about their state (two present an
+assistant's proposal as the user's decision, one lists a finished step as still to come). No quote was
+invented. This is the limit of the installed 4B model, not of the check: a real quote does not prove that
+the sentence in front of it reads it correctly.
+
+**Trial in the app.** `npm run dev` with its own identifier on a database copy; Telegram off, output in a
+scratch folder. The schedule's catch-up wrote seven dailies (2026-12-23 to 12-29) and two more were run by
+hand for 12-21 and 12-22: nine runs, all OK, 18 to 45 passes. The saved files, `Index.md`, the history and the
+report view were checked in the running app; the time table fits without sideways scrolling.
+The weekly run for 2026-W52 ended PARTIAL and named 12-21 and 12-22, as `03 §8e` asks: runs of chosen dates are
+not consumed. All 108 of its lines trace to the day they name (52 passes, 110 of 110 frames).
+To check a full week too, the two hand-made runs were relabelled as scheduled ones directly in the test database
+and the week was run again: OK, 7 of 7 days, 132 lines that all trace to their day (50 passes, 84 of 84 frames).
+That run shows the engine on seven days, not what the app does by itself with such runs.
+
+**Digest on real reports.** `digest_chunks` was run over the ten saved reports by a throwaway test, sending
+nothing: no item quote appears in any of the ten texts, and 5 item lines were left out because their own words
+hold quoted text or repeat the quote. For the longest day and for the week the length bound cuts the text before the items, for another day inside them
+(`07`).
+
+**Not verified.** The Default answer tier (not installed); a Telegram send (switched off in the trial;
+the digest is covered by tests); other models.
+
+**Review follow-up (PR #200).** The step that restores a window the activity pass left out recognised
+windows by their heading. A heading is display text with a title cut at 80 characters, so two windows of a
+period could share one; a line about the first then hid the loss of the second, and the report stayed OK.
+Windows are now recognised by their full key. The new test
+`a_left_out_window_is_not_mistaken_for_one_with_the_same_heading`, before the fix and in the gate after it:
+
+```text
+  left: ["- 00:00: all about one thing [frame 1]", "- 00:20: note [frame 9]"]
+ right: ["- 00:00: all about one thing [frame 1]", "- 00:10: note [frame 5]", "- 00:20: note [frame 9]"]
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 374 filtered out
+
+FMT_OK
+clippy exit 0
+test exit 0
+91 suites passed=2030 failed=0 ignored=18
+BINDINGS_CLEAN
+```
+
+Second round, two more findings, each with a test that failed first. A line shows at most four references
+but spoke for every window it cited, so a fifth window or day could lose its only source without getting its
+note back; only the references shown count now. And the time table skipped the ellipsis rule of `03 §8d`, so
+a long quotation in a window title reached the Telegram digest; the rule now covers the app and title of a
+row, and its times stay. The gate after both:
+
+```text
+clippy exit 0
+kernel exit 0
+app exit 0
+rest exit 0
+91 suites passed=2032 failed=0 ignored=18
+FMT_OK
+BINDINGS_CLEAN
+```
+
+The replays above were not repeated for these changes.
+
+### 2026-12-30 - Report quality arc: replay tool and baseline (`06` #173-#176, A167 proposed)
+
+Branch `report-quality-2026-12`. No product code: the branch holds the A167 proposal and a dev-only
+`report` subcommand in `crates/evalfixture`, which is not bundled with the app.
+
+**Tool.** `ssv2c-evalfixture report` runs the shipped report engine N times over a copy of a database
+and keeps every result. It refuses a database, scratch or output path inside the installed app's data
+folder, uses its own pidfile so that it cannot stop the app's model server, and downloads nothing.
+`cargo fmt --all -- --check`, then clippy and tests for the crate (`ts-rs` attribute warnings left
+out):
+
+```text
+fmt exit 0
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.19s
+clippy exit 0
+     Running unittests src\lib.rs (target\debug\deps\evalfixture-7a608296cf5100bd.exe)
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+     Running unittests src\main.rs (target\debug\deps\ssv2c_evalfixture-9adcdef9297b38c8.exe)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests\export_determinism.rs (target\debug\deps\export_determinism-fb07bac29411f42d.exe)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s
+     Running tests\fixture_determinism.rs (target\debug\deps\fixture_determinism-7ffac2d4cfe7d489.exe)
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.20s
+     Running tests\serve_api.rs (target\debug\deps\serve_api-cff599412d70e7b1.exe)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+test exit 0
+```
+
+The full workspace gate and the UI build have not been run on this branch. They are due before a PR.
+
+**Baseline.** Today's engine on 2026-12-29, output of the scoring script over all 50 runs (its
+`examples` line is left out because it quotes report text):
+
+```text
+  runs: 50
+  Activity has a clock time: 16
+  items: 216
+  items citing a shown frame: 0
+  mentions insights block: 33
+  headings differ from the required five: 39
+  no-activity claim in Overview/Activity: 7
+  Activity under 40 words, no bullets: 1
+  seconds: median 33.5, max 53.6
+```
+
+The seven "no-activity" flags were read by eye: run 5 is an empty report over 35 summarized frames,
+run 49 names two topics and wrongly says nothing else happened, the other five are false alarms. The "required five" line overstates the problem: it also demands an
+Overview, which `03 §8c` does not require. Counted against the four headings of `03 §8c`:
+
+```text
+runs 50 all four asked-for headings present 12 missing one or more 38
+Counter({'activity': 38, 'explicitly evidenced decisions': 6, 'open questions': 6, 'next steps': 6})
+```
+
+The Activity section is mostly renamed, not missing; the cause and its effect on promotion are in A167.
+The prototype results and what they changed in the proposal are
+in `06` A167, Measurements.
+
+**Corrected on the way.** Prototype 1's valid citations were first read as support for the proposal.
+Comparing its clock times with the stored capture times gave 0 of 64 within 5 minutes, so A167 (c) and
+(d) were rewritten: code writes the times, and items need a quote that code can find.
+
+**Multi-day baseline, finished later the same day** (same engine; the graphics card was shared with
+other test runs, so the times are upper bounds):
+
+| Window | Runs | Seconds | Passes | Frames sampled | Runs marked truncated | Runs citing no frame |
+|---|---|---|---|---|---|---|
+| 2026-12-24 to 12-29 | 10 | 119 to 419 | 37 to 39 | 192 | 2 (136 of 192 summarized) | 9 |
+| 2026-12-14 to 12-29 | 2 | 394, 544 | 42, 43 | 188 | 1 (159 of 188, 14 of 16 days) | 1 (the other cites one frame) |
+
+One of the ten six-day reports has a section named exactly `Activity`, and neither long one does.
+Several name days that lie outside the window or skip days inside it.
+
+**Not verified.** Writing Activity in parts was not tried;
+the Default answer tier is not installed; two October windows named in the design have no frames left.
+
 ### 2026-12-27 - CSS selector parser security update
 
 The UI lockfile resolves `postcss-selector-parser` 7.2.1. ESLint exited

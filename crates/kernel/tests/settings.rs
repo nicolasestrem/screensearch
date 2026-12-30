@@ -1103,6 +1103,36 @@ run_deadline_secs = 900
 }
 
 #[test]
+fn advanced_report_selection_keys_parse_and_clamp() {
+    // `03 §8` A167 rows: `reports.dwell_cap_secs` 10..=600, `group_min_secs` 0..=3600,
+    // `windows_per_app` 1..=20.
+    let read = |body: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        write_advanced(dir.path(), &format!("[reports]\n{body}\n"));
+        kernel::settings::load_advanced_config_with_provenance(dir.path())
+    };
+    let values = |config: &AdvancedConfig| {
+        let r = &config.reports;
+        (r.dwell_cap_secs, r.group_min_secs, r.windows_per_app)
+    };
+    assert_eq!(values(&AdvancedConfig::default()), (120, 120, 3));
+    let set = read("dwell_cap_secs = 60\ngroup_min_secs = 300\nwindows_per_app = 5");
+    assert_eq!(values(&set.config), (60, 300, 5));
+    assert_eq!(
+        set.from_file,
+        [
+            "reports.dwell_cap_secs",
+            "reports.group_min_secs",
+            "reports.windows_per_app"
+        ]
+    );
+    let low = read("dwell_cap_secs = 1\ngroup_min_secs = 0\nwindows_per_app = 0");
+    assert_eq!(values(&low.config), (10, 0, 1));
+    let high = read("dwell_cap_secs = 9999\ngroup_min_secs = 9999\nwindows_per_app = 9999");
+    assert_eq!(values(&high.config), (600, 3_600, 20));
+}
+
+#[test]
 fn advanced_ocr_timeout_parses_clamps_and_bounds_the_capture_loop() {
     // `03 §8` A166 row: `capture.ocr_timeout_ms` 15000, clamp 1000..=120000.
     assert_eq!(AdvancedConfig::default().capture.ocr_timeout_ms, 15_000);

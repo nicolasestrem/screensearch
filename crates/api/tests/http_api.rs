@@ -158,6 +158,7 @@ impl ApiHost for TestHost {
                 score: h.score,
                 captured_at: h.captured_at,
                 session: None,
+                label: traits::ChunkLabel::Frame,
             })
             .collect())
     }

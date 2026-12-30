@@ -802,6 +802,7 @@ mod tests {
             score: 1.0,
             captured_at: 0,
             session: None,
+            label: traits::ChunkLabel::Frame,
         }
     }
 
@@ -1147,6 +1148,7 @@ mod tests {
                 score: 0.0,
                 captured_at: i,
                 session: None,
+                label: traits::ChunkLabel::Frame,
             })
             .collect()
     }

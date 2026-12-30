@@ -80,6 +80,7 @@ const reportResponse = (run) => ({
   passes: run.result.passes,
   truncated: run.result.truncated,
   model: run.result.model,
+  uncited: false,
 });
 
 test("a saved Tokyo daily run exports its Tokyo-local date, not the UTC-local span", () => {
@@ -231,5 +232,17 @@ test("savedRunFooterScope carries the run's persisted zone and window", () => {
       TOKYO_DAY.window_start,
       Intl.DateTimeFormat().resolvedOptions().timeZone,
     ),
+  );
+});
+
+test("the footer carries the uncited mark into Copy and Download", () => {
+  const marked = { ...reportResponse(TOKYO_DAY), uncited: true };
+  assert.match(
+    buildReportFooter(marked, null, "0.4.1"),
+    /points to no capture, not checkable/,
+  );
+  assert.doesNotMatch(
+    buildReportFooter(reportResponse(TOKYO_DAY), null, "0.4.1"),
+    /points to no capture/,
   );
 });

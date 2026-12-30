@@ -1,7 +1,14 @@
 //! Opt-in Telegram adapter. Tokens are held only in Credential Manager and call-local memory.
 use std::sync::OnceLock;
 use std::time::Duration;
-use traits::{ReportOutcome, ReportRun, ReportRunKind};
+
+use crate::memory_files::{
+    heading_title, is_removed_lines_sentence, only_untraced, split_partial_leads, PARTIAL_LEAD,
+};
+use traits::{
+    ReportOutcome, ReportRun, ReportRunKind, REPORT_ITEMS_HEADING, REPORT_NO_ITEMS,
+    REPORT_TIME_HEADING,
+};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Security::Credentials::{
     CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE,
@@ -102,20 +109,278 @@ fn bounded(text: &str, max: usize) -> String {
         })
         .collect()
 }
-/// The frozen daily digest (`03 §8d`). Any edit here changes what users already receive;
-/// weekly rendering lives in [`weekly_digest`] and must not leak into this path.
-fn daily_digest(run: &ReportRun, r: &traits::SavedReport, outcome: ReportOutcome) -> String {
-    let status = if outcome == ReportOutcome::Partial {
-        "PARTIAL — incomplete coverage"
-    } else {
-        "OK — sampled coverage"
+
+/// Whether a line is this report heading. Deliberately looser than [`heading_title`] and
+/// blind to code fences: a heading missed here would send the quotes under it.
+fn names_heading(line: &str, heading: &str) -> bool {
+    line.trim()
+        .trim_matches('#')
+        .trim()
+        .eq_ignore_ascii_case(heading)
+}
+
+/// The saved report as the digest may carry it (`03 §8d`): the computed section as plain
+/// lines and no item quote. A report without those two sections comes out unchanged.
+/// Runs on the raw markdown, before masking, so a mask can never damage a quote's bounds.
+fn digest_body(markdown: &str, daily_run_ids: &[String]) -> String {
+    let lines: Vec<&str> = markdown.lines().collect();
+    // Items are the last thing a report holds, and a quote broken over lines may imitate any
+    // heading, so nothing after the items heading ends their section.
+    let items_at = lines
+        .iter()
+        .position(|line| names_heading(line, REPORT_ITEMS_HEADING));
+    let report = &lines[..items_at.unwrap_or(lines.len())];
+    if items_at.is_none()
+        && !report
+            .iter()
+            .any(|line| names_heading(line, REPORT_TIME_HEADING))
+    {
+        return markdown.to_string();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut table_rows = None;
+    for line in report {
+        if names_heading(line, REPORT_TIME_HEADING) {
+            table_rows = Some(0usize);
+        } else if heading_title(line).is_some() {
+            table_rows = None;
+        }
+        match table_rows.as_mut() {
+            Some(rows) if line.trim_start().starts_with('|') => {
+                *rows += 1;
+                // The first two table lines are the column names and their separator.
+                if *rows > 2 {
+                    out.push(time_line(line));
+                }
+            }
+            _ => out.push(without_quoted_text(line)),
+        }
+    }
+    if let Some(at) = items_at {
+        out.push(format!("## {REPORT_ITEMS_HEADING}"));
+        out.push(String::new());
+        let mut left_out = 0usize;
+        // After a broken line the next ones may be the inside of its quote, however well
+        // formed they look, so none of them is sent.
+        let mut broken = false;
+        for line in &lines[at + 1..] {
+            if line.trim().is_empty() {
+                if out.last().is_some_and(|last| !last.is_empty()) {
+                    out.push(String::new());
+                }
+            } else if is_removed_lines_sentence(line) || line.trim() == REPORT_NO_ITEMS {
+                out.push((*line).to_string());
+            } else {
+                match item_without_quote(line, daily_run_ids) {
+                    ItemLine::Stripped(item) if !broken => out.push(item),
+                    ItemLine::Broken => {
+                        broken = true;
+                        left_out += 1;
+                    }
+                    _ => left_out += 1,
+                }
+            }
+        }
+        if left_out > 0 {
+            if out.last().is_some_and(|last| !last.is_empty()) {
+                out.push(String::new());
+            }
+            out.push(format!(
+                "{left_out} {} left out of this digest because {} may hold text from the screen; see the saved report.",
+                if left_out == 1 { "line was" } else { "lines were" },
+                if left_out == 1 { "it" } else { "they" },
+            ));
+        }
+    }
+    out.join("\n")
+}
+
+/// Quoted text this long is taken for screen text, as in the engine's quote check (`03 §8c`).
+/// A shorter one is a name or a title.
+const SCREEN_QUOTE_CHARS: usize = 15;
+
+/// A line with the text between its first and its last quotation mark left out, when that is
+/// long enough to be text from the screen (`03 §8d`). One mark alone may be a quote cut short,
+/// so everything after it goes, up to the line's citations.
+fn without_quoted_text(line: &str) -> String {
+    let Some((open, mark)) = line.char_indices().find(|(_, c)| is_quotation_mark(*c)) else {
+        return line.to_string();
     };
-    let body = mask(&r.markdown);
+    let start = open + mark.len_utf8();
+    let end = match line.rfind(is_quotation_mark) {
+        Some(close) if close > open => close,
+        _ => ["[frame ", "(daily run ", "(session "]
+            .iter()
+            .filter_map(|citation| line[start..].find(citation))
+            .min()
+            .map_or(line.len(), |at| start + at),
+    };
+    let quoted = line[start..end].chars().filter(|c| c.is_alphanumeric());
+    if quoted.count() < SCREEN_QUOTE_CHARS {
+        return line.to_string();
+    }
+    let gap = if line[end..].starts_with(['[', '(']) {
+        " "
+    } else {
+        ""
+    };
+    format!("{}\u{2026}{gap}{}", &line[..start], &line[end..])
+}
+
+/// One computed table row as `Code, main.rs: 1 h 05 min (09:12 to 11:40)`. A row of any
+/// other shape keeps its cells in order, still never as a table. Quoted text is taken out of the
+/// name alone, so that a single quotation mark in a title cannot take the times with it.
+fn time_line(row: &str) -> String {
+    let cells = table_cells(row);
+    let joined = |cells: &[String]| {
+        cells
+            .iter()
+            .filter(|cell| !cell.is_empty())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let [app, window, time, first, last] = cells.as_slice() else {
+        return without_quoted_text(&joined(&cells));
+    };
+    let name = without_quoted_text(&joined(&[app.clone(), window.clone()]));
+    if first.is_empty() || last.is_empty() {
+        format!("{name}: {time}")
+    } else {
+        format!("{name}: {time} ({first} to {last})")
+    }
+}
+
+/// The cells of a Markdown table row, split on unescaped pipes only, with backslash escapes
+/// undone. A cell holding only a dash means the same as an empty one.
+fn table_cells(row: &str) -> Vec<String> {
+    let row = row.trim();
+    let mut cells = vec![String::new()];
+    let mut chars = row.strip_prefix('|').unwrap_or(row).chars().peekable();
+    while let Some(c) = chars.next() {
+        let cell = cells.last_mut().expect("a row has a cell");
+        match c {
+            '\\' if chars.peek().is_some_and(char::is_ascii_punctuation) => {
+                cell.extend(chars.next());
+            }
+            '|' => cells.push(String::new()),
+            _ => cell.push(c),
+        }
+    }
+    // The closing pipe opens no cell of its own.
+    if cells.len() > 1 && cells.last().is_some_and(|cell| cell.trim().is_empty()) {
+        cells.pop();
+    }
+    cells
+        .iter()
+        .map(|cell| match cell.trim() {
+            "-" | "\u{2013}" | "\u{2014}" => String::new(),
+            cell => cell.to_string(),
+        })
+        .collect()
+}
+
+/// What an item line gives the digest.
+enum ItemLine {
+    /// The line without its quote.
+    Stripped(String),
+    /// One whole item, but the text in front of the quote may hold screen text too.
+    Withheld,
+    /// Not one whole item, so its quote may run on into the next lines.
+    Broken,
+}
+
+/// Takes the `("quote")` out of an item line (`03 §8d`: quotes are screen text and are never
+/// sent). A quote may itself hold quotes, parentheses or a whole fake citation, so everything
+/// from the first `("` to the last `")` goes, only citations may follow it, and the text kept
+/// in front may hold no quotation mark and may not repeat the quote.
+fn item_without_quote(line: &str, daily_run_ids: &[String]) -> ItemLine {
+    let line = line.trim_end();
+    let (Some(open), Some(close)) = (line.find("(\""), line.rfind("\")")) else {
+        return ItemLine::Broken;
+    };
+    let Some(quoted) = line.get(open + 2..close) else {
+        return ItemLine::Broken;
+    };
+    let head = line[..open].trim_end();
+    let tail = line[close + 2..].trim();
+    if !head.starts_with("- ") || !is_citation(tail, daily_run_ids) {
+        return ItemLine::Broken;
+    }
+    if head.contains(is_quotation_mark) {
+        return ItemLine::Withheld;
+    }
+    // Same comparison as the engine's quote check (`03 §8c`): letters and digits, any case.
+    let squash = |text: &str| -> String {
+        text.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let said = squash(head);
+    // The real quote starts at one of the openings, so none of the candidates may be said.
+    let mut candidate = Some(quoted);
+    while let Some(text) = candidate {
+        if said.contains(&squash(text)) {
+            return ItemLine::Withheld;
+        }
+        candidate = text.find("(\"").map(|at| &text[at + 2..]);
+    }
+    ItemLine::Stripped(format!("{head} {tail}").trim_end().to_string())
+}
+
+fn is_quotation_mark(c: char) -> bool {
+    matches!(
+        c,
+        '"' | '\u{ab}' | '\u{bb}' | '\u{201c}'..='\u{201f}' | '\u{300c}'..='\u{300f}' | '\u{ff02}'
+    )
+}
+
+/// Whether the text after a quote is nothing but frame, session and daily-run citations.
+/// A daily run counts only by an id this report consumed, so no other word can pass as one.
+fn is_citation(text: &str, daily_run_ids: &[String]) -> bool {
+    static PATTERN: OnceLock<regex::Regex> = OnceLock::new();
+    let mut text = text.to_string();
+    for id in daily_run_ids.iter().filter(|id| !id.is_empty()) {
+        text = text.replace(id.as_str(), "#");
+    }
+    PATTERN
+        .get_or_init(|| {
+            regex::Regex::new(
+                r"(?i)^(?:[\s\[\](),;:.#]|(?:frames?|sessions?)\s+[0-9]+(?:\s*,\s*[0-9]+)*|(?:daily\s+)?runs?)*$",
+            )
+            .expect("constant citation pattern")
+        })
+        .is_match(&text)
+}
+
+/// `Reason: ...` for a PARTIAL digest (`03 §8d`), empty when the report states none.
+fn reason_line(reasons: &[&str]) -> String {
+    if reasons.is_empty() {
+        String::new()
+    } else {
+        format!("Reason: {}\n", bounded(&mask(&reasons.join(" ")), 1_000))
+    }
+}
+
+/// The daily digest (`03 §8d`). Any edit here changes what users receive; weekly rendering
+/// lives in [`weekly_digest`] and must not leak into this path.
+fn daily_digest(run: &ReportRun, r: &traits::SavedReport, outcome: ReportOutcome) -> String {
+    let (reasons, report) = split_partial_leads(&r.markdown, outcome);
+    let status = if outcome != ReportOutcome::Partial {
+        "OK — sampled coverage"
+    } else if only_untraced(&reasons) {
+        "PARTIAL: see the reason below"
+    } else {
+        "PARTIAL — incomplete coverage"
+    };
+    let body = mask(&digest_body(report, &r.daily_run_ids));
     let shortened = bounded(&body, 10_000);
     format!(
-        "ScreenSearch {}\n{}\n{} frames summarized; {} periods covered\n\n{}{}",
+        "ScreenSearch {}\n{}\n{}{} frames summarized; {} periods covered\n\n{}{}",
         crate::memory_files::report_label(run),
         status,
+        reason_line(&reasons),
         r.frames_summarized,
         r.periods_covered,
         shortened,
@@ -140,7 +405,7 @@ fn weekly_missing_daily_days(markdown: &str, outcome: ReportOutcome) -> Vec<Stri
     let banner = markdown
         .split_once("\n\n")
         .map_or(markdown, |(head, _)| head);
-    if !banner.starts_with("**Partial coverage:** ") {
+    if !banner.starts_with(PARTIAL_LEAD) {
         return Vec::new();
     }
     const MARKER: &str = "the week is missing complete saved daily coverage for ";
@@ -160,9 +425,9 @@ fn weekly_missing_daily_days(markdown: &str, outcome: ReportOutcome) -> Vec<Stri
 }
 
 /// The weekly Telegram digest (`03 §8e` / G6): the ISO week label, the saved run's
-/// truthful status and measured coverage, the missing-daily disclosure the saved report
-/// carries, the saved daily-run source IDs, then the saved synthesis (masked, bounded).
-/// Pure rendering: no model call, no store read, no re-inference.
+/// truthful status and measured coverage, the missing-daily disclosure and the reason the
+/// saved report carries, the saved daily-run source IDs, then the saved synthesis (masked,
+/// bounded). Pure rendering: no model call, no store read, no re-inference.
 fn weekly_digest(
     run: &ReportRun,
     r: &traits::SavedReport,
@@ -238,11 +503,13 @@ fn weekly_digest(
             }
         )
     };
-    let body = mask(&r.markdown);
+    let (reasons, report) = split_partial_leads(&r.markdown, outcome);
+    let body = mask(&digest_body(report, &r.daily_run_ids));
     let shortened = bounded(&body, 10_000);
     let cut = shortened.encode_utf16().count() < body.encode_utf16().count();
     Ok(format!(
-        "ScreenSearch {label}\n{status}\n{coverage}\n{sources}\n{} frames summarized\n\nHighlights\n{}{}",
+        "ScreenSearch {label}\n{status}\n{coverage}\n{}{sources}\n{} frames summarized\n\nHighlights\n{}{}",
+        reason_line(&reasons),
         r.frames_summarized,
         shortened,
         if cut {
@@ -696,5 +963,300 @@ mod tests {
             ],
             "the daily digest format is frozen"
         );
+    }
+
+    /// A cited report (`03 §8b` Computed section, `§8c`) with invented text; `items` are the
+    /// raw lines under the items heading.
+    fn cited_body(items: &str) -> String {
+        format!("## Estimated time on screen\n\nTime is estimated from the gaps between captures.\n\n| App | Window | Estimated time | First seen | Last seen |\n|---|---|---|---|---|\n| Code | main.rs | 1 h 05 min | 09:12 | 11:40 |\n| Browser | a \\| b \\*c\\* | 20 min | 10:00 | 10:30 |\n| Brief visits |  | 4 min |  |  |\n\n## Activity\n\n- 09:12: Fixed the parser in main.rs [frame 101]\n\n## Possible decisions and follow-ups\n\n{items}")
+    }
+    fn body_of(run: &ReportRun) -> String {
+        digest_chunks(run)
+            .unwrap()
+            .iter()
+            .map(|chunk| chunk.split_once('\n').unwrap().1)
+            .collect()
+    }
+
+    #[test]
+    fn computed_section_is_sent_as_plain_lines() {
+        for run in [saved_run(cited_body("")), weekly_saved_run(cited_body(""))] {
+            let digest = body_of(&run);
+            assert!(digest.contains("Code, main.rs: 1 h 05 min (09:12 to 11:40)\nBrowser, a | b *c*: 20 min (10:00 to 10:30)\nBrief visits: 4 min\n"), "{digest}");
+            assert!(!digest.contains("---"));
+            assert!(!digest.contains("| App"));
+            assert!(digest.contains("Time is estimated from the gaps between captures."));
+            assert!(digest.contains("- 09:12: Fixed the parser in main.rs [frame 101]"));
+        }
+    }
+
+    #[test]
+    fn a_table_row_of_another_shape_is_still_not_sent_as_a_table() {
+        let body = cited_body("").replace("| 20 min | 10:00 | 10:30 |", "| 20 min |");
+        let digest = body_of(&saved_run(body));
+        assert!(digest.contains("Browser, a | b *c*, 20 min\n"), "{digest}");
+    }
+
+    /// A window title can quote the screen like any other line; the row keeps its times.
+    #[test]
+    fn screen_text_quoted_in_a_window_title_is_not_sent() {
+        for (title, sent) in [
+            (
+                "Draft \"SCREEN words are secret here\"",
+                "Code, Draft \"\u{2026}\": 1 h 05 min (09:12 to 11:40)\n",
+            ),
+            (
+                "Draft \"SCREEN words are secret here",
+                "Code, Draft \"\u{2026}: 1 h 05 min (09:12 to 11:40)\n",
+            ),
+            (
+                "The \"Blue Kite\" card",
+                "Code, The \"Blue Kite\" card: 1 h 05 min (09:12 to 11:40)\n",
+            ),
+        ] {
+            let body = cited_body("").replace("main.rs |", &format!("{title} |"));
+            for run in [saved_run(body.clone()), weekly_saved_run(body)] {
+                let digest = body_of(&run);
+                assert!(digest.contains(sent), "{digest}");
+                assert!(!digest.contains("SCREEN"), "{digest}");
+            }
+        }
+        let odd = cited_body("").replace(
+            "| 20 min | 10:00 | 10:30 |",
+            "| \"SCREEN words are secret here\" |",
+        );
+        let digest = body_of(&saved_run(odd));
+        assert!(!digest.contains("SCREEN"), "{digest}");
+    }
+
+    #[test]
+    fn an_empty_list_is_not_reported_as_withheld() {
+        let digest = body_of(&saved_run(cited_body(REPORT_NO_ITEMS)));
+        assert!(digest.contains(REPORT_NO_ITEMS));
+        assert!(!digest.contains("left out of this digest"));
+    }
+
+    #[test]
+    fn item_quotes_are_never_sent() {
+        let items = "- 10:05: Keep the old format (\"SCREEN one\") [frame 120]\n- 2026-10-13 11:00: Ask about the release (\"SCREEN two\") [frame 121] (daily run 11111111-1111-4111-8111-111111111111)\n\n2 lines were removed because their source could not be checked.";
+        for run in [
+            saved_run(cited_body(items)),
+            weekly_saved_run(cited_body(items)),
+        ] {
+            let digest = body_of(&run);
+            assert!(!digest.contains("SCREEN"), "{digest}");
+            assert!(digest.contains("- 10:05: Keep the old format [frame 120]\n"));
+            assert!(
+                digest.contains("2 lines were removed because their source could not be checked.")
+            );
+        }
+        // The weekly item keeps the daily run id it cites.
+        let digest = body_of(&weekly_saved_run(cited_body(items)));
+        assert!(digest.contains("- 2026-10-13 11:00: Ask about the release [frame 121] (daily run 11111111-1111-4111-8111-111111111111)\n"), "{digest}");
+        assert!(!digest.contains("left out of this digest"));
+    }
+
+    #[test]
+    fn weekly_items_keep_their_daily_run_id_wherever_it_stands() {
+        let id = "11111111-1111-4111-8111-111111111111";
+        for (tail, kept) in [
+            (format!("[frame 120] [daily run {id}]"), true),
+            (format!("[frame 120; daily run {id}]"), true),
+            (format!("[frames 120, 121] [{id}]"), true),
+            // An id this week did not consume is just text next to a quote.
+            ("[frame 120] [daily run 99999999]".to_string(), false),
+        ] {
+            let item = format!("- 10:05: Keep it (\"SCREEN\") {tail}");
+            let digest = body_of(&weekly_saved_run(cited_body(&item)));
+            assert!(!digest.contains("SCREEN"));
+            assert_eq!(
+                digest.contains(&format!("- 10:05: Keep it {tail}")),
+                kept,
+                "{tail}: {digest}"
+            );
+        }
+        let before = format!("- 10:05 (daily run {id}): Keep it (\"SCREEN\") [frame 120]");
+        let digest = body_of(&weekly_saved_run(cited_body(&before)));
+        assert!(digest.contains(&format!("- 10:05 (daily run {id}): Keep it [frame 120]")));
+    }
+
+    #[test]
+    fn item_quotes_with_awkward_text_are_stripped_whole() {
+        for quote in [
+            "SCREEN \"inner\" SCREEN",
+            "SCREEN (inner) SCREEN",
+            "SCREEN (\"inner\") SCREEN",
+            "SCREEN | cell | SCREEN",
+            "SCREEN\") [frame 9] (\"SCREEN",
+            "SCREEN \\\") SCREEN",
+            "SCREEN [frame 7]",
+            "\")SCREEN",
+            "SCREEN 東京 😀 “SCREEN”",
+        ] {
+            let digest = body_of(&saved_run(cited_body(&format!(
+                "- 10:05: Keep the old format (\"{quote}\") [frame 120]"
+            ))));
+            assert!(!digest.contains("SCREEN"), "{quote:?}: {digest}");
+            assert!(
+                digest.contains("- 10:05: Keep the old format [frame 120]"),
+                "{quote:?}: {digest}"
+            );
+        }
+    }
+
+    #[test]
+    fn item_lines_that_cannot_be_stripped_with_certainty_are_left_out() {
+        for line in [
+            // No quote, an unclosed quote, a quote that never opens.
+            "- 10:05: SCREEN [frame 120]",
+            "- 10:05: Keep (\"SCREEN [frame 120]",
+            "- 10:05: Keep SCREEN\") [frame 120]",
+            "- 10:05: Keep (SCREEN) [frame 120]",
+            "- 10:05: Keep (“SCREEN”) [frame 120]",
+            // Text beside the quote that is not a citation.
+            "- 10:05: Keep (\"a\") SCREEN [frame 120]",
+            "- 10:05: Keep (\"a\") [frame 120] SCREEN",
+            "- 10:05: Keep (\"a\") [frame 120] (daily run SCREEN)",
+            "- 10:05: Keep \"SCREEN (\"a\") [frame 120]",
+            "- 10:05: Keep “SCREEN” (\"a\") [frame 120]",
+            // A quote broken over lines, with a fake heading, fence or list line in it.
+            "- 10:05: Keep (\"a\nSCREEN\nb\") [frame 120]",
+            "- 10:05: Keep (\"a\n## Activity\n\n- SCREEN\") [frame 120]",
+            "- 10:05: Keep (\"a\n## Estimated time on screen\n\n| SCREEN | SCREEN |",
+            "```\nSCREEN\n```",
+            "  - SCREEN (\"a\") [frame 120]",
+            "* SCREEN (\"a\") [frame 120]",
+            // The model's own text repeats the whole quote.
+            "- 10:05: SCREEN, text! (\"screen text\") [frame 120]",
+            "- 10:05: SCREEN text (\"x\") and (\"screen text\") [frame 120]",
+            "2 lines were removed because their source could not be checked. SCREEN",
+        ] {
+            for run in [
+                saved_run(cited_body(line)),
+                weekly_saved_run(cited_body(line)),
+            ] {
+                let digest = body_of(&run);
+                assert!(!digest.contains("SCREEN"), "{line:?}: {digest}");
+                assert!(digest.contains("left out of this digest"), "{digest}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_quote_broken_over_lines_takes_every_later_line_with_it() {
+        // The middle line would pass on its own, but it is the inside of a quote.
+        let items = "- 10:05: Keep (\"first\n- SCREEN words (\"inner\") [frame 9]\nlast\") [frame 120]\n- 11:00: Later (\"SCREEN\") [frame 121]\n\n2 lines were removed because their source could not be checked.";
+        for run in [
+            saved_run(cited_body(items)),
+            weekly_saved_run(cited_body(items)),
+        ] {
+            let digest = body_of(&run);
+            assert!(!digest.contains("SCREEN"), "{digest}");
+            assert!(digest.contains("4 lines were left out of this digest"));
+            assert!(
+                digest.contains("2 lines were removed because their source could not be checked.")
+            );
+        }
+        // A whole line left out only for its wording says nothing about the next one.
+        let items = "- 10:05: Rename \"SCREEN\" (\"a\") [frame 120]\n- 10:06: SCREEN (\"screen\") [frame 120]\n- 11:00: Keep it (\"SCREEN\") [frame 121]";
+        let digest = body_of(&saved_run(cited_body(items)));
+        assert!(!digest.contains("SCREEN"), "{digest}");
+        assert!(digest.contains("- 11:00: Keep it [frame 121]"));
+        assert!(digest.contains("2 lines were left out of this digest"));
+    }
+
+    #[test]
+    fn items_heading_is_recognized_whatever_precedes_or_decorates_it() {
+        let item = "- 10:05: Keep (\"SCREEN\") [frame 120]";
+        for body in [
+            format!("## Activity\n\n```\n\n## Possible decisions and follow-ups\n\n{item}"),
+            format!("## possible decisions and follow-ups ##\r\n\r\n{item}\r\n"),
+            format!("  ### Possible Decisions and Follow-ups  \n{item}"),
+            format!("Possible decisions and follow-ups\n{item}"),
+        ] {
+            let digest = body_of(&saved_run(body.clone()));
+            assert!(!digest.contains("SCREEN"), "{body:?}: {digest}");
+        }
+    }
+
+    #[test]
+    fn credentials_in_a_quote_or_a_window_title_are_not_sent() {
+        let body = cited_body("- 10:05: Rotate the key (\"password: hunter2\") [frame 120]")
+            .replace("main.rs |", "api\\_key=abc123 |");
+        let digest = body_of(&saved_run(body));
+        assert!(!digest.contains("hunter2"));
+        assert!(!digest.contains("abc123"), "{digest}");
+        assert!(digest.contains("- 10:05: Rotate the key [frame 120]"));
+    }
+
+    #[test]
+    fn partial_digest_names_its_reason_once() {
+        const UNTRACED: &str =
+            "the written part does not name any activity that can be traced to a capture";
+        let banner = |cause: &str| format!("**Partial coverage:** {cause}.\n\n## Activity\n\nx");
+        let digest = body_of(&saved_run(banner(UNTRACED)));
+        assert!(
+            digest.contains(&format!("\nReason: {UNTRACED}.\n")),
+            "{digest}"
+        );
+        assert!(!digest.contains("incomplete coverage"), "{digest}");
+        assert!(digest.contains("PARTIAL"));
+        assert_eq!(digest.matches(UNTRACED).count(), 1);
+        let loss = format!("the pass limit was reached; {UNTRACED}");
+        let digest = body_of(&saved_run(banner(&loss)));
+        assert!(digest.contains("PARTIAL — incomplete coverage\n"));
+        assert!(digest.contains(&format!("Reason: {loss}.")));
+        let digest = body_of(&weekly_saved_run(banner(&loss)));
+        assert!(digest.contains(&format!("Reason: {loss}.")));
+        // On an OK report a leading banner literal is model prose, never a reason.
+        let mut ok = saved_run(banner(UNTRACED));
+        ok.outcome = Some(ReportOutcome::Ok);
+        assert!(!body_of(&ok).contains("Reason:"));
+    }
+
+    #[test]
+    fn cited_digest_keeps_the_chunk_bounds() {
+        let items = "- 10:05: Keep 東京 😀 (\"SCREEN\") [frame 120]\n".repeat(900);
+        for run in [
+            saved_run(cited_body(&items)),
+            weekly_saved_run(cited_body(&items)),
+        ] {
+            let chunks = digest_chunks(&run).unwrap();
+            assert!(chunks.len() > 1);
+            assert!(chunks
+                .iter()
+                .all(|chunk| chunk.encode_utf16().count() <= 4096));
+            let digest = body_of(&run);
+            assert!(!digest.contains("SCREEN"));
+            assert!(digest.ends_with("[Digest shortened; full report saved locally]"));
+        }
+    }
+
+    #[test]
+    fn screen_text_quoted_in_an_activity_line_is_not_sent() {
+        for (line, sent) in [
+            (
+                "- 10:05: Read \"SCREEN words are secret here\" in Mail [frame 1]",
+                "- 10:05: Read \"\u{2026}\" in Mail [frame 1]",
+            ),
+            (
+                "- 10:05: Read \u{ab} SCREEN \"words\" are secret \u{bb} [frame 1] (daily run d1)",
+                "- 10:05: Read \u{ab}\u{2026}\u{bb} [frame 1] (daily run d1)",
+            ),
+            (
+                "- 10:05: Read \"SCREEN words are secret here [frame 1]",
+                "- 10:05: Read \"\u{2026} [frame 1]",
+            ),
+            (
+                "- 10:05: Tested the \"Blue Kite\" card on the user's phone [frame 1]",
+                "- 10:05: Tested the \"Blue Kite\" card on the user's phone [frame 1]",
+            ),
+        ] {
+            let body =
+                format!("## Activity\n\n{line}\n\n## {REPORT_ITEMS_HEADING}\n\n{REPORT_NO_ITEMS}");
+            let digest = digest_body(&body, &["d1".into()]);
+            assert!(digest.contains(sent), "{digest}");
+            assert!(!digest.contains("SCREEN"), "{digest}");
+        }
     }
 }

@@ -93,6 +93,7 @@ async fn real_answer_streams_tokens() {
         score: 1.0,
         captured_at: 0,
         session: None,
+        label: traits::ChunkLabel::Frame,
     }];
     let (tx, mut rx) = mpsc::channel::<AnswerDelta>(256);
     let task = tokio::spawn(async move {
