@@ -1,6 +1,4 @@
 //! Time-on-screen facts and window selection for reports (`03 §8b`). Pure: no store, no model.
-// Removed when `reports.rs` is wired to this module.
-#![allow(dead_code)]
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -339,9 +337,14 @@ pub(crate) fn merge_smallest(groups: Vec<WindowGroup>, max_groups: usize) -> Vec
     if groups.len() <= max_groups {
         return groups;
     }
+    // One at most for a period; counted so that more of them cannot exceed the limit.
+    let other_screens = groups
+        .iter()
+        .filter(|group| group.key == WindowKey::OtherScreen)
+        .count();
     let (mut kept, mut rest): (Vec<_>, Vec<_>) = groups
         .into_iter()
-        .partition(|group| max_groups > 1 && group.key == WindowKey::OtherScreen);
+        .partition(|group| max_groups > other_screens && group.key == WindowKey::OtherScreen);
     rest.sort_by_key(|group| Reverse(group.est_ms));
     let mut folded = rest.split_off(max_groups - kept.len() - 1);
     let key = folded_key(&folded);
@@ -960,6 +963,13 @@ mod tests {
             assert_eq!(ids(&one[0]), [0, 1, 10, 11, 15, 20, 21, 30, 31]);
         }
         assert!(merge_smallest(Vec::new(), 3).is_empty());
+        // Groups of two periods put together still respect every limit.
+        let two_periods = [groups(), groups()].concat();
+        for max_groups in 1..=10 {
+            let merged = merge_smallest(two_periods.clone(), max_groups);
+            assert!(merged.len() <= max_groups);
+            assert_eq!(merged.iter().map(|g| g.frames.len()).sum::<usize>(), 18);
+        }
     }
 
     #[test]

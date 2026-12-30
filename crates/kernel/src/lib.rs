@@ -43,6 +43,7 @@ mod graph_scheduler;
 pub mod insights;
 pub mod memory_schedule;
 mod report_facts;
+mod report_notes;
 pub mod report_service;
 pub mod reports;
 pub mod resume;

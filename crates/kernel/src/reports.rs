@@ -16,10 +16,13 @@
 //!
 //! Two retrieval paths feed the same map→reduce machinery (`docs/0.2.0.md` PR6):
 //! - **coverage** (Daily / Weekly / Custom *without* a prompt): one group per active
-//!   period, each evenly sampled across its own time window
-//!   ([`Store::sample_frames_in_range`]);
+//!   period, its frames selected by window and time on screen
+//!   ([`crate::report_facts`]);
 //! - **relevance** (Custom *with* a prompt): the most relevant frames in the range via
 //!   [`Store::hybrid_search`], grouped into token-budget batches.
+//!
+//! Durable memory reports and the weekly synthesis are written by [`cited`] instead: notes per
+//! window, checked citations, no reduce step.
 //!
 //! Grounding is always `content_text` (via [`Store::ocr_texts`], never raw text); the
 //! report cites the frames the model actually read; empty ranges produce honest
@@ -34,15 +37,24 @@
 //! citations, the saved-report shape and the markdown/frontmatter stay untouched: every
 //! insight line names the frame/session ids the model may cite.
 
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{anyhow, Result};
 use traits::{
-    effective_reply_budget, is_first_data_timeout, report_pass_reserve, AnswerProvider, Insight,
-    InsightFilter, InsightPayload, OpenLoopSource, ReportConfig, ReportMode, ReportOutcome,
-    ReportOutput, ReportPassOpts, ReportRange, ReportRun, RetrievedChunk, SearchHit, SearchQuery,
-    SegmenterFrame, Store, TimeRange, TimelineBucket,
+    effective_reply_budget, is_first_data_timeout, report_pass_reserve, AnswerProvider, ChunkLabel,
+    Insight, InsightFilter, InsightPayload, OpenLoopSource, ReportConfig, ReportFrame, ReportMode,
+    ReportOutcome, ReportOutput, ReportPassOpts, ReportRange, ReportRun, RetrievedChunk, SearchHit,
+    SearchQuery, Store, TimeRange, REPORT_ACTIVITY_HEADING, REPORT_ITEMS_HEADING,
+    REPORT_TIME_HEADING,
 };
+
+use crate::report_facts::{computed_section, local_clock, window_groups, FactsConfig, WindowGroup};
+use crate::report_notes::{cites_any, normalize, ShownFrame, ShownFrames};
+
+mod cited;
+
+use cited::{frame_chunk, frame_cost, run_cited, select_periods, CitedFraming, CitedPeriod};
 
 const DAY_MS: i64 = 86_400_000;
 
@@ -89,24 +101,27 @@ const REPORT_CTX_TOKENS: usize = 8192;
 
 /// MAP step: summarize one slice (period / batch) into a terse paragraph.
 const MAP_SYSTEM_PROMPT: &str = "You summarize one slice of the user's screen activity \
-from the provided content snippets, each tagged with its source frame id. Write a \
-short, factual paragraph of what the user worked on and saw in this slice. Use ONLY \
-the snippets — do not invent activity. Be terse; this will be combined with other \
-slices.";
+from the provided content snippets, each tagged with its source frame id, app and window \
+title. Write a short, factual paragraph of what the user worked on and saw in this slice, \
+and put the [frame N] reference of the snippet it comes from after each statement. Use ONLY \
+the snippets — do not invent activity. Write no clock times. Be terse; this will be \
+combined with other slices.";
 
 /// REDUCE step: combine several slice summaries into one, preserving time order.
 const REDUCE_SYSTEM_PROMPT: &str = "You combine several section summaries of the user's \
 screen activity into a single coherent, factual summary. Merge overlapping themes, \
-keep the chronological order, and use ONLY the provided summaries — do not invent \
-activity.";
+keep the chronological order and the [frame N] references, and use ONLY the provided \
+summaries — do not invent activity.";
 
 /// FINAL step: write the user-facing report from snippets and/or section summaries.
 const FINAL_SYSTEM_PROMPT: &str = "You write the user's recall report from the provided \
-material (content snippets and/or dated section summaries) about their screen activity \
-over a time range. Produce clear, well-structured markdown: a short overview, then the \
-key activities and topics grouped sensibly and in time order. Use ONLY the provided \
-material and be specific. If it shows little or no evidence, say so plainly rather \
-than inventing activity.";
+material (content snippets and/or section summaries) about their screen activity over a \
+time range. Produce clear, well-structured markdown: a short overview, then the key \
+activities and topics grouped sensibly and in time order. Use ONLY the provided material \
+and be specific. Put the [frame N] reference of the material it rests on after each \
+statement, and never invent one. Write no clock times and no section on time spent: the app \
+adds that itself. If the material shows little or no evidence, say so plainly rather than \
+inventing activity.";
 
 /// A callback the orchestrator invokes before each pass so the command can emit a
 /// `report_progress` event. Kept impl-agnostic (the kernel never depends on Tauri):
@@ -122,13 +137,8 @@ struct Group {
 
 enum CoverageScope {
     TimeRange,
-    Session(Vec<SegmenterFrame>),
-}
-
-#[derive(Clone, Copy)]
-struct EvidenceFrame {
-    frame_id: i64,
-    captured_at: i64,
+    /// The frame ids one session owns.
+    Session(Vec<i64>),
 }
 
 /// Generates a recall report over `[start, end)` (`03 §8b`). `range`/`prompt` select
@@ -204,7 +214,7 @@ pub async fn generate_session_recap(
         cfg,
         progress,
         cancel,
-        CoverageScope::Session(frames),
+        CoverageScope::Session(frames.iter().map(|frame| frame.id).collect()),
     )
     .await
 }
@@ -250,10 +260,40 @@ async fn generate_report_scoped(
     } else {
         String::new()
     };
-    let final_prompt = instruction_with_insights(
-        final_instruction(range, prompt, start, end),
-        &insights_block,
-    );
+
+    // --- Stored frame rows: labels, time on screen, selection (`03 §8b`) ---
+    let rows = match &scope {
+        CoverageScope::TimeRange => window_rows(store, start, end).await?,
+        CoverageScope::Session(ids) => store.report_frames_by_ids(ids).await?,
+    };
+    let facts = FactsConfig::from(&cfg);
+    let time_section = computed_section(&rows, facts, timezone);
+    let window = window_text(start, end, timezone);
+
+    if range == ReportRange::MemoryDaily {
+        return generate_memory_report(
+            store,
+            PassRunner::new(answer, cfg.pass_opts(), cancel),
+            MemoryWindow {
+                start,
+                end,
+                timezone,
+                rows,
+                time_section,
+                instruction: instruction_with_insights(
+                    activity_instruction(&window),
+                    &insights_block,
+                ),
+            },
+            cfg,
+            budget,
+            progress,
+        )
+        .await;
+    }
+
+    let final_prompt =
+        instruction_with_insights(final_instruction(range, prompt, &window), &insights_block);
 
     // --- Grouping: relevance batches (prompt) vs coverage grid (time) ---
     // `search_cap_hit` is the relevance path's only truncation signal (`03 §8c` Coverage
@@ -268,8 +308,8 @@ async fn generate_report_scoped(
             })
             .await?;
         let retrieved = hits.len() as u64;
-        let chunks = hydrate_hits(store, hits).await?;
-        let per_batch = budget.map_content_budget(&map_instruction("part 9999", "range"));
+        let chunks = hydrate_hits(store, hits, &rows).await?;
+        let per_batch = budget.map_content_budget(&map_instruction("part 9999"));
         let batches = split_chunks_into_batches(chunks, per_batch);
         let groups: Vec<Group> = batches
             .into_iter()
@@ -287,122 +327,49 @@ async fn generate_report_scoped(
             false,
         )
     } else {
-        // Coverage grid: legacy Daily/Weekly/Custom (and any window without a saved
-        // zone) keep the uniform UTC grid. A durable memory report that carries its
-        // saved IANA zone uses local calendar-day periods instead (`03 §8c`) so a
-        // DST-transition day counts once (25 h day → one period) and N local days →
-        // N periods; long spans group whole local days to stay under `MAX_PERIODS`.
-        let (buckets, periods_total, local_days) = match (range, timezone, &scope) {
-            (ReportRange::MemoryDaily, Some(zone), CoverageScope::TimeRange) => {
-                let periods =
-                    crate::memory_schedule::local_day_grid(zone, start, end, MAX_PERIODS)?;
-                let mut buckets = Vec::with_capacity(periods.len());
-                for (bucket_start, bucket_end) in periods {
-                    // One count query per local-day period (`bucket_count = 1`
-                    // returns the whole period as a single sparse bucket), mirroring
-                    // the existing per-period sampling query below.
-                    let count = store
-                        .timeline_buckets(bucket_start, bucket_end, 1)
-                        .await?
-                        .first()
-                        .map_or(0, |bucket| bucket.count);
-                    buckets.push(TimelineBucket {
-                        start: bucket_start,
-                        end: bucket_end,
-                        count,
-                    });
-                }
-                let total = buckets.len() as u32;
-                (buckets, total, true)
-            }
-            _ => {
-                let grid = grid_size(start, end, MAX_PERIODS);
-                let buckets = match &scope {
-                    CoverageScope::TimeRange => store.timeline_buckets(start, end, grid).await?,
-                    CoverageScope::Session(frames) => session_buckets(frames, start, end, grid),
-                };
-                (buckets, grid, false)
-            }
-        };
-        let counts: Vec<u32> = buckets.iter().map(|b| b.count).collect();
-        let quotas = plan_depth(&counts, cfg.daily_top_k, cfg.weekly_top_k);
-        // Sample each active period's frames (one windowed query per period — inherent to
-        // per-period coverage), then hydrate **all** of them with a single bulk `ocr_texts`
-        // read rather than one query per period (avoids an N+1 over the grid).
-        let mut periods_frames: Vec<Vec<EvidenceFrame>> = Vec::with_capacity(buckets.len());
-        for (b, quota) in buckets.iter().zip(quotas) {
-            let frames = match &scope {
-                CoverageScope::TimeRange => store
-                    .sample_frames_in_range(b.start, b.end, quota)
-                    .await?
+        // Coverage grid: Daily/Weekly/Custom keep the uniform UTC grid; only a durable memory
+        // report uses local calendar days (`03 §8c`).
+        let grid = uniform_periods(start, end, grid_size(start, end, MAX_PERIODS));
+        let periods = active_periods(&rows, &grid, facts, &cfg);
+        // Selection (`03 §8b` Selection by window): the sample is thinned until the planned
+        // map + reduce + final passes fit `MAX_REPORT_PASSES`. Sampling, never truncation.
+        let per_batch =
+            budget.map_content_budget(&map_instruction(&format!("day 9999{WORST_PART_SUFFIX}")));
+        let selected = select_periods(
+            &periods.iter().map(|(_, p)| p.clone()).collect::<Vec<_>>(),
+            false,
+            |selected| {
+                let costs: Vec<Vec<usize>> = selected
+                    .iter()
+                    .map(|groups| in_time_order(groups).into_iter().map(frame_cost).collect())
+                    .collect();
+                let batches: usize = costs
+                    .iter()
+                    .map(|period| batch_count(period.iter().copied(), per_batch))
+                    .sum();
+                let frames: usize = costs.iter().map(Vec::len).sum();
+                let cost: usize = costs.iter().flatten().sum();
+                let collapse = (batches == 1 || frames <= cfg.map_reduce_min_frames as usize)
+                    && cost <= budget.final_content_budget(&final_prompt);
+                planned_passes(batches, collapse) as usize
+            },
+        );
+        let texts = selected_texts(store, &selected).await?;
+        let groups = periods
+            .iter()
+            .zip(&selected)
+            .map(|((index, _), groups)| Group {
+                label: format!("day {}", (grid[*index].0 - start) / DAY_MS + 1),
+                chunks: in_time_order(groups)
                     .into_iter()
-                    .map(|frame| EvidenceFrame {
-                        frame_id: frame.frame_id,
-                        captured_at: frame.captured_at,
+                    .filter_map(|frame| {
+                        Some(frame_chunk(frame, texts.get(&frame.frame_id)?.clone()))
                     })
                     .collect(),
-                CoverageScope::Session(frames) => {
-                    sample_session_bucket(frames, b.start, b.end, quota)
-                }
-            };
-            periods_frames.push(frames);
-        }
-        let all_ids: Vec<i64> = periods_frames
-            .iter()
-            .flatten()
-            .map(|f| f.frame_id)
+            })
+            .filter(|group| !group.chunks.is_empty())
             .collect();
-        let texts = store.ocr_texts(&all_ids).await?;
-        let mut groups = Vec::new();
-        for (index, (b, frames)) in buckets.iter().zip(periods_frames).enumerate() {
-            let day = if local_days {
-                // Local calendar periods are consecutive; the index is the local day
-                // ordinal (25 h/23 h days still count once).
-                index as i64 + 1
-            } else {
-                ((b.start - start) / DAY_MS + 1).max(1)
-            };
-            let chunks: Vec<RetrievedChunk> = frames
-                .into_iter()
-                .filter_map(|f| {
-                    texts
-                        .get(&f.frame_id)
-                        .filter(|t| !t.trim().is_empty())
-                        .map(|t| RetrievedChunk {
-                            frame_id: f.frame_id,
-                            text: t.clone(),
-                            score: 0.0,
-                            captured_at: f.captured_at,
-                            session: None,
-                            label: traits::ChunkLabel::Frame,
-                        })
-                })
-                .collect();
-            if !chunks.is_empty() {
-                groups.push(Group {
-                    label: format!("day {day}"),
-                    chunks,
-                });
-            }
-        }
-        (groups, periods_total, false, true)
-    };
-
-    // --- Thinning to the pass budget (`03 §8b` Sampling depth) ---
-    // After hydration and before any model call: a coverage sample whose planned map +
-    // reduce + final passes exceed `MAX_REPORT_PASSES` is thinned evenly per period (never
-    // below `MIN_FRAMES_PER_PERIOD`). The thinned sample is the sample — sampling, never
-    // truncation.
-    let periods = if coverage {
-        let min_frames = cfg.map_reduce_min_frames as usize;
-        thin_to_pass_budget(periods, |candidate| {
-            let groups = split_groups_to_fit(candidate.to_vec(), budget, "range");
-            let frames: usize = candidate.iter().map(|g| g.chunks.len()).sum();
-            let collapse = collapses(&groups, frames, min_frames, budget, &final_prompt);
-            planned_passes(groups.len(), 0, collapse)
-        })
-    } else {
-        periods
+        (groups, grid.len() as u32, false, true)
     };
 
     let frames_sampled: usize = periods.iter().map(|g| g.chunks.len()).sum();
@@ -429,7 +396,7 @@ async fn generate_report_scoped(
             .count() as u32
     };
     let groups = if coverage {
-        split_groups_to_fit(periods, budget, "range")
+        split_groups_to_fit(periods, budget)
     } else {
         periods
     };
@@ -463,16 +430,8 @@ async fn generate_report_scoped(
         };
         (markdown, cited, ReportMode::SinglePass)
     } else {
-        let materials = groups.into_iter().map(Material::Group).collect();
-        let Some(done) = run_map_reduce(
-            &mut runner,
-            materials,
-            "range",
-            &final_prompt,
-            budget,
-            progress,
-        )
-        .await?
+        let Some(done) =
+            run_map_reduce(&mut runner, groups, &final_prompt, budget, progress).await?
         else {
             return Ok(empty_output(periods_total));
         };
@@ -483,6 +442,14 @@ async fn generate_report_scoped(
     let summarized = frame_ids.len() as u32;
     let unsummarized = (frames_sampled as u32).saturating_sub(summarized);
     let periods_covered = covered_periods(&frame_ids);
+    // Free prose has no headings to check (`03 §8c`, A167 Q1): a reply that names no frame it
+    // was given is marked, never rewritten.
+    let no_cited_line = !cites_any(&markdown, &frame_ids);
+    let markdown = if time_section.is_empty() {
+        markdown
+    } else {
+        format!("{time_section}\n\n{}", markdown.trim())
+    };
     Ok(ReportOutput {
         markdown,
         cited_frame_ids: cited,
@@ -499,27 +466,85 @@ async fn generate_report_scoped(
         pass_retries: runner.retries,
         frames_unsummarized: unsummarized,
         evidence_unreadable: false,
-        no_cited_line: false,
+        no_cited_line,
         items_removed: 0,
     })
 }
 
-/// Weekly synthesis (`03 §8e`): one report over a week's saved daily reports, running
-/// through the same map → reduce → final machinery and the same prompts as every other
-/// report — no second engine, no second model path. Inputs are exactly the saved dailies
-/// that own a local day of the week in this run's saved zone (via
-/// `Store::saved_daily_runs` and [`weekly_consumed_with_dates`]: a multi-day or explicit
-/// range run and a daily saved under another zone are never consumed, so a date is never
-/// credited by a run that does not own it): their recorded evidence IDs are re-read in one
-/// bulk hydration (`Store::ocr_texts`) — never a fresh sample of the raw window — and a
-/// day whose recorded evidence is gone (retention) contributes its saved prose as a
-/// pre-computed section node, so a pruned frame can never silently drop a day. Each day is
-/// labelled with its own persisted local date, its daily run ID and its recorded session
-/// IDs, and the consumed manifest rides the collapse/final framing, so every item the
-/// model writes can cite the daily run, frame and session IDs the framing requires — on
-/// the single-pass collapse too, where day labels never reach the model as nodes. A window
-/// whose saved dailies yield no material at all returns the honest empty output; the
-/// service layer decides that a positive probe with no material is a generation failure.
+/// The window of a durable memory report and what is already known about it.
+struct MemoryWindow<'a> {
+    start: i64,
+    end: i64,
+    timezone: Option<&'a str>,
+    rows: Vec<ReportFrame>,
+    time_section: String,
+    instruction: String,
+}
+
+/// The durable daily or range report (`03 §8c`), written by the cited engine. A saved zone
+/// gives local calendar-day periods, so a DST-transition day counts once and N local days are
+/// N periods; long spans group whole days to stay under [`MAX_PERIODS`].
+async fn generate_memory_report(
+    store: &dyn Store,
+    mut runner: PassRunner<'_>,
+    window: MemoryWindow<'_>,
+    cfg: ReportConfig,
+    budget: PassBudget,
+    progress: Option<&ReportProgress<'_>>,
+) -> Result<ReportOutput> {
+    let (start, end, timezone) = (window.start, window.end, window.timezone);
+    let grid = match timezone {
+        Some(zone) => crate::memory_schedule::local_day_grid(zone, start, end, MAX_PERIODS)?,
+        None => uniform_periods(start, end, grid_size(start, end, MAX_PERIODS)),
+    };
+    let active = active_periods(&window.rows, &grid, FactsConfig::from(&cfg), &cfg);
+    let periods: Vec<CitedPeriod> = active.into_iter().map(|(_, period)| period).collect();
+    let local_date = |at: i64| {
+        let clock = local_clock(at, timezone, true);
+        clock.split(' ').next().map(str::to_string)
+    };
+    let with_date = local_date(start) != local_date(end.saturating_sub(1).max(start));
+    let clock = |at: i64| local_clock(at, timezone, with_date);
+    let Some(done) = run_cited(
+        store,
+        &mut runner,
+        &periods,
+        CitedFraming {
+            time_section: window.time_section,
+            instruction: window.instruction,
+            ready_bullets: Vec::new(),
+            ready_frame_ids: Vec::new(),
+            sources: HashMap::new(),
+            keep: &|_| true,
+            clock: &clock,
+        },
+        budget,
+        progress,
+    )
+    .await?
+    else {
+        return Ok(empty_output(grid.len() as u32));
+    };
+    let covered = grid
+        .iter()
+        .filter(|(from, to)| done.read_at.values().any(|at| (*from..*to).contains(at)))
+        .count() as u32;
+    Ok(done.into_output(&runner, grid.len() as u32, covered, false))
+}
+
+/// Weekly synthesis (`03 §8e`): one report over a week's saved daily reports, written by the
+/// same cited engine as a daily. Inputs are exactly the saved dailies that own a local day of
+/// the week in this run's saved zone (via `Store::saved_daily_runs` and
+/// [`weekly_consumed_with_dates`]: a multi-day or explicit range run and a daily saved under
+/// another zone are never consumed, so a date is never credited by a run that does not own
+/// it). The material is their recorded evidence, never a fresh sample of the raw window; only
+/// the computed section reads the week's stored captures. Code writes the daily run ID behind
+/// every line, so each one is traceable (`03 §8e`).
+///
+/// A day whose recorded evidence is gone (retention) contributes the activity lines of its
+/// saved report as they are, so a pruned frame never silently drops a day. A window whose
+/// saved dailies yield no material at all returns the honest empty output; the service layer
+/// decides that a positive probe with no material is a generation failure.
 #[allow(clippy::too_many_arguments)]
 pub async fn generate_weekly_synthesis(
     store: &dyn Store,
@@ -537,254 +562,132 @@ pub async fn generate_weekly_synthesis(
         .map(|c| c as usize)
         .unwrap_or(REPORT_CTX_TOKENS);
     let budget = PassBudget::new(&cfg, ctx_tokens);
+    let facts = FactsConfig::from(&cfg);
     let days = weekly_day_periods(timezone, start, end)?;
-    let periods_total = days.len() as u32;
-    let week_label = crate::memory_schedule::week_label(timezone, start)?;
-
-    // --- Weekly inputs (`03 §8e`): the saved dailies that own a local day of this week in
-    // this run's own zone, paired with the date they own and kept in persisted (day) order.
     let consumed = weekly_consumed_with_dates(dailies, start, end, timezone)?;
+    let rows = window_rows(store, start, end).await?;
 
-    // One bulk hydration of every consumed daily's recorded evidence IDs (deduplicated,
-    // first occurrence wins). This is the only evidence read — the weekly never re-samples
-    // the raw window.
-    let mut evidence_ids: Vec<i64> = Vec::new();
-    let mut seen_ids = std::collections::HashSet::new();
+    // Recorded evidence, each frame credited to the first consumed run that recorded it.
+    let mut sources: HashMap<i64, String> = HashMap::new();
     for (run, _) in &consumed {
-        if let Some(result) = &run.result {
-            for id in &result.frame_ids {
-                if seen_ids.insert(*id) {
-                    evidence_ids.push(*id);
-                }
-            }
+        for id in run.result.iter().flat_map(|result| &result.frame_ids) {
+            sources
+                .entry(*id)
+                .or_insert_with(|| format!("daily run {}", run.run_id));
         }
     }
-    let texts = store.ocr_texts(&evidence_ids).await?;
+    // Recorded evidence that is gone (retention) or carries no text is lost retained evidence,
+    // not sampling.
+    let readable = rows
+        .iter()
+        .filter(|row| row.text_len > 0 && sources.contains_key(&row.frame_id))
+        .count();
+    let evidence_unreadable = readable < sources.len();
 
-    // Day materials in persisted order (the store returns runs oldest first); every day is
-    // labelled by its own persisted provenance, and the same labels form the consumed
-    // manifest the collapse/final framing carries. A day whose recorded evidence is no
-    // longer readable contributes its saved prose as a pre-computed section node, carrying
-    // the evidence IDs that daily still records, so retention never erases its provenance.
-    let mut materials: Vec<Material> = Vec::new();
-    let mut manifest: Vec<String> = Vec::new();
-    let mut frame_dates: std::collections::BTreeMap<i64, String> =
-        std::collections::BTreeMap::new();
-    for (run, date) in &consumed {
-        let Some(result) = &run.result else { continue };
-        let label = weekly_day_label(date, &run.run_id, &result.session_ids);
-        manifest.push(label.clone());
-        let chunks: Vec<RetrievedChunk> = result
-            .frame_ids
+    // A day's windows and their time come from all its captures; what the model may read is
+    // the evidence its dailies recorded.
+    let mut periods: Vec<CitedPeriod> = Vec::new();
+    let mut ready_bullets: Vec<(i64, String)> = Vec::new();
+    let mut ready_frame_ids: Vec<i64> = Vec::new();
+    let mut saved_dates: BTreeSet<&str> = BTreeSet::new();
+    for (date, day_start, day_end) in &days {
+        let runs: Vec<&ReportRun> = consumed
             .iter()
-            .filter_map(|id| {
-                texts
-                    .get(id)
-                    .filter(|text| !text.trim().is_empty())
-                    .map(|text| RetrievedChunk {
-                        frame_id: *id,
-                        text: text.clone(),
-                        score: 0.0,
-                        captured_at: run.window_start,
-                        session: None,
-                        label: traits::ChunkLabel::Frame,
-                    })
-            })
+            .filter(|(_, owned)| owned == date)
+            .map(|(run, _)| *run)
             .collect();
-        if chunks.is_empty() {
-            let prose = result.markdown.trim();
-            if !prose.is_empty() {
-                materials.push(Material::Node(Node {
-                    text: format!("{label}: {prose}"),
-                    frame_ids: result.frame_ids.clone(),
-                    saved_dates: vec![date.clone()],
-                }));
+        let mut groups = window_groups(rows_within(&rows, (*day_start, *day_end)), facts);
+        for group in &mut groups {
+            group
+                .frames
+                .retain(|frame| sources.contains_key(&frame.frame_id));
+        }
+        groups.retain(|group| !group.frames.is_empty());
+        if groups.is_empty() {
+            for run in runs {
+                saved_dates.insert(date);
+                ready_frame_ids.extend(run.result.iter().flat_map(|result| &result.frame_ids));
+                ready_bullets.extend(
+                    saved_day_bullets(run, date)
+                        .into_iter()
+                        .map(|bullet| (*day_start, bullet)),
+                );
             }
         } else {
-            for chunk in &chunks {
-                frame_dates.insert(chunk.frame_id, date.clone());
-            }
-            materials.push(Material::Group(Group { label, chunks }));
+            let quota = groups.iter().map(|group| group.frames.len()).sum();
+            periods.push(CitedPeriod { groups, quota });
         }
     }
-    if materials.is_empty() {
-        return Ok(empty_output(periods_total));
-    }
-    // Recorded evidence that could not be read back (retention) or carried no text is lost
-    // retained evidence, not sampling — the one weekly truncation cause that predates the
-    // engine. Measured over distinct frame IDs before any thinning.
-    let readable: std::collections::BTreeSet<i64> = materials
-        .iter()
-        .filter_map(|material| match material {
-            Material::Group(group) => Some(group.chunks.iter().map(|chunk| chunk.frame_id)),
-            Material::Node(_) => None,
-        })
-        .flatten()
-        .collect();
-    let evidence_unreadable = readable.len() < evidence_ids.len();
 
-    // The consumed manifest rides the collapse/final framing: the citation demand names the
-    // daily run of every day described, and the manifest makes it satisfiable on both paths
-    // (the collapse flattens day labels away; the reduce path is where the user-facing
-    // prose is written).
-    //
-    // The week's insights (`03 §8e`, P8 reports seam) are additive context in the same
-    // framing — rendered without a model call, and appended only when they render, so a week
-    // with none is framed byte-for-byte as before.
+    // The week's insights (`03 §8e`, P8 reports seam) are additive context, rendered without a
+    // model call and appended only when they render.
     let insights_block = insights_context_for_window(store, start, end).await;
-    let final_prompt = instruction_with_insights(
-        format!(
-            "{}\n\n{}",
-            weekly_final_instruction(&week_label, start, end),
-            weekly_manifest(&manifest)
-        ),
-        &insights_block,
+    let window = format!(
+        "{}, {}",
+        crate::memory_schedule::week_label(timezone, start)?,
+        window_text(start, end, Some(timezone))
     );
-
-    // --- Thinning to the pass budget (`03 §8b` Sampling depth), before any model call ---
-    // Each evidence day is a period; saved-prose days need no map pass but still feed the
-    // reduce, so they count as extra nodes in the plan.
-    let saved_nodes = materials
-        .iter()
-        .filter(|material| matches!(material, Material::Node(_)))
-        .count();
-    let min_frames = cfg.map_reduce_min_frames as usize;
-    let mut day_groups: Vec<Group> = Vec::new();
-    let mut order: Vec<Option<Node>> = Vec::new();
-    for material in materials {
-        match material {
-            Material::Group(group) => {
-                day_groups.push(group);
-                order.push(None);
-            }
-            Material::Node(node) => order.push(Some(node)),
-        }
-    }
-    let day_groups = thin_to_pass_budget(day_groups, |candidate| {
-        let groups = split_groups_to_fit(candidate.to_vec(), budget, "week");
-        let frames: usize = candidate.iter().map(|g| g.chunks.len()).sum();
-        let collapse =
-            saved_nodes == 0 && collapses(&groups, frames, min_frames, budget, &final_prompt);
-        planned_passes(groups.len(), saved_nodes, collapse)
-    });
-    // Sampled evidence is measured in distinct frame IDs — the same unit as
-    // `frames_summarized` — so a base daily and its regenerate revision consuming the same
-    // frames neither inflates the recorded total nor fakes a sampling shortfall.
-    let sampled: std::collections::BTreeSet<i64> = day_groups
-        .iter()
-        .flat_map(|group| group.chunks.iter().map(|chunk| chunk.frame_id))
-        .collect();
-    let frames_sampled = sampled.len();
-
-    // Re-interleave the (thinned) evidence days with the saved-prose days in day order, each
-    // evidence day split to fit one map pass.
-    let mut day_groups = day_groups.into_iter();
-    let mut materials: Vec<Material> = Vec::new();
-    for slot in order {
-        match slot {
-            Some(node) => materials.push(Material::Node(node)),
-            None => {
-                let group = day_groups
-                    .next()
-                    .expect("one thinned group per evidence day");
-                for part in split_groups_to_fit(vec![group], budget, "week") {
-                    materials.push(Material::Group(part));
-                }
-            }
-        }
-    }
-
+    let owned: Vec<ReportRun> = consumed.iter().map(|(run, _)| (*run).clone()).collect();
+    let provenance = weekly_day_provenance(&owned);
+    let clock = |at: i64| local_clock(at, Some(timezone), true);
     let mut runner = PassRunner::new(answer, cfg.pass_opts(), cancel);
-
-    // --- Single-pass fast path (mirrors the daily coverage path) ---
-    // Collapse only when every day contributes live evidence and the evidence fits the final
-    // pass's own budget. With saved-prose nodes in play the reduce/final path runs so days
-    // keep their order.
-    let groups_only: Vec<&Group> = materials
-        .iter()
-        .filter_map(|material| match material {
-            Material::Group(group) => Some(group),
-            Material::Node(_) => None,
-        })
-        .collect();
-    let collapse = saved_nodes == 0
-        && collapses_refs(
-            &groups_only,
-            frames_sampled,
-            min_frames,
-            budget,
-            &final_prompt,
-        );
-    let (markdown, read, mode, consumed_saved_dates) = if collapse {
-        emit(progress, "Writing report", 1, 1);
-        let mut all: Vec<RetrievedChunk> = materials
-            .into_iter()
-            .flat_map(|material| match material {
-                Material::Group(group) => group.chunks,
-                Material::Node(_) => Vec::new(),
-            })
-            .collect();
-        all.sort_by_key(|chunk| chunk.captured_at); // the week narrates in day order
-        let Some((markdown, cited)) = runner
-            .run(PassStage::Final, FINAL_SYSTEM_PROMPT, &final_prompt, &all)
-            .await?
-        else {
-            return Err(BlankFinalPass.into());
-        };
-        (
-            markdown,
-            cited,
-            ReportMode::SinglePass,
-            std::collections::BTreeSet::new(),
-        )
-    } else {
-        let Some(done) = run_map_reduce(
-            &mut runner,
-            materials,
-            "week",
-            &final_prompt,
-            budget,
-            progress,
-        )
-        .await?
-        else {
-            return Ok(empty_output(periods_total));
-        };
-        // `03 §8e`: a saved-prose day is represented when the final pass read the node that
-        // carries its prose.
-        let consumed: std::collections::BTreeSet<String> = done.saved_dates.into_iter().collect();
-        (
-            done.markdown,
-            done.frame_ids,
-            ReportMode::MapReduce,
-            consumed,
-        )
+    let Some(done) = run_cited(
+        store,
+        &mut runner,
+        &periods,
+        CitedFraming {
+            time_section: computed_section(&rows, facts, Some(timezone)),
+            instruction: instruction_with_insights(activity_instruction(&window), &insights_block),
+            ready_bullets,
+            ready_frame_ids,
+            sources,
+            keep: &|item| weekly_item_is_traceable(item, &provenance),
+            clock: &clock,
+        },
+        budget,
+        progress,
+    )
+    .await?
+    else {
+        return Ok(empty_output(days.len() as u32));
     };
+    let covered = days
+        .iter()
+        .filter(|(date, from, to)| {
+            saved_dates.contains(date.as_str())
+                || done.read_at.values().any(|at| (*from..*to).contains(at))
+        })
+        .count() as u32;
+    Ok(done.into_output(&runner, days.len() as u32, covered, evidence_unreadable))
+}
 
-    let (cited, frame_ids) = report_citations(read);
-    let summarized = frame_ids.len() as u32;
-    let read_ids: std::collections::HashSet<i64> = frame_ids.iter().copied().collect();
-    let unsummarized = sampled.iter().filter(|id| !read_ids.contains(id)).count() as u32;
-    let periods_covered = covered_local_days(&frame_dates, &consumed_saved_dates, &frame_ids);
-    Ok(ReportOutput {
-        markdown,
-        cited_frame_ids: cited,
-        frame_ids,
-        mode,
-        periods_total,
-        periods_covered,
-        frames_sampled: frames_sampled as u32,
-        frames_summarized: summarized,
-        passes: runner.passes,
-        truncated: evidence_unreadable || runner.ceiling || runner.blank > 0 || unsummarized > 0,
-        pass_ceiling_reached: runner.ceiling,
-        blank_passes: runner.blank,
-        pass_retries: runner.retries,
-        frames_unsummarized: unsummarized,
-        evidence_unreadable,
-        no_cited_line: false,
-        items_removed: 0,
-    })
+/// Saved activity lines a day keeps when its captures are gone.
+const SAVED_DAY_BULLETS: usize = 8;
+
+/// The activity of a saved daily whose evidence can no longer be read, as weekly bullets that
+/// cite its run. A report saved before the headings were fixed names its activity section
+/// freely, so without an `Activity` heading every section that is not an item list counts.
+fn saved_day_bullets(run: &ReportRun, date: &str) -> Vec<String> {
+    let bullet = |text: &str| format!("{date}: {text} (daily run {})", run.run_id);
+    let markdown = run.result.as_ref().map_or("", |result| &result.markdown);
+    if run.outcome == Some(ReportOutcome::NoData) {
+        return vec![bullet("No screen content was captured.")];
+    }
+    let mut items = section_items(markdown, |title| {
+        title.eq_ignore_ascii_case(REPORT_ACTIVITY_HEADING)
+    });
+    if items.is_empty() {
+        items = section_items(markdown, |title| {
+            !is_promotable_heading(title) && !title.eq_ignore_ascii_case(REPORT_TIME_HEADING)
+        });
+    }
+    if items.is_empty() {
+        return vec![bullet(
+            "The captures of this day are no longer stored and its saved report lists no activity.",
+        )];
+    }
+    items.truncate(SAVED_DAY_BULLETS);
+    items.iter().map(|item| bullet(item)).collect()
 }
 
 /// The week's local-day periods with their `YYYY-MM-DD` dates (`03 §8e`): the weekly
@@ -857,15 +760,22 @@ pub(crate) fn weekly_consumed_dailies(
         .collect())
 }
 
-/// The four promotable weekly headings (`03 §8e`), in report order. Promotion reads
+/// The promotable weekly headings (`03 §8e`); the last three are those of older reports. Promotion reads
 /// top-level `- ` items under exactly these headings (`src-tauri/src/promotion.rs`),
 /// so the citation check validates the same items the user can later promote.
-const WEEKLY_PROMOTABLE_HEADINGS: [&str; 4] = [
-    "Activity",
+const WEEKLY_PROMOTABLE_HEADINGS: [&str; 5] = [
+    REPORT_ACTIVITY_HEADING,
+    REPORT_ITEMS_HEADING,
     "Explicitly evidenced decisions",
     "Open questions",
     "Next steps",
 ];
+
+fn is_promotable_heading(title: &str) -> bool {
+    WEEKLY_PROMOTABLE_HEADINGS
+        .iter()
+        .any(|heading| title.eq_ignore_ascii_case(heading))
+}
 
 /// One consumed day's provenance tokens: the daily run IDs that own the day (a base run
 /// and its revisions all own it) plus the frame and session IDs their saved reports
@@ -1053,10 +963,10 @@ fn weekly_items(markdown: &str) -> Vec<String> {
         .collect()
 }
 
-/// The top-level `- ` items under the four promotable headings, read exactly like the
+/// The top-level `- ` items under the headings `wanted` accepts, read exactly like the
 /// promotion parser: headings case-insensitive with closing hashes tolerated, fenced
 /// content skipped, a top-level `# ` heading ending the section.
-fn weekly_promotable_items(markdown: &str) -> Vec<String> {
+fn section_items(markdown: &str, wanted: impl Fn(&str) -> bool) -> Vec<String> {
     let mut current = false;
     let mut fence = WeeklyFence::default();
     let mut items = Vec::new();
@@ -1066,9 +976,7 @@ fn weekly_promotable_items(markdown: &str) -> Vec<String> {
             continue;
         }
         if let Some(title) = weekly_heading_title(line) {
-            current = WEEKLY_PROMOTABLE_HEADINGS
-                .iter()
-                .any(|heading| title.trim().eq_ignore_ascii_case(heading));
+            current = wanted(title.trim());
             continue;
         }
         if line == "#" || line.starts_with("# ") {
@@ -1108,8 +1016,7 @@ fn weekly_item_is_traceable(
 }
 
 /// `03 §8e` citation rule: a weekly report citing no daily run for a day it describes is
-/// a defect. Every top-level item under the four promotable headings (`Activity`,
-/// `Explicitly evidenced decisions`, `Open questions`, `Next steps`) must cite at least
+/// a defect. Every top-level item under [`WEEKLY_PROMOTABLE_HEADINGS`] must cite at least
 /// one consumed provenance token — a daily run ID, or a frame or session ID recorded by
 /// that day's saved report — and an item naming a day must cite that day's token. Any
 /// top-level item naming a consumed local date is a day claim and must cite the same day.
@@ -1131,7 +1038,7 @@ pub(crate) fn weekly_cites_consumed_daily(markdown: &str, consumed: &[ReportRun]
     }) {
         return false;
     }
-    if weekly_promotable_items(markdown)
+    if section_items(markdown, is_promotable_heading)
         .iter()
         .any(|item| !weekly_item_is_traceable(item, &days))
     {
@@ -1184,81 +1091,18 @@ fn daily_is_partial(run: &ReportRun) -> bool {
         }
 }
 
-/// `day 2026-10-14 (daily run <id>; sessions 3, 7)` — the day's persisted provenance, so
-/// every item the model writes can cite the daily run, frame and session IDs.
-fn weekly_day_label(date: &str, run_id: &str, session_ids: &[i64]) -> String {
-    if session_ids.is_empty() {
-        format!("day {date} (daily run {run_id})")
-    } else {
-        let sessions: Vec<String> = session_ids.iter().map(|id| id.to_string()).collect();
-        format!(
-            "day {date} (daily run {run_id}; sessions {})",
-            sessions.join(", ")
-        )
-    }
-}
-
-/// The consumed saved dailies' provenance for the weekly framing — one
-/// [`weekly_day_label`] per consumed run in day order — so the framing's citation demand
-/// ("the daily run ID of each day it describes") is satisfiable from the material the
-/// model actually has, on the single-pass collapse too, where day labels never reach the
-/// model as nodes.
-fn weekly_manifest(labels: &[String]) -> String {
-    let mut out = String::from(
-        "Consumed saved daily reports (the daily run of every day you describe must be \
-         cited; these are the runs this week consumed):",
-    );
-    for label in labels {
-        out.push_str("\n- ");
-        out.push_str(label);
-    }
-    out
-}
-
-/// The weekly synthesis framing (`03 §8e`): fixed headings, exact ISO-week bounds, the
-/// citation rule (the daily run of every day described; the frame and session IDs relied
-/// on) and the no-over-claiming rule (tentative screen text is never a commitment).
-fn weekly_final_instruction(label: &str, start: i64, end: i64) -> String {
-    let timestamp = |value: i64| {
-        chrono::DateTime::<chrono::Utc>::from_timestamp_millis(value)
-            .map(|date| date.to_rfc3339())
-            .unwrap_or_else(|| value.to_string())
-    };
-    format!(
-        "Write the weekly synthesis for {label} [{} inclusive, {} exclusive) from the saved daily \
-         reports and their evidence. Use the headings Activity, Explicitly evidenced decisions, \
-         Open questions, and Next steps. Every item must cite the IDs it rests on — the daily run \
-         ID of each day it describes, plus the frame and session IDs it relied on — and never \
-         describe a day without citing that day's daily run. Include only supported facts; never \
-         state tentative screen text as a commitment. If a section has no evidence, say so in a \
-         plain sentence rather than a bullet item. Use the exact week bounds rather than relative \
-         claims about this week.",
-        timestamp(start),
-        timestamp(end)
-    )
-}
-
-/// Local days represented in the synthesis: days whose summarized frames the model read,
-/// plus days carried by their saved prose (evidence no longer readable).
-fn covered_local_days(
-    frame_dates: &std::collections::BTreeMap<i64, String>,
-    saved_dates: &std::collections::BTreeSet<String>,
-    summarized: &[i64],
-) -> u32 {
-    let mut dates: std::collections::BTreeSet<&str> =
-        saved_dates.iter().map(String::as_str).collect();
-    for id in summarized {
-        if let Some(date) = frame_dates.get(id) {
-            dates.insert(date.as_str());
-        }
-    }
-    dates.len() as u32
-}
-
 /// Hydrate relevance hits with their `content_text` in one bulk read (`Store::ocr_texts`
 /// returns `content_text`, never raw), falling back to the FTS snippet when a frame's
 /// text is unavailable; relevance order (best-first) is preserved.
-async fn hydrate_hits(store: &dyn Store, hits: Vec<SearchHit>) -> Result<Vec<RetrievedChunk>> {
+async fn hydrate_hits(
+    store: &dyn Store,
+    hits: Vec<SearchHit>,
+    rows: &[ReportFrame],
+) -> Result<Vec<RetrievedChunk>> {
+    let labels: HashMap<i64, ChunkLabel> = rows
+        .iter()
+        .map(|row| (row.frame_id, row.chunk_label()))
+        .collect();
     let ids: Vec<i64> = hits.iter().map(|h| h.frame_id).collect();
     let texts = store.ocr_texts(&ids).await?;
     Ok(hits
@@ -1274,82 +1118,97 @@ async fn hydrate_hits(store: &dyn Store, hits: Vec<SearchHit>) -> Result<Vec<Ret
                     score: h.score,
                     captured_at: h.captured_at,
                     session: None,
-                    label: traits::ChunkLabel::Frame,
+                    label: labels.get(&h.frame_id).cloned().unwrap_or_default(),
                 })
             }
         })
         .collect())
 }
 
-fn session_buckets(
-    frames: &[SegmenterFrame],
-    start: i64,
-    end: i64,
-    bucket_count: u32,
-) -> Vec<TimelineBucket> {
-    if frames.is_empty() || end <= start || bucket_count == 0 {
+/// `count` equal periods over `[start, end)`, the last one closing at `end`.
+fn uniform_periods(start: i64, end: i64, count: u32) -> Vec<(i64, i64)> {
+    if end <= start || count == 0 {
         return Vec::new();
     }
-    let Some(span) = end.checked_sub(start) else {
-        return Vec::new();
-    };
-    let count = i64::from(bucket_count);
+    let count = i64::from(count);
+    let span = end.saturating_sub(start);
     let width = (span / count + i64::from(span % count != 0)).max(1);
-    let mut counts = std::collections::BTreeMap::<i64, u32>::new();
-    for frame in frames {
-        let bucket =
-            (frame.captured_at.saturating_sub(start) / width).clamp(0, count.saturating_sub(1));
-        let entry = counts.entry(bucket).or_default();
-        *entry = entry.saturating_add(1);
-    }
-    counts
+    (0..count)
+        .map(|index| start.saturating_add(index.saturating_mul(width)))
+        .take_while(|from| *from < end)
+        .map(|from| (from, from.saturating_add(width).min(end)))
+        .collect()
+}
+
+/// The periods of `grid` that hold usable text, with their index: the window groups of each
+/// and its frame quota ([`plan_depth`]). `rows` are in time order.
+fn active_periods(
+    rows: &[ReportFrame],
+    grid: &[(i64, i64)],
+    facts: FactsConfig,
+    cfg: &ReportConfig,
+) -> Vec<(usize, CitedPeriod)> {
+    let periods: Vec<(usize, Vec<WindowGroup>)> = grid
+        .iter()
+        .enumerate()
+        .map(|(index, period)| (index, window_groups(rows_within(rows, *period), facts)))
+        .filter(|(_, groups)| !groups.is_empty())
+        .collect();
+    let counts: Vec<u32> = periods
+        .iter()
+        .map(|(_, groups)| groups.iter().map(|group| group.frames.len() as u32).sum())
+        .collect();
+    let quotas = plan_depth(&counts, cfg.daily_top_k, cfg.weekly_top_k);
+    periods
         .into_iter()
-        .map(|(bucket, count)| {
-            let bucket_start = start.saturating_add(bucket.saturating_mul(width));
-            TimelineBucket {
-                start: bucket_start,
-                end: bucket_start.saturating_add(width).min(end),
-                count,
-            }
+        .zip(quotas)
+        .map(|((index, groups), quota)| {
+            let quota = quota as usize;
+            (index, CitedPeriod { groups, quota })
         })
         .collect()
 }
 
-fn sample_session_bucket(
-    frames: &[SegmenterFrame],
-    start: i64,
-    end: i64,
-    limit: u32,
-) -> Vec<EvidenceFrame> {
-    if limit == 0 {
-        return Vec::new();
+/// The window's frame rows, oldest first. Read in at most [`MAX_PERIODS`] slices: one long
+/// read would hold the store's reader, and every search with it, for seconds.
+async fn window_rows(store: &dyn Store, start: i64, end: i64) -> Result<Vec<ReportFrame>> {
+    let mut rows = Vec::new();
+    for (from, to) in uniform_periods(start, end, grid_size(start, end, MAX_PERIODS)) {
+        rows.extend(store.report_frames_in_range(from, to).await?);
     }
-    let in_bucket: Vec<_> = frames
+    Ok(rows)
+}
+
+/// The rows captured in `[from, to)`; `rows` are in time order.
+fn rows_within(rows: &[ReportFrame], (from, to): (i64, i64)) -> &[ReportFrame] {
+    let first = rows.partition_point(|row| row.captured_at < from);
+    let last = rows.partition_point(|row| row.captured_at < to);
+    &rows[first..last.max(first)]
+}
+
+fn in_time_order(groups: &[WindowGroup]) -> Vec<&ReportFrame> {
+    let mut frames: Vec<&ReportFrame> = groups.iter().flat_map(|group| &group.frames).collect();
+    frames.sort_by_key(|frame| (frame.captured_at, frame.frame_id));
+    frames
+}
+
+/// The stored text of every selected frame, trimmed; frames without text are left out.
+async fn selected_texts(
+    store: &dyn Store,
+    selected: &[Vec<WindowGroup>],
+) -> Result<HashMap<i64, String>> {
+    let ids: Vec<i64> = selected
         .iter()
-        .filter(|frame| frame.captured_at >= start && frame.captured_at < end)
+        .flatten()
+        .flat_map(|group| group.frames.iter().map(|frame| frame.frame_id))
         .collect();
-    let wanted = usize::try_from(limit)
-        .unwrap_or(usize::MAX)
-        .min(in_bucket.len());
-    if wanted == 0 {
-        return Vec::new();
-    }
-    if wanted == 1 {
-        let frame = in_bucket[0];
-        return vec![EvidenceFrame {
-            frame_id: frame.id,
-            captured_at: frame.captured_at,
-        }];
-    }
-    (0..wanted)
-        .map(|index| {
-            let frame = in_bucket[index * (in_bucket.len() - 1) / (wanted - 1)];
-            EvidenceFrame {
-                frame_id: frame.id,
-                captured_at: frame.captured_at,
-            }
-        })
-        .collect()
+    Ok(store
+        .ocr_texts(&ids)
+        .await?
+        .into_iter()
+        .map(|(id, text)| (id, text.trim().to_string()))
+        .filter(|(_, text)| !text.is_empty())
+        .collect())
 }
 
 /// Per-active-period frame quota (pure — the coverage guarantee lives here). Aims for
@@ -1357,7 +1216,7 @@ fn sample_session_bucket(
 /// fit the global `weekly_top_k` cap, but never below [`MIN_FRAMES_PER_PERIOD`] (the floor
 /// wins so every active period is represented). A single-period window (one local day) is
 /// never capped by `weekly_top_k` (`03 §8b` Sampling depth); the pass budget bounds it
-/// instead ([`thin_to_pass_budget`]). Each quota is capped at the period's actual frame
+/// instead ([`select_periods`]). Each quota is capped at the period's actual frame
 /// count.
 fn plan_depth(period_counts: &[u32], daily_top_k: u32, weekly_top_k: u32) -> Vec<u32> {
     let a = period_counts.len() as u32;
@@ -1425,9 +1284,8 @@ impl PassBudget {
     }
 }
 
-/// The map instruction for one slice; `scope` is `range` (daily/custom) or `week`.
-fn map_instruction(label: &str, scope: &str) -> String {
-    format!("Summarize {label} of this {scope}.")
+fn map_instruction(label: &str) -> String {
+    format!("Summarize {label} of this range.")
 }
 
 /// The longest "(part k of n)" suffix [`split_groups_to_fit`] can add, reserved by the
@@ -1472,19 +1330,31 @@ fn split_chunks_into_batches(
     batches
 }
 
+/// How many batches [`split_chunks_into_batches`] makes of chunks with these prompt costs.
+fn batch_count(costs: impl Iterator<Item = usize>, per_batch: usize) -> usize {
+    let per_batch = per_batch.max(1);
+    let (mut batches, mut spent) = (0, 0);
+    for cost in costs {
+        if batches == 0 || spent + cost > per_batch {
+            batches += 1;
+            spent = 0;
+        }
+        spent += cost;
+    }
+    batches
+}
+
 /// Bounds each group to a single map pass by splitting any whose content overflows one
 /// map pass into pass-sized sub-batches, preserving chunk order. A group that already fits
 /// is returned unchanged (its label preserved); a split group's parts are suffixed
 /// "(part k of n)" so the per-period structure stays legible. The budget reserves the
 /// group's own map instruction with the longest part suffix, so every planned frame is
 /// packed (`03 §8b`).
-fn split_groups_to_fit(groups: Vec<Group>, budget: PassBudget, scope: &str) -> Vec<Group> {
+fn split_groups_to_fit(groups: Vec<Group>, budget: PassBudget) -> Vec<Group> {
     let mut out = Vec::with_capacity(groups.len());
     for Group { label, chunks } in groups {
-        let per_batch = budget.map_content_budget(&map_instruction(
-            &format!("{label}{WORST_PART_SUFFIX}"),
-            scope,
-        ));
+        let per_batch =
+            budget.map_content_budget(&map_instruction(&format!("{label}{WORST_PART_SUFFIX}")));
         let batches = split_chunks_into_batches(chunks, per_batch);
         let n = batches.len();
         if n <= 1 {
@@ -1516,17 +1386,6 @@ fn collapses(
     budget: PassBudget,
     final_prompt: &str,
 ) -> bool {
-    let refs: Vec<&Group> = groups.iter().collect();
-    collapses_refs(&refs, frames, min_frames, budget, final_prompt)
-}
-
-fn collapses_refs(
-    groups: &[&Group],
-    frames: usize,
-    min_frames: usize,
-    budget: PassBudget,
-    final_prompt: &str,
-) -> bool {
     (groups.len() == 1 || frames <= min_frames)
         && chunks_cost(groups.iter().flat_map(|group| &group.chunks))
             <= budget.final_content_budget(final_prompt)
@@ -1546,68 +1405,15 @@ fn worst_case_reduce_passes(mut nodes: usize) -> u32 {
 }
 
 /// Planned passes of a report (`03 §8b`): one when it collapses, otherwise one map pass per
-/// group, the worst-case reduce over the map nodes plus `extra_nodes` (weekly saved-prose
-/// days), and the final pass.
-fn planned_passes(map_groups: usize, extra_nodes: usize, collapse: bool) -> u32 {
+/// group, the worst-case reduce over the map nodes, and the final pass.
+fn planned_passes(map_groups: usize, collapse: bool) -> u32 {
     if collapse {
         return 1;
     }
-    let map = u32::try_from(map_groups).unwrap_or(u32::MAX);
-    map.saturating_add(worst_case_reduce_passes(map_groups + extra_nodes))
+    u32::try_from(map_groups)
+        .unwrap_or(u32::MAX)
+        .saturating_add(worst_case_reduce_passes(map_groups))
         .saturating_add(1)
-}
-
-/// Keeps `keep` of `chunks`, evenly spread and in order (the first and the last always
-/// kept). Sampling, not truncation.
-fn thin_evenly(chunks: &[RetrievedChunk], keep: usize) -> Vec<RetrievedChunk> {
-    let n = chunks.len();
-    if keep >= n {
-        return chunks.to_vec();
-    }
-    match keep {
-        0 => Vec::new(),
-        1 => vec![chunks[0].clone()],
-        _ => (0..keep)
-            .map(|index| chunks[index * (n - 1) / (keep - 1)].clone())
-            .collect(),
-    }
-}
-
-/// `03 §8b` Sampling depth: thins every period evenly, to one common per-period cap never
-/// below [`MIN_FRAMES_PER_PERIOD`], until `planned` (the report's planned map + reduce +
-/// final passes for a candidate sample) fits [`MAX_REPORT_PASSES`]. Returns the sample
-/// unchanged when it already fits, the largest fitting cap otherwise, and the floor when even
-/// the floor does not fit (the run then reaches the pass ceiling and says so).
-fn thin_to_pass_budget(periods: Vec<Group>, planned: impl Fn(&[Group]) -> u32) -> Vec<Group> {
-    if planned(&periods) <= MAX_REPORT_PASSES {
-        return periods;
-    }
-    let thin = |cap: usize| -> Vec<Group> {
-        periods
-            .iter()
-            .map(|group| Group {
-                label: group.label.clone(),
-                chunks: thin_evenly(&group.chunks, cap),
-            })
-            .collect()
-    };
-    let floor = MIN_FRAMES_PER_PERIOD as usize;
-    let longest = periods.iter().map(|g| g.chunks.len()).max().unwrap_or(0);
-    let floor_sample = thin(floor);
-    if longest <= floor || planned(&floor_sample) > MAX_REPORT_PASSES {
-        return floor_sample;
-    }
-    // Largest cap in [floor, longest) whose plan fits; `floor` is known to fit.
-    let (mut lo, mut hi) = (floor, longest - 1);
-    while lo < hi {
-        let mid = lo + (hi - lo).div_ceil(2);
-        if planned(&thin(mid)) <= MAX_REPORT_PASSES {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    thin(lo)
 }
 
 /// The final report pass returned no usable text after its retry (`03 §8b` Blank passes):
@@ -1632,45 +1438,27 @@ pub fn is_blank_final_pass(error: &anyhow::Error) -> bool {
 /// (`03 §8b` Blank passes; decision B). The retry counts in `passes`.
 const BLANK_PASS_RETRIES: u32 = 1;
 
-/// One section of the map → reduce tree: its summary text, the distinct frame IDs whose
-/// evidence it summarizes, and (weekly) the saved-prose days it carries.
+/// One section of the map → reduce tree: its summary text and the distinct frame IDs whose
+/// evidence it summarizes.
 #[derive(Debug, Clone)]
 struct Node {
     text: String,
     frame_ids: Vec<i64>,
-    saved_dates: Vec<String>,
 }
 
 impl Node {
     /// The parent of `children` (a reduce pass's output), carrying their provenance.
     fn merged(text: String, children: &[&Node]) -> Self {
         let mut frame_ids: Vec<i64> = Vec::new();
-        let mut saved_dates: Vec<String> = Vec::new();
         for child in children {
             for id in &child.frame_ids {
                 if !frame_ids.contains(id) {
                     frame_ids.push(*id);
                 }
             }
-            for date in &child.saved_dates {
-                if !saved_dates.contains(date) {
-                    saved_dates.push(date.clone());
-                }
-            }
         }
-        Self {
-            text,
-            frame_ids,
-            saved_dates,
-        }
+        Self { text, frame_ids }
     }
-}
-
-/// Map-step input in report order: a slice to summarize, or a pre-computed section (a
-/// weekly saved-prose day) that passes through to the reduce untouched.
-enum Material {
-    Group(Group),
-    Node(Node),
 }
 
 /// Which pass a [`PassRunner::run`] call is, for logs.
@@ -1776,18 +1564,17 @@ impl<'a> PassRunner<'a> {
     }
 }
 
-/// The map → reduce → final outcome: the report prose, the distinct frame IDs of every node
-/// the final pass read (in node order) and the saved-prose days it read.
+/// The map → reduce → final outcome: the report prose and the distinct frame IDs of every node
+/// the final pass read, in node order.
 struct MapReduceDone {
     markdown: String,
     frame_ids: Vec<i64>,
-    saved_dates: Vec<String>,
 }
 
-/// Runs MAP over `materials` (one pass per group; pre-computed nodes pass through), the
-/// bounded hierarchical REDUCE (time order preserved) and the FINAL pass (`03 §8b`).
-/// Returns `None` when no map pass produced text and no node was carried (the service maps
-/// that to `GENERATION_FAILED`); an error when the final pass is still blank after its retry.
+/// Runs MAP over `groups` (one pass each), the bounded hierarchical REDUCE (time order
+/// preserved) and the FINAL pass (`03 §8b`). Returns `None` when no map pass produced text
+/// (the service maps that to `GENERATION_FAILED`); an error when the final pass is still blank
+/// after its retry.
 ///
 /// Frames are counted as summarized only through nodes the final pass actually read: a map
 /// pass still blank leaves its frames out; a reduce pass still blank carries its children
@@ -1795,58 +1582,47 @@ struct MapReduceDone {
 /// reduce pass could not pack are carried forward; and no pass ever yields an empty node.
 async fn run_map_reduce(
     runner: &mut PassRunner<'_>,
-    materials: Vec<Material>,
-    scope: &str,
+    groups: Vec<Group>,
     final_prompt: &str,
     budget: PassBudget,
     progress: Option<&ReportProgress<'_>>,
 ) -> Result<Option<MapReduceDone>> {
     // --- MAP ---
-    let group_count = materials
-        .iter()
-        .filter(|material| matches!(material, Material::Group(_)))
-        .count() as u32;
+    let group_count = groups.len() as u32;
     let mut nodes: Vec<Node> = Vec::new();
-    let mut done = 0u32;
-    for material in materials {
-        match material {
-            Material::Node(node) => nodes.push(node),
-            Material::Group(group) => {
-                if runner.passes >= MAX_REPORT_PASSES {
-                    // The ceiling leaves this slice's frames unsummarized.
-                    runner.ceiling = true;
-                    continue;
-                }
-                done += 1;
-                emit(
-                    progress,
-                    &format!("Summarizing {done} of {group_count}"),
-                    done,
-                    group_count,
-                );
-                let instruction = map_instruction(&group.label, scope);
-                if let Some((text, cited)) = runner
-                    .run(
-                        PassStage::Map,
-                        MAP_SYSTEM_PROMPT,
-                        &instruction,
-                        &group.chunks,
-                    )
-                    .await?
-                {
-                    let mut frame_ids: Vec<i64> = Vec::new();
-                    for id in cited {
-                        if !frame_ids.contains(&id) {
-                            frame_ids.push(id);
-                        }
-                    }
-                    nodes.push(Node {
-                        text: format!("{}: {}", group.label, text.trim()),
-                        frame_ids,
-                        saved_dates: Vec::new(),
-                    });
+    for (index, group) in groups.into_iter().enumerate() {
+        if runner.passes >= MAX_REPORT_PASSES {
+            // The ceiling leaves the remaining slices' frames unsummarized.
+            runner.ceiling = true;
+            break;
+        }
+        let done = index as u32 + 1;
+        emit(
+            progress,
+            &format!("Summarizing {done} of {group_count}"),
+            done,
+            group_count,
+        );
+        let instruction = map_instruction(&group.label);
+        if let Some((text, cited)) = runner
+            .run(
+                PassStage::Map,
+                MAP_SYSTEM_PROMPT,
+                &instruction,
+                &group.chunks,
+            )
+            .await?
+        {
+            let mut frame_ids: Vec<i64> = Vec::new();
+            for id in cited {
+                if !frame_ids.contains(&id) {
+                    frame_ids.push(id);
                 }
             }
+            nodes.push(Node {
+                text: format!("{}: {}", group.label, text.trim()),
+                frame_ids,
+            });
         }
     }
     if nodes.is_empty() {
@@ -1954,7 +1730,6 @@ async fn run_map_reduce(
         return Err(BlankFinalPass.into());
     };
     let mut frame_ids: Vec<i64> = Vec::new();
-    let mut saved_dates: Vec<String> = Vec::new();
     for (index, node) in nodes.iter().enumerate() {
         if !cited.contains(&(index as i64)) {
             continue;
@@ -1964,16 +1739,10 @@ async fn run_map_reduce(
                 frame_ids.push(*id);
             }
         }
-        for date in &node.saved_dates {
-            if !saved_dates.contains(date) {
-                saved_dates.push(date.clone());
-            }
-        }
     }
     Ok(Some(MapReduceDone {
         markdown,
         frame_ids,
-        saved_dates,
     }))
 }
 
@@ -2012,15 +1781,15 @@ fn nodes_cost<N: std::borrow::Borrow<Node>>(nodes: &[N]) -> usize {
                 score: 0.0,
                 captured_at: 0,
                 session: None,
-                label: traits::ChunkLabel::Frame,
+                label: ChunkLabel::Notes,
             }
             .prompt_cost()
         })
         .sum()
 }
 
-/// Wraps section nodes as pseudo-chunks for a reduce/final pass. The frame tag is the
-/// node's index, so the provider's returned citations name exactly the nodes it packed.
+/// Wraps section nodes as pseudo-chunks for a reduce/final pass. The chunk id is the
+/// node's index, never shown to the model (`ChunkLabel::Notes`), so the provider's returned citations name exactly the nodes it packed.
 fn nodes_as_chunks<N: std::borrow::Borrow<Node>>(nodes: &[N]) -> Vec<RetrievedChunk> {
     nodes
         .iter()
@@ -2031,7 +1800,7 @@ fn nodes_as_chunks<N: std::borrow::Borrow<Node>>(nodes: &[N]) -> Vec<RetrievedCh
             score: 0.0,
             captured_at: i as i64,
             session: None,
-            label: traits::ChunkLabel::Frame,
+            label: ChunkLabel::Notes,
         })
         .collect()
 }
@@ -2057,26 +1826,40 @@ mod provenance_tests {
     }
 }
 
-fn final_instruction(range: ReportRange, prompt: Option<&str>, start: i64, end: i64) -> String {
+/// The final instruction of a Recall report. `window` is [`window_text`].
+fn final_instruction(range: ReportRange, prompt: Option<&str>, window: &str) -> String {
     let base = match range {
-        // Durable memory framing (`03 §8c`): exact selected bounds and fixed headings;
-        // the prompt is deliberately ignored (there is no user prompt for memory).
-        ReportRange::MemoryDaily => {
-            let timestamp = |value| {
-                chrono::DateTime::<chrono::Utc>::from_timestamp_millis(value)
-                    .map(|date| date.to_rfc3339())
-                    .unwrap_or_else(|| value.to_string())
-            };
-            return format!("Write memory for the selected window [{} inclusive, {} exclusive]. Use the headings Activity, Explicitly evidenced decisions, Open questions, and Next steps. Include only supported facts; distinguish tentative screen text from commitments. If a section has no evidence, say so. Use the exact selected bounds rather than relative claims about today.", timestamp(start), timestamp(end));
+        ReportRange::Daily => "Write the recall report for today",
+        ReportRange::Weekly => "Write the recall report for the last 7 days",
+        ReportRange::Custom | ReportRange::MemoryDaily => {
+            "Write the recall report for the selected range"
         }
-        ReportRange::Daily => "Write the recall report for today.",
-        ReportRange::Weekly => "Write the recall report for the last 7 days.",
-        ReportRange::Custom => "Write the recall report for the selected range.",
     };
+    let base = format!("{base}: {window}.");
     match prompt {
         Some(p) => format!("{base} Focus on: {p}"),
-        None => base.to_string(),
+        None => base,
     }
+}
+
+/// The activity instruction of a cited report (`03 §8c`).
+fn activity_instruction(window: &str) -> String {
+    format!(
+        "Write 4 to 12 bullets, each starting with '- ', on what the user worked on in this \
+         window: {window}. Merge notes on the same thread and keep every separate thread. No \
+         heading, no introduction, no list of decisions."
+    )
+}
+
+/// The report window in local time and as exact UTC bounds (`03 §8b` Labelled material).
+fn window_text(start: i64, end: i64, timezone: Option<&str>) -> String {
+    format!(
+        "{} to {} local time [{} inclusive, {} exclusive)",
+        local_clock(start, timezone, true),
+        local_clock(end, timezone, true),
+        context_timestamp(start),
+        context_timestamp(end)
+    )
 }
 
 /// One RFC3339 UTC instant, or the exact unix-ms figure when the value is outside chrono's
@@ -2290,6 +2073,24 @@ fn insights_context(insights: &[Insight]) -> String {
     block
 }
 
+/// Whether every date the insight states lies in `[start, end)` (`03 §8b` Insights context).
+/// The row's own window is the span it was generated over, usually far wider than a report's,
+/// so it says nothing about when the thing happened.
+fn dates_within(payload: &InsightPayload, start: i64, end: i64) -> bool {
+    let inside = |at: i64| (start..end).contains(&at);
+    match payload {
+        InsightPayload::ThreadActivity(p) => {
+            inside(p.first_touched_at) && inside(p.last_touched_at)
+        }
+        InsightPayload::OpenLoop(p) => inside(p.opened_at),
+        InsightPayload::Recurrence(p) => inside(p.first_seen_at) && inside(p.second_seen_at),
+        InsightPayload::SemanticNeighbour(p) => {
+            inside(p.session_started_at) && p.neighbours.iter().all(|n| inside(n.started_at))
+        }
+        InsightPayload::Resumption(p) => inside(p.previous_ended_at) && inside(p.resumed_at),
+    }
+}
+
 /// Reads the window's insights for the report's context block. A failed read degrades to
 /// "no block" — an insight lookup never fails a report — and is logged at debug without any
 /// id (`07:447`): counts and kinds only.
@@ -2305,7 +2106,8 @@ async fn insights_context_for_window(
         limit: INSIGHTS_CONTEXT_LIMIT,
     };
     match store.list_insights(filter).await {
-        Ok(insights) => {
+        Ok(mut insights) => {
+            insights.retain(|insight| dates_within(&insight.payload, window_start, window_end));
             let block = insights_context(&insights);
             tracing::debug!(
                 count = insights.len(),
@@ -2379,6 +2181,7 @@ fn check_cancel(cancel: &AtomicBool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::report_notes::{ACTIVITY_SYSTEM_PROMPT, NOTES_SYSTEM_PROMPT, SELECT_SYSTEM_PROMPT};
     use async_trait::async_trait;
     use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
@@ -2434,7 +2237,6 @@ mod tests {
         Node {
             text,
             frame_ids: Vec::new(),
-            saved_dates: Vec::new(),
         }
     }
 
@@ -2476,7 +2278,7 @@ mod tests {
             })
             .collect();
         let per_batch = PassBudget::new(&cfg(), REPORT_CTX_TOKENS)
-            .map_content_budget(&map_instruction("part 9999", "range"));
+            .map_content_budget(&map_instruction("part 9999"));
         let batches = split_chunks_into_batches(chunks, per_batch);
         let total: usize = batches.iter().map(|b| b.len()).sum();
         assert_eq!(total, 50, "no chunk dropped");
@@ -2487,6 +2289,25 @@ mod tests {
     }
 
     // ---- Orchestrator tests (real in-memory store + fake answer provider) ----
+
+    /// What an obedient model answers to a pass of the cited engine: one line per frame or
+    /// note it was given, citing it. `None` for the free-prose passes.
+    fn cited_reply(system: &str, context: &[RetrievedChunk]) -> Option<String> {
+        if system == NOTES_SYSTEM_PROMPT {
+            let lines = context
+                .iter()
+                .take(5)
+                .map(|c| format!("- [frame {}] worked on {}", c.frame_id, c.frame_id));
+            return Some(lines.collect::<Vec<_>>().join("\n"));
+        }
+        if system == ACTIVITY_SYSTEM_PROMPT {
+            let lines = context
+                .iter()
+                .flat_map(|c| c.text.lines().filter(|line| line.starts_with('-')));
+            return Some(lines.collect::<Vec<_>>().join("\n"));
+        }
+        (system == SELECT_SYSTEM_PROMPT).then(|| "I cannot sort these.".to_string())
+    }
 
     /// Records its calls and echoes a configurable-size summary, citing exactly the
     /// frames it was given — so the test can assert coverage + citation propagation
@@ -2509,13 +2330,16 @@ mod tests {
         }
         async fn summarize(
             &self,
-            _system: &str,
+            system: &str,
             instruction: &str,
             context: &[RetrievedChunk],
             _opts: AnswerOpts,
         ) -> Result<(String, Vec<i64>)> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             let cited: Vec<i64> = context.iter().map(|c| c.frame_id).collect();
+            if let Some(reply) = cited_reply(system, context) {
+                return Ok((reply, cited));
+            }
             let body = if self.big {
                 "lorem ".repeat(700) // ~4.2k chars → ~2.1k tokens per node
             } else {
@@ -2539,6 +2363,11 @@ mod tests {
     }
 
     async fn seed_day(store: &SqliteStore, day_start: i64, n: usize) -> Vec<i64> {
+        seed_window(store, day_start, n, "Code").await
+    }
+
+    /// `n` captures of one window of `app`, a second apart.
+    async fn seed_window(store: &SqliteStore, day_start: i64, n: usize, app: &str) -> Vec<i64> {
         let mut ids = Vec::new();
         for i in 0..n {
             let at = day_start + (i as i64) * 1000;
@@ -2550,8 +2379,8 @@ mod tests {
                     height: 1080,
                     image_path: format!("frames/{at}.jpg"),
                     content_hash: format!("h{at}"),
-                    app_hint: None,
-                    window_title: None,
+                    app_hint: Some(app.into()),
+                    window_title: Some("main.rs".into()),
                     browser_url: None,
                     capture_trigger: None,
                 })
@@ -2589,8 +2418,8 @@ mod tests {
                     height: 1080,
                     image_path: format!("frames/{at}.jpg"),
                     content_hash: format!("h{at}"),
-                    app_hint: None,
-                    window_title: None,
+                    app_hint: Some("Code".into()),
+                    window_title: Some("main.rs".into()),
                     browser_url: None,
                     capture_trigger: None,
                 })
@@ -2737,12 +2566,29 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(memory.frame_ids, expected);
-        assert_eq!(memory.frame_ids, manual.frame_ids);
+        // A cited report reads window by window, so only the set is the same.
+        let sorted = |ids: &[i64]| ids.iter().copied().collect::<BTreeSet<i64>>();
+        assert_eq!(sorted(&memory.frame_ids), sorted(&expected));
+        assert_eq!(sorted(&memory.frame_ids), sorted(&manual.frame_ids));
         assert_eq!(memory.frames_sampled, manual.frames_sampled);
         assert_eq!(memory.periods_covered, manual.periods_covered);
-        assert!(memory.markdown.contains("1970-01-02T00:00:00+00:00"));
-        assert!(memory.markdown.contains("Explicitly evidenced decisions"));
+        let headings: Vec<&str> = memory
+            .markdown
+            .lines()
+            .filter_map(|line| line.strip_prefix("## "))
+            .collect();
+        assert_eq!(
+            headings,
+            [
+                REPORT_TIME_HEADING,
+                REPORT_ACTIVITY_HEADING,
+                REPORT_ITEMS_HEADING
+            ]
+        );
+        assert!(!memory.no_cited_line);
+        // The recall report keeps its free prose behind the same computed section.
+        assert!(manual.markdown.starts_with("## Estimated time on screen"));
+        assert!(manual.no_cited_line, "the fake's prose names no frame");
     }
 
     #[tokio::test]
@@ -3365,57 +3211,24 @@ mod tests {
 
     /// `03 §8e`: one cited item does not license the rest. A document-level match is not
     /// enough — the service must refuse the synthesis as `GENERATION_FAILED`.
+    /// `03 §8e`, A167 Q6: an uncited line is removed and counted; the week only fails when no
+    /// cited line is left.
     #[tokio::test]
-    async fn weekly_uncited_item_is_generation_failed() {
+    async fn weekly_removes_uncited_lines_and_fails_only_without_a_cited_one() {
         let store = SqliteStore::open_in_memory().unwrap();
-        let (start, end) = week_bounds();
-        let dates = week_dates();
-        // No live evidence, so both days are carried as saved prose; the answer below is
-        // the markdown the final pass produces, and only its first item is cited.
-        let runs: Vec<ReportRun> = (0..2)
-            .map(|offset| {
-                let day_start = start + offset as i64 * DAY_MS;
-                weekly_run(
-                    &format!("daily-{}", dates[offset]),
-                    day_start,
-                    day_start + DAY_MS,
-                    &dates[offset],
-                    Vec::new(),
-                    false,
-                    ReportOutcome::Ok,
-                )
-            })
-            .collect();
-        for run in &runs {
-            store.create_report_run(run.clone()).await.unwrap();
-        }
-        let markdown = format!(
-            "## Activity\n\n- shipped the parser (daily run {})\n- reviewed the queue\n",
-            runs[0].run_id
-        );
-        assert!(
-            !weekly_cites_consumed_daily(&markdown, &runs),
-            "one cited item must not satisfy the check for the whole document"
-        );
-        let answer = Arc::new(FixedMarkdownAnswer(markdown));
-        let result = execute_weekly(
-            &store,
-            WeeklyExecutionRequest {
-                start,
-                end,
-                timezone: "Etc/UTC",
-                config: cfg(),
-            },
-            move || {
-                let answer = answer.clone();
-                async move { Ok(answer as Arc<dyn AnswerProvider>) }
-            },
-            None,
-            &AtomicBool::new(false),
-        )
-        .await;
-        let Err(err) = result else {
-            panic!("an uncited promotable item must not be saved as a successful synthesis");
+        let (start, end) = ok_week(&store, 2).await;
+        let mixed = FixedMarkdownAnswer("- [frame 1] shipped the parser\n- reviewed it".into());
+        let mut mixed_week = week(&store, Arc::new(mixed), start, end).await.unwrap();
+        let output = &mut mixed_week.output;
+        assert!(output
+            .markdown
+            .contains("shipped the parser [frame 1] (daily run daily-"));
+        assert!(!output.markdown.contains("reviewed it"));
+        assert!(!output.no_cited_line);
+
+        let uncited = week(&store, Arc::new(UncitedAnswer), start, end).await;
+        let Err(err) = uncited else {
+            panic!("a week without one cited line must not be saved");
         };
         assert_eq!(err.code, "GENERATION_FAILED");
         assert!(err.message.contains("did not cite"));
@@ -3753,7 +3566,11 @@ mod tests {
         assert_ne!(execution.output.mode, ReportMode::Empty);
         assert_eq!(execution.missing_local_dates, week_dates()[1..].to_vec());
         assert_eq!(execution.daily_run_ids, vec![format!("daily-{date}")]);
-        assert!(calls.load(Ordering::Relaxed) > 0);
+        // The measured day is stated by code and cites its run; there is nothing to read.
+        assert!(execution.output.markdown.contains(&format!(
+            "- {date}: No screen content was captured. (daily run daily-{date})"
+        )));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 
     #[tokio::test]
@@ -3853,12 +3670,7 @@ mod tests {
         assert_eq!(execution.output.periods_covered, 5);
         assert_eq!(execution.output.frames_summarized, 10);
         assert!(!execution.output.truncated);
-        for heading in [
-            "Activity",
-            "Explicitly evidenced decisions",
-            "Open questions",
-            "Next steps",
-        ] {
+        for heading in [REPORT_ACTIVITY_HEADING, REPORT_ITEMS_HEADING] {
             assert!(
                 execution.output.markdown.contains(heading),
                 "weekly framing missing heading {heading}"
@@ -4114,55 +3926,6 @@ mod tests {
         assert_eq!(execution.daily_run_ids.len(), 2);
     }
 
-    /// Records every summarize call's full model input (system + instruction + context
-    /// texts/ids) and answers with prose that cites the fixture daily runs it was given —
-    /// a stand-in for a model that follows the weekly citation rule.
-    struct WeeklyCaptureAnswer {
-        seen: std::sync::Mutex<Vec<String>>,
-        cite: Vec<String>,
-    }
-
-    impl WeeklyCaptureAnswer {
-        /// Everything the provider received across its calls, joined.
-        fn input(&self) -> String {
-            self.seen.lock().unwrap().join("\n---\n")
-        }
-    }
-
-    #[async_trait]
-    impl AnswerProvider for WeeklyCaptureAnswer {
-        async fn answer(
-            &self,
-            _query: &str,
-            _context: &[RetrievedChunk],
-            _opts: AnswerOpts,
-            _tx: tokio::sync::mpsc::Sender<AnswerDelta>,
-        ) -> Result<()> {
-            Ok(())
-        }
-        async fn summarize(
-            &self,
-            system: &str,
-            instruction: &str,
-            context: &[RetrievedChunk],
-            _opts: AnswerOpts,
-        ) -> Result<(String, Vec<i64>)> {
-            let cited: Vec<i64> = context.iter().map(|c| c.frame_id).collect();
-            let rendered: Vec<String> = context
-                .iter()
-                .map(|c| format!("[{}] {}", c.frame_id, c.text))
-                .collect();
-            self.seen
-                .lock()
-                .unwrap()
-                .push(format!("{system}\n{instruction}\n{}", rendered.join("\n")));
-            Ok((
-                format!("Weekly synthesis citing {}.", self.cite.join(", ")),
-                cited,
-            ))
-        }
-    }
-
     /// Adversarial prose: cites no consumed daily run at all.
     struct UncitedAnswer;
 
@@ -4185,10 +3948,10 @@ mod tests {
             &self,
             _system: &str,
             _instruction: &str,
-            _context: &[RetrievedChunk],
+            context: &[RetrievedChunk],
             _opts: AnswerOpts,
         ) -> Result<(String, Vec<i64>)> {
-            Ok((self.0.clone(), Vec::new()))
+            Ok((self.0.clone(), context.iter().map(|c| c.frame_id).collect()))
         }
     }
 
@@ -4207,99 +3970,81 @@ mod tests {
             &self,
             _system: &str,
             _instruction: &str,
-            _context: &[RetrievedChunk],
+            context: &[RetrievedChunk],
             _opts: AnswerOpts,
         ) -> Result<(String, Vec<i64>)> {
             Ok((
                 "The week had activity and next steps, supported by no cited run.".to_string(),
-                Vec::new(),
+                context.iter().map(|c| c.frame_id).collect(),
             ))
         }
     }
 
     #[tokio::test]
-    async fn weekly_collapse_path_carries_daily_run_provenance() {
+    async fn weekly_lines_carry_the_date_and_daily_run_of_their_day() {
         let store = SqliteStore::open_in_memory().unwrap();
-        let (start, end) = week_bounds();
-        // A light week — two frames a day, 14 total, below `map_reduce_min_frames` — takes
-        // the single-pass collapse, where per-day labels are never sent as model nodes.
-        let mut run_ids = Vec::new();
-        for offset in 0..7usize {
-            let day_start = start + offset as i64 * DAY_MS;
-            let date = week_dates()[offset].clone();
-            let frames = seed_day(&store, day_start + 1_000, 2).await;
-            let run_id = format!("daily-{date}");
-            store
-                .create_report_run(weekly_run(
-                    &run_id,
-                    day_start,
-                    day_start + DAY_MS,
-                    &date,
-                    frames,
-                    false,
-                    ReportOutcome::Ok,
-                ))
-                .await
-                .unwrap();
-            run_ids.push(run_id);
-        }
-        let capture = Arc::new(WeeklyCaptureAnswer {
-            seen: std::sync::Mutex::new(Vec::new()),
-            cite: vec![run_ids[0].clone(), run_ids[6].clone()],
+        let (start, end) = ok_week(&store, 2).await;
+        let answer = Arc::new(FakeAnswer {
+            calls: Arc::new(AtomicUsize::new(0)),
+            big: false,
         });
-        let provider = capture.clone();
-        let execution = execute_weekly(
-            &store,
-            WeeklyExecutionRequest {
-                start,
-                end,
-                timezone: "Etc/UTC",
-                config: cfg(),
-            },
-            move || {
-                let provider = provider.clone();
-                async move { Ok(provider as Arc<dyn AnswerProvider>) }
-            },
-            None,
-            &AtomicBool::new(false),
-        )
-        .await
-        .unwrap();
-        // The collapse path ran (one pass, no map nodes)...
-        assert_eq!(execution.output.mode, ReportMode::SinglePass);
-        // ...and the model input the provider received carries every consumed day's local
-        // date and daily run id, so the framing's citation demand is satisfiable.
-        let input = capture.input();
-        for (offset, run_id) in run_ids.iter().enumerate() {
-            assert!(
-                input.contains(&week_dates()[offset]),
-                "model input must carry consumed day {offset}"
-            );
-            assert!(
-                input.contains(run_id.as_str()),
-                "model input must carry consumed daily run id {run_id}"
-            );
+        let output = week(&store, answer, start, end).await.unwrap().output;
+        for date in week_dates() {
+            let line = output
+                .markdown
+                .lines()
+                .find(|line| line.starts_with(&format!("- {date} ")))
+                .unwrap_or_else(|| panic!("no line for {date}"));
+            assert!(line.ends_with(&format!("(daily run daily-{date})")));
         }
-        // A synthesis citing no consumed daily run (adversarial prose) is refused on the
-        // §8c generation-failure path — never persisted as OK.
-        let result = execute_weekly(
-            &store,
-            WeeklyExecutionRequest {
-                start,
-                end,
-                timezone: "Etc/UTC",
-                config: cfg(),
-            },
-            || async { Ok(Arc::new(UncitedAnswer) as Arc<dyn AnswerProvider>) },
-            None,
-            &AtomicBool::new(false),
-        )
-        .await;
-        let Err(err) = result else {
-            panic!("uncited weekly prose must not be saved as a successful synthesis");
+    }
+
+    /// A line naming a day it does not cite cannot be saved, and one such line must not fail
+    /// the whole week.
+    #[tokio::test]
+    async fn weekly_drops_a_line_that_names_another_day() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let (start, end) = ok_week(&store, 2).await;
+        // Day two owns frames 3 and 4, which no number in the line repeats.
+        let other = &week_dates()[1];
+        let answer = FixedMarkdownAnswer(format!(
+            "- [frame 1] prepared the plan\n- [frame 1] moved to {other}"
+        ));
+        let output = week(&store, Arc::new(answer), start, end)
+            .await
+            .unwrap()
+            .output;
+        assert!(output.markdown.contains("prepared the plan"));
+        assert!(!output.markdown.contains("moved to"));
+        assert!(output.items_removed >= 1);
+    }
+
+    #[test]
+    fn a_pruned_day_keeps_its_saved_activity_lines() {
+        let date = &week_dates()[0];
+        let run = |markdown: &str, outcome| {
+            let mut run = weekly_run("daily-1", 0, DAY_MS, date, Vec::new(), false, outcome);
+            run.result.as_mut().unwrap().markdown = markdown.into();
+            saved_day_bullets(&run, date)
         };
-        assert_eq!(err.code, "GENERATION_FAILED");
-        assert!(err.message.contains("did not cite"));
+        assert_eq!(
+            run(
+                "## Estimated time on screen\n\n- not this\n\n## Activity\n\n- did it [frame 3]\n\n\
+                 ## Possible decisions and follow-ups\n\n- nor this",
+                ReportOutcome::Ok
+            ),
+            [format!("{date}: did it [frame 3] (daily run daily-1)")]
+        );
+        // Older reports named the section freely.
+        assert_eq!(
+            run(
+                "## Key activities by time\n\n- did it\n\n## Open questions\n\n- nor this",
+                ReportOutcome::Ok
+            ),
+            [format!("{date}: did it (daily run daily-1)")]
+        );
+        assert!(run("Prose only.", ReportOutcome::Ok)[0].contains("no longer stored"));
+        assert!(run("Nothing.", ReportOutcome::NoData)[0].contains("No screen content"));
     }
 
     #[tokio::test]
@@ -4573,7 +4318,7 @@ mod tests {
         }
         async fn summarize(
             &self,
-            _system: &str,
+            system: &str,
             instruction: &str,
             context: &[RetrievedChunk],
             _opts: AnswerOpts,
@@ -4583,7 +4328,9 @@ mod tests {
                 .expect("instruction log")
                 .push(instruction.to_string());
             let cited: Vec<i64> = context.iter().map(|c| c.frame_id).collect();
-            Ok((format!("[{} frames]", context.len()), cited))
+            let reply = cited_reply(system, context)
+                .unwrap_or_else(|| format!("[{} frames]", context.len()));
+            Ok((reply, cited))
         }
     }
 
@@ -4749,8 +4496,7 @@ mod tests {
         let base = final_instruction(
             ReportRange::Daily,
             None,
-            insight.window_start,
-            insight.window_end,
+            &window_text(insight.window_start, insight.window_end, None),
         );
         assert_eq!(
             instruction_with_insights(base.clone(), &block),
@@ -4936,7 +4682,7 @@ mod tests {
         // An empty slice renders nothing at all — not even the header — and an empty block
         // never changes an instruction.
         assert_eq!(insights_context(&[]), "");
-        let base = final_instruction(ReportRange::Daily, None, 0, DAY_MS);
+        let base = final_instruction(ReportRange::Daily, None, &window_text(0, DAY_MS, None));
         assert_eq!(instruction_with_insights(base.clone(), ""), base);
 
         // The prompt a zero-insight window assembles is byte-identical to the instruction
@@ -4949,7 +4695,14 @@ mod tests {
         let answer = RecordingAnswer {
             instructions: instructions.clone(),
         };
-        for range in [ReportRange::Daily, ReportRange::MemoryDaily] {
+        let window = window_text(0, DAY_MS, None);
+        for (range, framing) in [
+            (
+                ReportRange::Daily,
+                final_instruction(ReportRange::Daily, None, &window),
+            ),
+            (ReportRange::MemoryDaily, activity_instruction(&window)),
+        ] {
             instructions.lock().expect("instruction log").clear();
             let output = generate_report(
                 &store,
@@ -4967,12 +4720,13 @@ mod tests {
             .unwrap();
             assert!(output.passes > 0, "the seeded window must reach the model");
             let seen = instructions.lock().expect("instruction log").clone();
-            assert_eq!(seen.len(), 1, "five frames collapse to one final pass");
-            assert_eq!(
-                seen[0],
-                final_instruction(range, None, 0, DAY_MS),
-                "zero insights must leave the framing byte-identical"
-            );
+            assert_eq!(seen.len(), 1, "five frames of one window need one pass");
+            if range == ReportRange::Daily {
+                assert_eq!(
+                    seen[0], framing,
+                    "zero insights must leave the framing byte-identical"
+                );
+            }
             // Length, not text: the instruction carries frame ids, and a panic message is a log
             // sink (`07:447`).
             assert!(
@@ -4981,69 +4735,6 @@ mod tests {
                 seen[0].len()
             );
         }
-
-        // The weekly synthesis is pinned the same way: a week whose saved dailies carry no
-        // renderable insight is framed exactly as the framing + consumed manifest this seam
-        // predates.
-        let (week_start, week_end) = week_bounds();
-        let dates = week_dates();
-        let week_store = SqliteStore::open_in_memory().unwrap();
-        let runs: Vec<ReportRun> = (0..2)
-            .map(|offset| {
-                let day_start = week_start + offset as i64 * DAY_MS;
-                weekly_run(
-                    &format!("daily-{}", dates[offset]),
-                    day_start,
-                    day_start + DAY_MS,
-                    &dates[offset],
-                    Vec::new(),
-                    false,
-                    ReportOutcome::Ok,
-                )
-            })
-            .collect();
-        for run in &runs {
-            week_store.create_report_run(run.clone()).await.unwrap();
-        }
-        instructions.lock().expect("instruction log").clear();
-        let week_output = generate_weekly_synthesis(
-            &week_store,
-            &answer,
-            &runs,
-            week_start,
-            week_end,
-            "Etc/UTC",
-            cfg(),
-            None,
-            &AtomicBool::new(false),
-        )
-        .await
-        .unwrap();
-        assert!(week_output.passes > 0, "the week must reach the model");
-        let weekly = instructions.lock().expect("instruction log").clone();
-        assert_eq!(weekly.len(), 1, "two saved-prose days need one final pass");
-        let labels: Vec<String> = runs
-            .iter()
-            .map(|run| {
-                let sessions: Vec<i64> = run
-                    .result
-                    .as_ref()
-                    .map(|result| result.session_ids.clone())
-                    .unwrap_or_default();
-                weekly_day_label(&run.local_date, &run.run_id, &sessions)
-            })
-            .collect();
-        let week_label = crate::memory_schedule::week_label("Etc/UTC", week_start).unwrap();
-        assert_eq!(
-            weekly[0],
-            format!(
-                "{}\n\n{}",
-                weekly_final_instruction(&week_label, week_start, week_end),
-                weekly_manifest(&labels)
-            ),
-            "zero insights must leave the weekly framing byte-identical"
-        );
-        assert!(!weekly[0].contains("Insights recorded for this window"));
     }
 
     #[tokio::test]
@@ -5115,7 +4806,7 @@ mod tests {
         // The pre-change framing survives verbatim as the prefix, and the block follows it
         // after a blank line — the exact text the renderer produces from what the store read
         // back for this window.
-        let base = final_instruction(ReportRange::Daily, None, 0, DAY_MS);
+        let base = final_instruction(ReportRange::Daily, None, &window_text(0, DAY_MS, None));
         // Report sizes, not the prompt: it renders session ids (`07:447`).
         assert!(
             seen[0].starts_with(&base),
@@ -5244,8 +4935,10 @@ mod tests {
     }
 
     fn stage_of(system: &str) -> &'static str {
-        if system == MAP_SYSTEM_PROMPT {
+        if system == MAP_SYSTEM_PROMPT || system == NOTES_SYSTEM_PROMPT {
             "map"
+        } else if system == SELECT_SYSTEM_PROMPT {
+            "select"
         } else if system == REDUCE_SYSTEM_PROMPT {
             "reduce"
         } else {
@@ -5352,9 +5045,8 @@ mod tests {
                 return Ok(("  \n".to_string(), Vec::new()));
             }
             let cited: Vec<i64> = context.iter().map(|c| c.frame_id).collect();
-            let text = self
-                .reply
-                .clone()
+            let text = cited_reply(system, context)
+                .or_else(|| self.reply.clone())
                 .unwrap_or_else(|| format!("[{} items]", context.len()));
             Ok((text, cited))
         }
@@ -5409,27 +5101,44 @@ mod tests {
         assert_eq!(week.iter().sum::<u32>(), 7 * (200 / 7));
     }
 
-    #[test]
-    fn thinning_keeps_the_floor_and_spreads_evenly() {
-        let chunks: Vec<RetrievedChunk> = (0..10)
-            .map(|i| RetrievedChunk {
-                frame_id: i,
-                text: format!("frame {i}"),
-                score: 0.0,
-                captured_at: i,
-                session: None,
-                label: traits::ChunkLabel::Frame,
+    /// `count` text-bearing captures of one window, a second apart.
+    fn window_rows_of(app: &str, first_id: i64, start: i64, count: i64) -> Vec<ReportFrame> {
+        (0..count)
+            .map(|index| ReportFrame {
+                frame_id: first_id + index,
+                captured_at: start + index * 60_000,
+                monitor_index: 0,
+                app_hint: Some(app.into()),
+                window_title: Some("main".into()),
+                text_len: 100,
+                focus: traits::FrameFocus::Here,
             })
-            .collect();
-        let kept: Vec<i64> = thin_evenly(&chunks, 4).iter().map(|c| c.frame_id).collect();
-        assert_eq!(kept, vec![0, 3, 6, 9]);
-        let groups = vec![Group {
-            label: "day 1".into(),
-            chunks: chunks.clone(),
-        }];
+            .collect()
+    }
+
+    #[test]
+    fn selection_shrinks_to_the_floor_and_keeps_a_frame_per_window_until_it_cannot() {
+        let mut rows = window_rows_of("Code", 1, 0, 30);
+        rows.extend(window_rows_of("chrome", 100, 1_800_000, 10));
+        let active = active_periods(&rows, &[(0, DAY_MS)], FactsConfig::from(&cfg()), &cfg());
+        let periods: Vec<CitedPeriod> = active.into_iter().map(|(_, period)| period).collect();
+        let frames = |selected: &[Vec<WindowGroup>]| -> usize {
+            selected.iter().flatten().map(|g| g.frames.len()).sum()
+        };
         // A plan that never fits returns the floor sample, never fewer frames.
-        let floor = thin_to_pass_budget(groups, |_| MAX_REPORT_PASSES + 1);
-        assert_eq!(floor[0].chunks.len(), MIN_FRAMES_PER_PERIOD as usize);
+        for merge_first in [true, false] {
+            let floor = select_periods(&periods, merge_first, |_| usize::MAX);
+            assert_eq!(frames(&floor), MIN_FRAMES_PER_PERIOD as usize);
+        }
+        // Lowering a quota alone keeps both windows.
+        let ten = select_periods(&periods, false, |selected| {
+            if frames(selected) > 10 {
+                usize::MAX
+            } else {
+                1
+            }
+        });
+        assert_eq!(ten[0].len(), 2);
     }
 
     #[tokio::test]
@@ -5582,6 +5291,8 @@ mod tests {
         let error = daily(&store, &answer, 0, DAY_MS, cfg()).await.unwrap_err();
         assert!(is_blank_final_pass(&error));
         assert_eq!(answer.stages(), vec!["final", "final"], "retried once");
+        // A second window, so the durable report needs an activity pass after its notes.
+        seed_window(&store, 3_600_000, 5, "chrome").await;
         let service = crate::report_service::execute(
             &store,
             crate::report_service::ReportExecutionRequest {
@@ -5791,27 +5502,6 @@ mod tests {
         assert_eq!(output.blank_passes, 1);
         assert_eq!(output.frames_unsummarized, 3);
         assert!(output.truncated);
-    }
-
-    #[tokio::test]
-    async fn weekly_blank_reduce_never_yields_empty_node() {
-        let store = SqliteStore::open_in_memory().unwrap();
-        let (start, end) = ok_week(&store, 3).await;
-        let mut scripted = ScriptedAnswer::new(|_, stage| stage == "reduce");
-        scripted.reply = Some("lorem ".repeat(700));
-        scripted.strict = false;
-        let scripted = Arc::new(scripted);
-        let execution = week(&store, scripted.clone(), start, end).await;
-        for record in scripted.records().iter().filter(|r| r.stage != "map") {
-            assert!(record.context.iter().all(|text| !text.trim().is_empty()));
-        }
-        assert!(scripted.records().iter().any(|r| r.stage == "reduce"));
-        // The weekly's citation gate may still refuse the synthesized prose; when it saves,
-        // the blank reduce is a named loss.
-        if let Ok(execution) = execution {
-            assert!(execution.output.blank_passes >= 1);
-            assert!(execution.output.truncated);
-        }
     }
 
     #[tokio::test]
