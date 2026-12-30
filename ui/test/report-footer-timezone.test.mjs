@@ -234,3 +234,15 @@ test("savedRunFooterScope carries the run's persisted zone and window", () => {
     ),
   );
 });
+
+test("the footer carries the uncited mark into Copy and Download", () => {
+  const marked = { ...reportResponse(TOKYO_DAY), uncited: true };
+  assert.match(
+    buildReportFooter(marked, null, "0.4.1"),
+    /points to no capture, not checkable/,
+  );
+  assert.doesNotMatch(
+    buildReportFooter(reportResponse(TOKYO_DAY), null, "0.4.1"),
+    /points to no capture/,
+  );
+});
