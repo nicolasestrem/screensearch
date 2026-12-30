@@ -80,7 +80,7 @@ per-phase work pointer that used to sit here is preserved in `specs/archive/01_S
 defined past 0.4.5** — no next arc is approved yet, so stop and ask before starting any other arc
 work (`§5`). The per-increment pointers below stay valid for follow-up work on those areas.
 
-**Report quality arc (design approved 2026-12-30):** Part 1 repairs the report step in place. Read
+**Report quality arc (Part 1 approved 2026-12-30, A167):** Part 1 repairs the report step in place. Read
 `06` #173-#176 and block A167, then `03 §8b`, `§8c`, `§8d` and `§8e`. A167 is a proposal: write no
 product code before the maintainer approves it (Q7 and Q8 are decided, Q1 to Q6 are open; the
 measurements behind them are in A167). `docs/TESTING.md` describes the replay tool. Part 2 (a report writer chosen from a model server

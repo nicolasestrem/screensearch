@@ -48,20 +48,21 @@ Rows #154–#168 ship in v0.4.7 (archived with their A-blocks) and row #170 in v
 |---|---|---|---|---|---|
 | 172 | P1 | The desktop updater resolves `zip` 4.6.1. | Dependabot #45–47, `03` §11b | Upgrade `tauri-plugin-updater` to 2.14.1 and keep the resolver on the Tauri 2.12 series. The updater and inference share `zip` 9.9.0. | Candidate fix. Locked Cargo resolution verified. Windows CI build and test passed on `3d10b14` (Actions run 52147796730). A signed old-to-new update installation has not been observed (`07`). |
 
-## 2026-12-30 report quality arc, Part 1 (proposed, not approved)
+## 2026-12-30 report quality arc, Part 1 (approved, in progress)
 
 The maintainer approved the arc's design on 2026-12-30: repair the report step first, a report
 writer chosen from a model server on this PC later (its own amendment), two extra report types
-after that. The rows and A167 below are the Part 1 amendment proposal. No product code is written
-before the maintainer approves A167. State on 2026-12-30: Q7 and Q8 are decided, Q1 to Q6 are open,
-and A167 as a whole is not approved.
+after that. The rows and A167 below are the Part 1 amendment. **The maintainer approved A167 on
+2026-12-30** with the recommended answer, (a), to each of Q1 to Q8, including the cap of 10 lines, the
+`## Log` target for promoted lines and code-written headings. Pushing the finished work, the PR and
+the merge each still need the maintainer's word.
 
 | # | Priority | Issue | Source (spec §, file:line) | Fix | Status |
 |---|---|---|---|---|---|
-| 173 | P1 | **Memory reports come out empty or thin although captured data is fine.** The model reads bare text under `[frame N]` with no clock time, app or window; frames are picked evenly by row rank; and in a map-reduce run the final pass sees section numbers instead of frame ids, so it cannot cite. | `03 §8b`, `§8c`, `§8e`; `crates/traits/src/domain.rs:601`; `crates/store/src/frames.rs:67`; `crates/kernel/src/reports.rs:2016` | A167 (a), (b), (c), (d), (h) | proposed |
-| 174 | P1 | **A report that says "no activity" over captured frames is saved as OK.** OK counts frames only; the text is never looked at. | `03 §8c` Coverage outcome; `src-tauri/src/memory.rs:1217`; `src-tauri/src/memory_telegram.rs:107` | A167 (e), (g) | proposed |
-| 175 | P2 | **A 30-day insight is attached to a one-day report.** Rows are selected by overlap with the generation window, and every generated row carries the same 30-day window. | `crates/kernel/src/reports.rs:2287`; `crates/store/src/insights.rs:277`; `crates/kernel/src/insights.rs:46` | A167 (f) | proposed |
-| 176 | P2 | **Text from the second monitor is reported under the focused window's title.** Capture reads one foreground app and title per cycle and stores them on every monitor's frame. Frame 47079 (monitor 1) carries the title of the window on monitor 0. | `crates/capture/src/lib.rs:568,674`; `crates/textfilter/src/lib.rs:170` | A167 (c): the report stops trusting those labels, using stored span roles. The capture side is recorded in `07`. | proposed |
+| 173 | P1 | **Memory reports come out empty or thin although captured data is fine.** The model reads bare text under `[frame N]` with no clock time, app or window; frames are picked evenly by row rank; and in a map-reduce run the final pass sees section numbers instead of frame ids, so it cannot cite. | `03 §8b`, `§8c`, `§8e`; `crates/traits/src/domain.rs:601`; `crates/store/src/frames.rs:67`; `crates/kernel/src/reports.rs:2016` | A167 (a), (b), (c), (d), (h) | approved 2026-12-30, in progress |
+| 174 | P1 | **A report that says "no activity" over captured frames is saved as OK.** OK counts frames only; the text is never looked at. | `03 §8c` Coverage outcome; `src-tauri/src/memory.rs:1217`; `src-tauri/src/memory_telegram.rs:107` | A167 (e), (g) | approved 2026-12-30, in progress |
+| 175 | P2 | **A 30-day insight is attached to a one-day report.** Rows are selected by overlap with the generation window, and every generated row carries the same 30-day window. | `crates/kernel/src/reports.rs:2287`; `crates/store/src/insights.rs:277`; `crates/kernel/src/insights.rs:46` | A167 (f) | approved 2026-12-30, in progress |
+| 176 | P2 | **Text from the second monitor is reported under the focused window's title.** Capture reads one foreground app and title per cycle and stores them on every monitor's frame. Frame 47079 (monitor 1) carries the title of the window on monitor 0. | `crates/capture/src/lib.rs:568,674`; `crates/textfilter/src/lib.rs:170` | A167 (c): the report stops trusting those labels, using stored span roles. The capture side is recorded in `07`. | approved 2026-12-30, in progress |
 
 #### A167: report repair (rows #173–#176)
 
@@ -170,7 +171,7 @@ daily does today.
 `03 §8` settings table, three file-only rows: `reports.dwell_cap_secs` (120, clamp 10..=600),
 `reports.group_min_secs` (120, clamp 0..=3600), `reports.windows_per_app` (3, clamp 1..=20).
 
-**Decisions needed (recommendation first)**
+**Decisions (all ruled (a) by the maintainer, 2026-12-30)**
 
 - **Q1, Recall on-demand reports and session recaps.** They write free prose without the Activity
   and item headings. (a) **They get (a), (b), (c) and (f); a reply that cites no shown frame at all is
@@ -199,7 +200,7 @@ daily does today.
   weekly material change with it. (b) Leave the three sections empty until a stronger model writes
   the report (Part 2). (c) Keep the three headings and accept the noise. The cap of 10 lines, the
   `## Log` target for promoted lines and code-written headings are the agent's proposals under this
-  choice. The maintainer has not ruled on them and none is measured.
+  choice. The maintainer approved them with A167; none is measured.
 - **Q8, quotes in the saved report. DECIDED 2026-12-30 by the maintainer: (a).** They are screen text,
   so they also reach the vault file and anyone who can read saved reports over the API. (a) **Shown
   in the saved report, never in Telegram.** (b) Used for the check only and not saved.
