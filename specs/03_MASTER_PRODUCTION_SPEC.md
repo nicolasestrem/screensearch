@@ -1973,11 +1973,14 @@ Obsidian folder settings (`memory.*`, owned by those sections and not counted in
 | `privacy.excluded_apps` | `["1Password","KeePass","Bitwarden"]` | UI | Privacy | Skip the frame when the foreground app matches. |
 | `privacy.pause_on_lock` | `true` | UI | Privacy | Pause capture while the session is locked. |
 | `reports.daily_top_k` | `40` | UI | Intelligence | Per-period sampled-frame target (one local day = one period); clamp 1..=1000; never capped by `reports.weekly_top_k` for a single-period window (`§8b`). |
+| `reports.dwell_cap_secs` | `120` | file-only | advanced.toml | Clamp 10..=600; the longest gap between two captures that counts as time on screen (`§8b` Computed section). |
 | `reports.first_token_timeout_secs` | `120` | file-only | advanced.toml | Clamp 10..=600; a report pass with no SSE piece (reasoning or content; response headers alone do not count) this long after dispatch fails and is retried once (`§8b`). Ask is unaffected. |
+| `reports.group_min_secs` | `120` | file-only | advanced.toml | Clamp 0..=3600; the estimated time below which a window or app shares a group and a table row (`§8b`). |
 | `reports.map_reduce_min_frames` | `20` | file-only | advanced.toml | Frame count above which a range uses map-reduce (`§8b`); set at the worst-case single-pass fit so frames are batched, not dropped, before the 8192 answer context overflows: ~400 tok/frame × 20 ≈ 8192. |
 | `reports.reply_budget` | `2048` | file-only | advanced.toml | Clamp 256..=8192; per-pass reply reservation for every report pass (`§8b`), replacing the former hardcoded `REPORT_REPLY_BUDGET`; the effective value is capped at half the answer context (`effective_reply_budget`). |
 | `reports.run_deadline_secs` | `3600` | file-only | advanced.toml | Clamp 600..=21600; a daily or weekly run not finished this long after its claim settles FAILED/`GENERATION_FAILED` with a deadline message (`§8b`). Per attempt, not persisted. |
 | `reports.weekly_top_k` | `200` | file-only | advanced.toml | Summed sampled-frame cap for windows of two or more periods; clamp 1..=2000. |
+| `reports.windows_per_app` | `3` | file-only | advanced.toml | Clamp 1..=20; how many windows of one app get their own group (`§8b` Selection by window). |
 | `resume.min_dwell_secs` | `120` | file-only | advanced.toml | Min sustained-context dwell for where-was-i (`§7b`; D9 of 0.3.0). |
 | `retrieval.default_top_k` | `8` | UI | Intelligence | Replaces the hardcoded `ASK_TOP_K`; per-request override allowed. |
 | `sessions.gap_close_secs` | `120` | UI | Intelligence | Pass-1 micro gap close, retuned by the 11-day sweep (usage review 2026-08-01 §6.7); clamp 60..=3600. |
@@ -2087,11 +2090,47 @@ for that increment.
   - `sidecar.ctx_size` stays the existing power-user / hardware knob — **not** bumped by default.
   - *Sampling depth.* Each active period's quota is `reports.daily_top_k`. `reports.weekly_top_k`
     caps the summed quota only when the window has two or more periods; it never caps a
-    single-period (one local day) window. After hydration and before any model call, the engine
-    evenly thins each period's sample, keeping `MIN_FRAMES_PER_PERIOD` (3) per active period,
-    until the planned map + reduce + final passes fit `MAX_REPORT_PASSES` (64). The planned or
-    thinned sample is sampling, not truncation (`§8c` Coverage outcome). Planner and inference
-    packer reserve identical prompt costs, so every frame planned into a batch is packed.
+    single-period (one local day) window. Before any model call, the engine shrinks the
+    selection (below), keeping `MIN_FRAMES_PER_PERIOD` (3) per active period, until the planned
+    passes fit `MAX_REPORT_PASSES` (64). The selection is sampling, not truncation (`§8c`
+    Coverage outcome). Planner and inference packer reserve identical prompt costs, so every
+    frame planned into a batch is packed.
+  - *Selection by window* (amended 2026-12, `06` #173). Inside each active period, frames with usable text are grouped
+    by app and window. The period quota is shared between groups in proportion to their
+    estimated on-screen time (Computed section, below), at least one frame per group. Inside a
+    group the frames are spread over its time, and the one with the most text is taken from
+    each part. An app's `reports.windows_per_app` largest windows of at least
+    `reports.group_min_secs` get their own group; its other windows share one. Apps below
+    `reports.group_min_secs` share one "brief visits" group. A film or video window gets one
+    frame: its title names YouTube, Netflix, Prime Video, Twitch or Disney+, or the app is VLC.
+    Frames from another screen form their own group per period, with up to 3 frames. LockApp,
+    SearchHost, ShellHost, StartMenuExperienceHost and captures with no app are left out. Groups
+    are merged, smallest first, until the plan fits `MAX_REPORT_PASSES`; a Recall report, whose
+    passes follow the amount of text, lowers the quotas instead. Frames without text never use
+    quota. A focus-prompt report keeps its relevance search.
+  - *Computed section* (amended 2026-12, `06` #173). Every report opens with a section written by code, never by the
+    model: a table of app, window, estimated on-screen time, first and last local clock time.
+    Estimated on-screen time is the gap from one capture to the next, capped at
+    `reports.dwell_cap_secs`; what lies beyond the cap is unknown and is not counted. It is
+    labelled as an estimate. It is not a score, carries no percentage of a day, and makes no
+    claim about time without captures (`§7f.2`). What the selection leaves out is left out here
+    too. Windows below `reports.group_min_secs` are summed per app, and apps below it in one
+    row. The section has its own heading, outside the Activity and item headings, so promotion
+    and the citation check never read it as items.
+  - *Labelled material* (amended 2026-12, `06` #173). Each piece of text a report pass reads carries its frame id, app
+    and window title. The model never writes clock times: in a durable or weekly report, code
+    writes the local time of the cited frame in front of each line and puts the lines in time
+    order. A frame counts as showing the focused window when it has a `content`, `background` or
+    `system` span, or UI Automation text. A frame with only `unknown` spans shows another
+    screen: it is labelled "another screen" and never carries the focused window's app or title.
+    Summaries passed on to a later pass are given as notes that keep their frame ids; they are
+    never numbered as frames. The window is stated in local time and as exact bounds. Labels are
+    part of the prompt cost the planner and the packer share. Ask is unchanged.
+  - *Insights context* (amended 2026-12, `06` #175). An insight is given to a report only when
+    its own dates lie inside the report window: first and last touched for thread activity,
+    opened for an open loop, both sightings for a recurrence, the session and every neighbour
+    for a semantic neighbour, both ends for a resumption. The generation window of the row is
+    never used for this.
   - *Blank passes.* A map, reduce or final pass that returns blank answer text, or misses its
     first-data bound, is retried once with the same input; the retry counts in `passes`. A map
     pass still blank leaves its frames unsummarized. A reduce pass still blank carries its
@@ -2286,11 +2325,12 @@ It does not transfer ownership of prior notes or rewrite historical provenance.
 
 ### Local output and honest coverage
 
-**Coverage outcome.** Sampling is not loss: `frames_sampled` is the evenly spread sample the engine planned to read (`§8b`).
+**Coverage outcome.** Sampling is not loss: `frames_sampled` is the sample the engine planned to read (`§8b`).
 OK requires all of: every sampled frame summarized (`frames_summarized = frames_sampled`), every active period with usable text represented, and no stop at the pass ceiling.
 PARTIAL is real loss: sampled evidence left unsummarized, the pass ceiling reached, a pass still blank after its retry, recorded evidence no longer retained, or an in-progress range. `truncated` records only the engine's own losses (the first three of those) and the relevance path's search-cap hit; sampling never sets it.
-OK and PARTIAL write saved content; PARTIAL names the loss that occurred. NO_DATA writes a factual no-data note without a model. BLOCKED/FAILED write no daily note and remain visible in app status. Every OK/PARTIAL note states its sampled and summarized counts; sampling never implies exhaustive capture. Missing later evidence is disclosed, not silently treated as still available.
-The rule applies to runs generated after this amendment; saved outcomes are immutable and never recomputed. Runs enqueued under this rule carry `coverage_rule: 2` in their configuration snapshot, and their notes carry the optional frontmatter key `coverage_rule: 2` (additive with a default, like `requested_range`, so no frontmatter schema bump); its absence means the earlier rule.
+PARTIAL also covers one failure that is not loss (amended 2026-12, `06` #174): the written part reports no activity although frames were summarized. It is detected by structure, not by wording: no Activity bullet cites a frame the run showed to the model. The banner names that reason, the computed section is kept, `truncated` stays false, and there is no automatic retry.
+OK and PARTIAL write saved content; PARTIAL names its reason. NO_DATA writes a factual no-data note without a model. BLOCKED/FAILED write no daily note and remain visible in app status. Every OK/PARTIAL note states its sampled and summarized counts; sampling never implies exhaustive capture. Missing later evidence is disclosed, not silently treated as still available.
+The rule applies to runs generated after this amendment; saved outcomes are immutable and never recomputed. Runs enqueued under this rule carry `coverage_rule: 3` in their configuration snapshot, and their notes carry the optional frontmatter key `coverage_rule: 3` (additive with a default, like `requested_range`, so no frontmatter schema bump). `2` means the same rule without the no-activity reason; its absence means the earlier rule.
 
 Path: `<selected folder>/ScreenSearch/Daily/YYYY-MM-DD.md`; index:
 `<selected folder>/ScreenSearch/Index.md`. Atomic same-directory temporary write/replace with
@@ -2310,6 +2350,25 @@ frames_summarized; NO_DATA uses empty arrays and null model. Encode scalar strin
 Body headings cover activity, explicitly evidenced decisions, open questions and next steps;
 tentative screen text is never promoted into a commitment. Existing manual report prose stays
 compatible; the daily-memory output framing uses the actual dated window, never hardcoded today.
+
+**Cited lines (amended 2026-12, `06` #173).** A durable report is written in two steps. The model takes short notes per
+window; from the notes it writes the activity bullets. A long window writes its Activity in
+parts, so notes are not cut to fit one pass. Every Activity bullet cites, as `[frame N]`, a frame
+the run showed to the model; a bullet that does not is removed. A window with its own group that
+the written bullets leave out keeps its first note. Code writes the headings; the model writes only
+the lines under them. A report written by the built-in model has one item list, headed "Possible
+decisions and follow-ups", in place of the three item headings. It holds at most 10 lines. Every
+line carries the cited frame's local time and a short exact quote, and code checks that the quote
+stands in the cited frame's stored text (letters and digits only, case ignored). An item that
+fails either check is removed before saving, and the note states how many lines were removed. Items
+are taken from the window notes; a later pass may select among them but never rewrites them. A
+quote proves the words were on screen, not that they are a decision; the heading says "possible"
+for that reason. `cited_frame_ids` keeps its meaning: the frames the model was given, not the ids
+parsed from its text.
+
+On-demand Recall reports and session recaps keep their free prose. They get the selection, the
+computed section, the labels and the insights rule; `ReportResponse.uncited` marks a reply that
+names no frame it was given.
 
 ### Settings, upgrade and acceptance
 
@@ -2392,7 +2451,9 @@ unchanged. Redact Bot API request URLs, including token-bearing path segments, f
 ### Digest and receipts
 
 Derive a concise digest from `SavedReport.markdown` and its window/status/coverage; never invoke
-a second model. OK sends; PARTIAL sends with a prominent limitation. NO_DATA/BLOCKED/FAILED do
+a second model. OK sends; PARTIAL sends with a prominent limitation that names its reason. The
+computed section is sent as plain lines, not as a table. Item quotes are screen text and are never
+sent (amended 2026-12, `06` #174). NO_DATA/BLOCKED/FAILED do
 not send; persist skipped delivery with the precise reason. Mask supported patterns for API
 keys/bearer tokens/password assignments before output. State that masking is not comprehensive
 PII detection; existing capture exclusions remain relevant. Do not claim arbitrary secrets are
@@ -2518,10 +2579,15 @@ independent review and separate merge authorization.
   notes must still parse (`frontmatter_v1_still_parses`), with a typed parse/serialization
   roundtrip. `kind` defaults to `daily` when absent; the same coverage counts, RFC3339 UTC
   `window_start`/`window_end` and frame/session ID arrays as daily apply.
-- Headings: `Activity`, `Explicitly evidenced decisions`, `Open questions`, `Next steps` —
-  the daily headings with `Open questions` and `Next steps` added for cross-day synthesis
-  (`crates/kernel/src/reports.rs:786`). Every item cites frame/session/daily-run IDs;
-  tentative screen text is never stated as a commitment.
+- Headings (amended 2026-12, `06` #173): the daily ones, `Activity` and `Possible decisions and follow-ups`, behind the
+  computed section. The list is written from the dailies' recorded evidence under the same
+  checks (`§8c` Cited lines), never copied from the dailies' own lists. The computed section
+  covers the week and is computed from stored captures. Code writes the frame and daily-run IDs
+  behind every line; a line that cannot be traced to the day it names is removed and counted, and
+  the run fails only when no cited line is left. A day whose captures are gone contributes the
+  activity lines of its saved report, citing its run. Tentative screen text is never stated as a
+  commitment. Reports saved before this rule keep their headings `Activity`, `Explicitly
+  evidenced decisions`, `Open questions` and `Next steps`.
 
 ### Project note and promotion
 
@@ -2533,6 +2599,9 @@ independent review and separate merge authorization.
   write. No promotion without explicit confirmation; generated prose never enters a project
   note unreviewed, and rejected proposals are not persisted anywhere. No automatic edits to
   personal identity or existing knowledge pages.
+- Lines promoted from `Possible decisions and follow-ups` are appended under `## Log`, because the
+  list does not say which kind an item is. Reports with the three older item headings still promote
+  into `## Decisions`, `## Open questions` and `## Next steps` (amended 2026-12, `06` #173).
 - Fixed sections: `## Decisions`, `## Open questions`, `## Next steps`, `## Log`. Each
   appended entry carries its date, source `run_id`(s) and frame/session IDs; the note is an
   append-only ledger — existing lines are never rewritten, and the app appends only to
