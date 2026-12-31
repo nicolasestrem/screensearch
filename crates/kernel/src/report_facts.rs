@@ -21,6 +21,8 @@ pub(crate) const OTHER_SCREEN_FRAMES: usize = 3;
 /// Longest window title shown, in characters.
 const TITLE_CHARS: usize = 80;
 const MINUTE_MS: i64 = 60_000;
+/// Shortest time that gets its own row in the table of a week (`03 §8e`).
+const WEEKLY_ROW_MIN_MS: i64 = 5 * MINUTE_MS;
 
 /// Time knobs, from ReportConfig.
 #[derive(Debug, Clone, Copy)]
@@ -137,11 +139,24 @@ impl<'a> Facts<'a> {
     }
 
     fn key_of(&self, frame: &ReportFrame) -> Option<WindowKey> {
+        if is_left_out(frame) {
+            return None;
+        }
         if frame.focus == FrameFocus::Elsewhere {
-            let app = frame.app_hint.as_deref().unwrap_or_default();
-            return (app_id(app) != LOCK_APP).then_some(WindowKey::OtherScreen);
+            return Some(WindowKey::OtherScreen);
         }
         self.keys.get(&window_of(frame)?).cloned()
+    }
+}
+
+/// Whether reports leave this capture out whatever its text says (`03 §8b` Selection by
+/// window). The label of another screen's frame is not its own, so only the lock screen, which
+/// covers every monitor, leaves such a frame out.
+pub(crate) fn is_left_out(frame: &ReportFrame) -> bool {
+    if frame.focus == FrameFocus::Elsewhere {
+        app_id(frame.app_hint.as_deref().unwrap_or_default()) == LOCK_APP
+    } else {
+        window_of(frame).is_none()
     }
 }
 
@@ -387,11 +402,31 @@ fn sort_by_first_frame(groups: &mut [WindowGroup]) {
 
 /// The computed section, heading included, ending without a trailing newline. Empty string when
 /// nothing is left to list. The figures are an estimate, never a score or a share of the day
-/// (`03 §7f.2`), so there is no percentage and no total.
+/// (`03 §7f.2`), so there is no percentage and no total of the listed rows.
 pub(crate) fn computed_section(
     frames: &[ReportFrame],
     cfg: FactsConfig,
     timezone: Option<&str>,
+) -> String {
+    section_with_fold(frames, cfg, timezone, 0)
+}
+
+/// [`computed_section`] for a week, whose table would run to dozens of rows: those under
+/// [`WEEKLY_ROW_MIN_MS`] are only counted and summed in a closing line (`03 §8e`).
+pub(crate) fn weekly_computed_section(
+    frames: &[ReportFrame],
+    cfg: FactsConfig,
+    timezone: Option<&str>,
+) -> String {
+    section_with_fold(frames, cfg, timezone, WEEKLY_ROW_MIN_MS)
+}
+
+/// Rows under `fold_below_ms` go into one closing line, unless no row would be left to list.
+fn section_with_fold(
+    frames: &[ReportFrame],
+    cfg: FactsConfig,
+    timezone: Option<&str>,
+    fold_below_ms: i64,
 ) -> String {
     let facts = Facts::new(frames, cfg);
     let (Some(first), Some(last)) = (facts.frames.first(), facts.frames.last()) else {
@@ -407,6 +442,11 @@ pub(crate) fn computed_section(
         let brief = **key == WindowKey::BriefVisits;
         (brief, Reverse(time.est_ms), time.first_ms)
     });
+    let long = |(_, time): &(&WindowKey, &ScreenTime)| time.est_ms >= fold_below_ms;
+    let mut folded = Vec::new();
+    if rows.iter().any(long) {
+        (rows, folded) = rows.into_iter().partition(long);
+    }
     let mut section = format!(
         "## {REPORT_TIME_HEADING}\n\nThese times are estimated from the time between captures; \
          when two captures are more than {} seconds apart, the time beyond that is not counted, \
@@ -434,6 +474,21 @@ pub(crate) fn computed_section(
             duration(time.est_ms),
             local_clock(time.first_ms, timezone, with_date),
             local_clock(time.last_ms, timezone, with_date)
+        ));
+    }
+    if !folded.is_empty() {
+        let (rows, verb) = if folded.len() == 1 {
+            ("row", "is")
+        } else {
+            ("rows", "are")
+        };
+        let total: i64 = folded.iter().map(|(_, time)| time.est_ms).sum();
+        let about = if total < MINUTE_MS { "" } else { "about " };
+        section.push_str(&format!(
+            "\n\n{} {rows} under {} {verb} not listed; together {about}{}.",
+            folded.len(),
+            duration(fold_below_ms),
+            duration(total)
         ));
     }
     section
@@ -1167,5 +1222,62 @@ mod tests {
             rows(&computed_section(&frames, low_minimum, PARIS)).len(),
             16
         );
+    }
+
+    #[test]
+    fn a_week_folds_rows_under_five_minutes_into_one_line() {
+        let frames = day(&[
+            ("Code", "a", 6),
+            ("Code", "b", 5),
+            ("chrome", "c", 4),
+            ("slack", "d", 3),
+        ]);
+        let section = weekly_computed_section(&frames, CFG, PARIS);
+        assert_eq!(rows(&section).len(), 2, "{section}");
+        assert!(!section.contains("chrome") && !section.contains("slack"));
+        assert!(section.ends_with("|\n\n2 rows under 5 min are not listed; together about 7 min."));
+        // A day lists them all.
+        assert_eq!(rows(&computed_section(&frames, CFG, PARIS)).len(), 4);
+
+        let one = weekly_computed_section(&day(&[("Code", "a", 6), ("slack", "d", 3)]), CFG, PARIS);
+        assert!(
+            one.ends_with("1 row under 5 min is not listed; together about 3 min."),
+            "{one}"
+        );
+        // Half a minute reads "under 1 min", without "about".
+        let mut frames = day(&[("Code", "a", 6), ("slack", "d", 1)]);
+        let last = frames.len() - 1;
+        frames[last].captured_at -= MIN / 2;
+        let short = weekly_computed_section(&frames, CFG, PARIS);
+        assert!(short.ends_with("; together under 1 min."), "{short}");
+        // Nothing to fold, or nothing left to list: the table as it is.
+        for spans in [
+            &[("Code", "a", 6)][..],
+            &[("Code", "a", 4), ("slack", "d", 3)],
+        ] {
+            let frames = day(spans);
+            assert_eq!(
+                weekly_computed_section(&frames, CFG, PARIS),
+                computed_section(&frames, CFG, PARIS)
+            );
+        }
+    }
+
+    /// The two readings of "left out" must agree, or a day with something to read is reported empty.
+    #[test]
+    fn a_capture_is_left_out_exactly_when_it_has_no_group() {
+        for app in [
+            "LockApp",
+            "SearchHost",
+            "ShellHost",
+            "StartMenuExperienceHost",
+            " ",
+            "Code",
+        ] {
+            for frame in [frame(1, 0, app, "a"), other_screen(1, 0, app, "a")] {
+                let grouped = !window_groups(std::slice::from_ref(&frame), CFG).is_empty();
+                assert_eq!(is_left_out(&frame), !grouped, "{app} {:?}", frame.focus);
+            }
+        }
     }
 }

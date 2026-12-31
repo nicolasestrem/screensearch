@@ -124,7 +124,7 @@ for self-contained contracts and source-inspected inventory.
 ## 8. Status
 
 - **All context items decided.** License is **MIT**. Nothing outstanding.
-- **Current state (2026-12-07):** latest published release **v0.4.7** (tag `v0.4.7` on `15b1461`,
+- **Current state (2026-12-31):** latest published release **v0.4.8** (tag `v0.4.8` on `d5e5d8a`,
   2026-12-07), auto-update live since v0.3.2. DB **schema 15** (`crates/store/src/schema.rs:19`), created from one
   baseline (`03 §4`, 0.4.5 D2) with no migration chain: a database at any other version is refused
   untouched, and the dev-only `ssv2c-rebuild` tool carries a v13 history into the new file
@@ -134,11 +134,14 @@ for self-contained contracts and source-inspected inventory.
   Code-signing is the lone packaging follow-up (`03 §11b`). The app is a Rust workspace of
   **18 module crates** plus `src-tauri` (the Tauri composition root) and a React/TS UI.
 
+- **Merged on `main`, unreleased:** the report repair (`06` #173–#176; PR #200, `fc3fdcf`, 2026-12-30;
+  `03 §8b`/`§8c`/`§8e`).
+
 - **v0.4.8 (2026-12-07), a fix release:** dev builds never touch the Windows launch-at-login
   entry, and a release build re-points it at itself on launch (`06` #170, PR #192, `262a8bf`; `03 §7d`).
   The version bump, release notes (`docs/release-notes/v0.4.8.md`) and the 05–08 sweep
-  (`specs/archive/*.v0.4.8.md`, plus the `[0.4.7]`/`[0.4.6]` CHANGELOG sections) go through the
-  release PR; the tag `v0.4.8` goes on that PR's merge commit. Schema stays **15**, no migration, no
+  (`specs/archive/*.v0.4.8.md`, plus the `[0.4.7]`/`[0.4.6]` CHANGELOG sections) went through the
+  release PR #193; the tag `v0.4.8` is on its merge commit. Schema stays **15**, no migration, no
   new setting or network destination.
 
 - **v0.4.7 released (2026-12-07):** the maintainer chose to release the reliability arc as

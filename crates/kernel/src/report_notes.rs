@@ -1088,4 +1088,65 @@ mod tests {
             "saw \u{2039}img src=x> and [pic](https://example.test/a.png)"
         );
     }
+
+    #[test]
+    fn only_frames_of_the_pass_can_be_behind_a_bullet() {
+        let shown = shown(&[(1, 0, "a"), (2, 0, "b")]);
+        let (lines, removed) = parse_activity(
+            "- mine [frame 1] [frame 2]\n- other part [frame 2]",
+            &HashSet::from([1]),
+            &shown,
+        );
+        assert_eq!(lines, vec![cited(&[1], "mine")]);
+        assert_eq!(removed, 1);
+    }
+
+    #[test]
+    fn a_quote_needs_fifteen_letters_or_digits() {
+        let shown = shown(&[(1, 0, "abcdefghijklmno and more")]);
+        let items = |quote: &str| {
+            parse_notes(
+                &format!("DECISION [frame 1] Do it | \"{quote}\""),
+                &[1],
+                &shown,
+            )
+            .items
+            .len()
+        };
+        assert_eq!(
+            (
+                items("a b c d e f g h i j k l m n"),
+                items("a b c d e f g h i j k l m n o")
+            ),
+            (0, 1)
+        );
+    }
+
+    #[test]
+    fn a_saved_item_holds_the_safe_quote_and_a_checked_time() {
+        let shown = shown(&[(1, 0, "he said \"ship it on Friday\") [frame 9] now")]);
+        let notes = parse_notes("DECISION [frame 1] Ship *it* | \"he said \"ship it on Friday\") [frame 9] now\"\nNEXT [frame 1] Call at 14:32 | \"ship it on Friday\"", &[1], &shown);
+        assert_eq!(notes.items.len(), 1);
+        assert_eq!(
+            notes.items[0].quote,
+            "he said 'ship it on Friday') (frame 9) now"
+        );
+        assert_eq!(notes.removed, 1, "a clock the capture does not show");
+        let line = &item_bullets(notes.items, &shown, MINUTES)[0];
+        assert_eq!(line.matches('"').count(), 2, "{line}");
+        assert!(line.ends_with("\") [frame 1]"), "{line}");
+    }
+
+    /// The words of a quote without a bar stay, as the model may quote the screen in activity;
+    /// the digest takes them out (`03 §8d`), so the line must keep its quotation marks.
+    #[test]
+    fn an_activity_line_keeps_the_marks_around_quoted_text() {
+        let shown = shown(&[(1, 0, "SCREEN words are secret here")]);
+        let line = "- [frame 1] Read a message: \"SCREEN words are secret here\"";
+        let read = parse_notes(line, &[1], &shown).lines;
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].text.matches('"').count(), 2, "{}", read[0].text);
+        let written = activity(line, &shown).0;
+        assert_eq!(written[0].text.matches('"').count(), 2);
+    }
 }

@@ -280,6 +280,24 @@ async fn partial_or_invalid_metadata_fails_closed_without_repair() {
     }
 }
 
+/// Inserts again while another handle holds the database. SQLite does not queue its writers, so
+/// on a slow disk one of them can wait longer than the busy timeout. That refusal comes before an
+/// id is allocated; any other error fails the test.
+async fn insert_when_free(store: &SqliteStore, new: NewFrame) -> i64 {
+    for _ in 0..12 {
+        match store.insert_frame(new.clone()).await {
+            Ok(id) => return id,
+            Err(error) => {
+                let code = error
+                    .downcast_ref::<rusqlite::Error>()
+                    .and_then(rusqlite::Error::sqlite_error_code);
+                assert_eq!(code, Some(rusqlite::ErrorCode::DatabaseBusy), "{error:#}");
+            }
+        }
+    }
+    panic!("the database stayed busy for 12 timeouts");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_handles_allocate_unique_increasing_ids() {
     let dir = tempfile::tempdir().unwrap();
@@ -294,7 +312,7 @@ async fn concurrent_handles_allocate_unique_increasing_ids() {
             barrier.wait().await;
             let mut ids = Vec::new();
             for n in 0..20 {
-                ids.push(store.insert_frame(frame(worker * 100 + n)).await.unwrap());
+                ids.push(insert_when_free(&store, frame(worker * 100 + n)).await);
             }
             assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
             ids

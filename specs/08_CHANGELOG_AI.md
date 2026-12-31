@@ -8,6 +8,17 @@ those archives are frozen and this live file carries only the current arc.
 
 ## Current arc
 
+### 2026-12-31 - Report quality arc, leftovers of Part 1 (`06` #177-#180)
+
+A window whose text-bearing captures are all left out ends NO_DATA before a model is acquired
+(`report_service.rs` `empty_window`, `reports.rs` `only_left_out`), for the week too, and such a day no
+longer makes its week PARTIAL. A context without room for one capture ends `INVALID_CONFIG` before any
+pass and names both settings. The weekly time table folds rows under 5 minutes into one line
+(`report_facts.rs`), and the digest sends the first five rows (`memory_telegram.rs`). The insights bound of
+1,000 counts after the date rule, over a read bounded at 10,000. Tests added for the rules of the cited
+engine that none covered, and for real engine output through the digest and promotion. No schema change
+(stays 15). Normative text in `03 §8c` to `§8e`. Branch `report-quality-leftovers`.
+
 ### 2026-12-30 - Report quality arc, Part 1 build (`06` #173-#176, A167 approved)
 
 Durable and weekly reports are written from notes per window, and code checks every citation and quote

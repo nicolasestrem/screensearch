@@ -347,6 +347,11 @@ mod tests {
         const COUNT: i64 = 1_201;
         let dir = tempfile::tempdir().unwrap();
         let store = SqliteStore::open_path(&dir.path().join("t.db")).unwrap();
+        // This test is about order. Flushing every insert to disk would only slow down the
+        // timing tests that run beside it.
+        let no_flush =
+            |conn: &rusqlite::Connection| Ok(conn.execute_batch("PRAGMA synchronous=OFF;")?);
+        store.with_conn(no_flush).await.unwrap();
         let mut ids = Vec::new();
         for i in 0..COUNT {
             // Pairs share a time, as two monitors do.

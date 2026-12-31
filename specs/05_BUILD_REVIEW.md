@@ -8,6 +8,49 @@ stabilisation, the memory-pressure relief, `evalfixture` and the 2026-12 reliabi
 
 ## Current arc
 
+### 2026-12-31 - Report quality arc, leftovers of Part 1 (`06` #177-#180)
+
+Branch `report-quality-leftovers`, from `main` at `fc3fdcf`. Two independent reviews, of the kernel and of the whole
+diff, found four wrong texts, a spec sentence and two changelog entries that said too much, and gaps in the tests;
+all are answered.
+
+**Gate**, in CI order; the counts are summed over all test binaries:
+
+```text
+npm ci 0
+lint 0
+✓ built in 2.38s
+fmt 0
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.70s
+build 0
+test 0
+91 suites, 2065 passed, 0 failed, 18 ignored
+bindings 0
+```
+
+**Failing first.** Before the change the new tests for the small context, the day, the mixed captures and the week
+of left-out captures failed (5 failed, 159 passed in the kernel's report tests), and so did three digest tests (71
+passed, 3 failed). The insights test fails with the former read limit of 1,000.
+
+**On a copy of the real database** (temporary test, removed; counts only):
+
+| Week from | Rows before | Rows now | Closing line |
+|---|---|---|---|
+| 2026-12-14 | 88 | 42 | 46 rows, about 1 h 48 min |
+| 2026-12-21 | 89 | 46 | 43 rows, about 1 h 38 min |
+| 2026-12-28 (partial) | 35 | 16 | 19 rows, about 50 min |
+
+Three stretches whose captures looked left out went through the report service: two ended with "Nothing to report"
+and no model; the third holds a capture of the second monitor and went on to a model. The check took at most 26 ms
+on these weeks. Reading 10,000 insights took 239 ms in a debug build; the copy holds 15.
+
+**Not run:** no report was written by a real model with this change, and no digest was sent to Telegram.
+
+**CI tests of `crates/store`** (`07`): the changed allocator file passed 20 of 20 local runs. With the database
+locked by a second connection for 7 s (temporary test, removed) a plain insert failed with "database is locked" and the
+insert with the retry went through. The CI failure itself was never reproduced here, so only GitHub can show that it is
+gone.
+
 ### 2026-12-30 - Report quality arc, Part 1: build and verification (`06` #173-#176, A167)
 
 Branch `report-quality-2026-12`, after maintainer approval of A167. Four independent reviews (silent
