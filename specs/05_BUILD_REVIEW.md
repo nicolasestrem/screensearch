@@ -10,8 +10,9 @@ stabilisation, the memory-pressure relief, `evalfixture` and the 2026-12 reliabi
 
 ### 2026-12-31 - Report quality arc, leftovers of Part 1 (`06` #177-#180)
 
-Branch `report-quality-leftovers`, from `main` at `fc3fdcf`. One independent review of the kernel changes found
-three wrong texts, one spec sentence that said too much and gaps in the tests; all are answered in code.
+Branch `report-quality-leftovers`, from `main` at `fc3fdcf`. Two independent reviews, of the kernel and of the whole
+diff, found four wrong texts, a spec sentence and two changelog entries that said too much, and gaps in the tests;
+all are answered.
 
 **Gate**, in CI order; the counts are summed over all test binaries:
 
@@ -20,7 +21,7 @@ npm ci 0
 lint 0
 ✓ built in 2.38s
 fmt 0
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 9.25s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 5.70s
 build 0
 test 0
 91 suites, 2065 passed, 0 failed, 18 ignored

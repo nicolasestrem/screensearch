@@ -722,7 +722,7 @@ fn saved_day_bullets(run: &ReportRun, date: &str, stored: bool) -> Vec<String> {
     }
     if items.is_empty() {
         return vec![bullet(if stored {
-            ONLY_LEFT_OUT
+            "The saved report lists no activity, and its captures show only the lock screen, parts of Windows or no app."
         } else {
             "The captures of this day are no longer stored and its saved report lists no activity."
         })];
@@ -4235,7 +4235,7 @@ mod tests {
         let date = &week_dates()[2];
         assert!(output
             .markdown
-            .contains(&format!("{date}: Only the lock screen")));
+            .contains(&format!("{date}: The saved report lists no activity")));
         assert!(!output.markdown.contains("no longer stored"));
         assert!(!output.evidence_unreadable);
     }
