@@ -3371,4 +3371,324 @@ mod tests {
         );
         assert!(project_notes(&folder).unwrap().is_empty());
     }
+
+    /// Text on an invented screen that the fake model quotes as proof of its item. It must
+    /// reach the saved report and the project note, and never a Telegram digest (`03 §8d`).
+    const SCREEN_QUOTE: &str = "the kiosk posters still show the winter crossings";
+    const ACTIVITY_WORDS: &str = "Rewrote the lamp blinking code for the harbour model";
+    const ITEM_WORDS: &str = "Print new timetables for the pier";
+    const MINUTE: i64 = 60_000;
+    const DAY: i64 = 24 * 60 * MINUTE;
+
+    /// Plays the local model in all three stages of the cited engine. The stage is known by a
+    /// phrase of its system prompt; an unknown prompt fails the test instead of leaving an
+    /// empty report behind. Counts the passes of each stage.
+    #[derive(Default)]
+    struct StagedModel {
+        passes: std::sync::Mutex<[u32; 3]>,
+    }
+
+    #[async_trait::async_trait]
+    impl AnswerProvider for StagedModel {
+        async fn answer(
+            &self,
+            _query: &str,
+            _context: &[RetrievedChunk],
+            _opts: AnswerOpts,
+            _tx: tokio::sync::mpsc::Sender<AnswerDelta>,
+        ) -> anyhow::Result<()> {
+            panic!("a memory report must use report passes");
+        }
+
+        async fn summarize_report_pass(
+            &self,
+            system: &str,
+            _instruction: &str,
+            context: &[RetrievedChunk],
+            _pass: ReportPassOpts,
+        ) -> anyhow::Result<(String, Vec<i64>)> {
+            let (stage, reply) = if system.contains("You take notes") {
+                let first = &context[0];
+                let mut reply = format!("- [frame {}] worked in this window", first.frame_id);
+                if let Some(chunk) = context.iter().find(|c| c.text.contains(SCREEN_QUOTE)) {
+                    reply.push_str(&format!(
+                        "\nNEXT [frame {}] {ITEM_WORDS} | \"{SCREEN_QUOTE}\"",
+                        chunk.frame_id
+                    ));
+                }
+                (0, reply)
+            } else if system.contains("You write the activity part") {
+                // One bullet about the first window only: the engine keeps the note of the other.
+                let notes = &context[0].text;
+                let at = notes.find("[frame ").expect("a note cites its frame");
+                let end = at + notes[at..].find(']').unwrap() + 1;
+                (1, format!("- {ACTIVITY_WORDS} {}", &notes[at..end]))
+            } else if system.contains("You check candidate items") {
+                (2, "1 TODO".to_string())
+            } else {
+                panic!("unknown report stage: {system}");
+            };
+            self.passes.lock().unwrap()[stage] += 1;
+            Ok((reply, context.iter().map(|c| c.frame_id).collect()))
+        }
+    }
+
+    /// Two windows long enough for a weekly table and a short one, on the morning of `day`.
+    async fn seed_morning(store: &SqliteStore, day: i64) {
+        for (from, minutes, app, title, text) in [
+            (
+                9 * 60,
+                12,
+                "Code",
+                "harbour_lights.rs",
+                "fn blink the lamps",
+            ),
+            (10 * 60, 9, "Browser", "Ferry | crossings", SCREEN_QUOTE),
+            (11 * 60, 2, "Mail", "Inbox", "no new letters"),
+        ] {
+            for minute in from..from + minutes {
+                let at = day + minute * MINUTE;
+                let frame = store
+                    .insert_frame(NewFrame {
+                        captured_at: at,
+                        monitor_index: 0,
+                        width: 1920,
+                        height: 1080,
+                        image_path: format!("frames/{at}.jpg"),
+                        content_hash: format!("h{at}"),
+                        app_hint: Some(app.into()),
+                        window_title: Some(title.into()),
+                        browser_url: None,
+                        capture_trigger: None,
+                    })
+                    .await
+                    .unwrap();
+                let ocr = OcrResult {
+                    text: text.into(),
+                    mean_confidence: -1.0,
+                    engine: "test".into(),
+                    spans: Vec::new(),
+                };
+                store.insert_ocr(frame, ocr).await.unwrap();
+            }
+        }
+    }
+
+    /// Stores a run the way `memory.rs` does (`save_execution`, `save_weekly_execution`; both
+    /// are private there). Only a report without any limitation is covered: the leads of a
+    /// PARTIAL one are `memory.rs` text and tested there.
+    async fn save_as_the_app_does(
+        store: &SqliteStore,
+        mut run: ReportRun,
+        out: ReportOutput,
+        daily_run_ids: Vec<String>,
+    ) -> ReportRun {
+        let evidence = store.report_evidence(out.frame_ids.clone()).await.unwrap();
+        let empty = out.mode == ReportMode::Empty;
+        assert!(!out.truncated && evidence.missing_frame_ids.is_empty());
+        assert!(empty || !out.no_cited_line);
+        run.outcome = Some(if empty {
+            ReportOutcome::NoData
+        } else {
+            ReportOutcome::Ok
+        });
+        run.result = Some(SavedReport {
+            markdown: out.markdown,
+            model: None,
+            frame_ids: out.frame_ids,
+            session_ids: evidence.session_ids,
+            cited_frame_ids: out.cited_frame_ids,
+            frames_sampled: out.frames_sampled,
+            frames_summarized: out.frames_summarized,
+            periods_total: out.periods_total,
+            periods_covered: out.periods_covered,
+            passes: out.passes,
+            truncated: out.truncated,
+            daily_run_ids,
+        });
+        store.create_report_run(run.clone()).await.unwrap();
+        run
+    }
+
+    fn engine_config() -> ReportConfig {
+        ReportConfig::from_settings(24, &ReportsAdvanced::default())
+    }
+
+    /// The daily report of the UTC day that starts at `start`, by the real engine.
+    async fn real_daily(store: &SqliteStore, model: &Arc<StagedModel>, start: i64) -> ReportRun {
+        let mut run = run_fixture(ReportRunKind::Daily, "");
+        run.local_date = local_date("UTC", start).unwrap();
+        run.run_id = format!("daily-{}", run.local_date);
+        (run.window_start, run.window_end) = (start, start + DAY);
+        let answer: Arc<dyn AnswerProvider> = model.clone();
+        let done = kernel::report_service::execute(
+            store,
+            kernel::report_service::ReportExecutionRequest {
+                range: ReportRange::MemoryDaily,
+                start,
+                end: start + DAY,
+                prompt: None,
+                timezone: Some("UTC"),
+                config: engine_config(),
+            },
+            || async move { Ok(answer) },
+            None,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+        save_as_the_app_does(store, run, done.output, Vec::new()).await
+    }
+
+    /// The ISO week 2026-W42 over one worked and six empty days, by the real engine.
+    async fn real_week(store: &SqliteStore, model: &Arc<StagedModel>, start: i64) -> ReportRun {
+        for day in 0..7 {
+            real_daily(store, model, start + day * DAY).await;
+        }
+        let mut run = run_fixture(ReportRunKind::WeeklySynthesis, "");
+        run.run_id = "week-fixture".into();
+        (run.window_start, run.window_end) = (start, start + 7 * DAY);
+        let answer: Arc<dyn AnswerProvider> = model.clone();
+        let done = kernel::report_service::execute_weekly(
+            store,
+            kernel::report_service::WeeklyExecutionRequest {
+                start,
+                end: start + 7 * DAY,
+                timezone: "UTC",
+                config: engine_config(),
+            },
+            || async move { Ok(answer) },
+            None,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+        assert!(done.missing_local_dates.is_empty());
+        save_as_the_app_does(store, run, done.output, done.daily_run_ids).await
+    }
+
+    /// A saved report of the real engine for each kind, with the store that holds it.
+    async fn real_reports(folder: &Path) -> Vec<(SqliteStore, ReportRun)> {
+        let start = DateTime::parse_from_rfc3339("2026-10-12T00:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let mut reports = Vec::new();
+        for kind in [ReportRunKind::Daily, ReportRunKind::WeeklySynthesis] {
+            let store = store_with_folder(folder).await;
+            seed_morning(&store, start).await;
+            let model = Arc::new(StagedModel::default());
+            let run = match kind {
+                ReportRunKind::Daily => real_daily(&store, &model, start).await,
+                ReportRunKind::WeeklySynthesis => real_week(&store, &model, start).await,
+            };
+            let passes = *model.passes.lock().unwrap();
+            assert!(passes.iter().all(|count| *count > 0), "{passes:?}");
+            // What the two tests below look for must be in the report to begin with.
+            let markdown = &run.result.as_ref().unwrap().markdown;
+            assert_eq!(markdown.matches(SCREEN_QUOTE).count(), 1, "{markdown}");
+            assert!(table_rows(markdown).len() >= 2, "{markdown}");
+            reports.push((store, run));
+        }
+        reports
+    }
+
+    /// The computed table without its column names and separator.
+    fn table_rows(markdown: &str) -> Vec<&str> {
+        let table = markdown.lines().filter(|line| line.starts_with('|'));
+        table.skip(2).collect()
+    }
+
+    /// The report line that holds `words`, without its list marker.
+    fn bullet_with<'a>(markdown: &'a str, words: &str) -> &'a str {
+        let line = markdown.lines().find(|line| line.contains(words)).unwrap();
+        line.strip_prefix("- ").unwrap()
+    }
+
+    #[tokio::test]
+    async fn real_engine_reports_reach_the_digest_without_their_quote() {
+        let dir = tempfile::tempdir().unwrap();
+        for (_, run) in real_reports(dir.path()).await {
+            let markdown = &run.result.as_ref().unwrap().markdown;
+            let digest = crate::memory_telegram::digest_chunks(&run)
+                .unwrap()
+                .join("\n");
+            // The computed table is there, as plain lines.
+            for name in ["Code, harbour_lights.rs: ", "Browser, Ferry | crossings: "] {
+                assert!(
+                    digest.lines().any(|line| line.starts_with(name)),
+                    "{digest}"
+                );
+            }
+            assert!(!digest.contains("---"), "{digest}");
+            assert!(
+                !digest.lines().any(|line| line.trim().starts_with('|')),
+                "{digest}"
+            );
+            // A week folds its short rows into one sentence, which is sent as it is.
+            let folded = markdown.lines().find(|line| line.contains("not listed"));
+            assert_eq!(
+                folded.is_some(),
+                run.kind == ReportRunKind::WeeklySynthesis,
+                "{markdown}"
+            );
+            assert!(folded.is_none_or(|line| digest.lines().any(|sent| sent == line)));
+            // The activity line is sent as saved, the item without its quote.
+            let activity = bullet_with(markdown, ACTIVITY_WORDS);
+            assert!(digest.contains(&format!("- {activity}")), "{digest}");
+            let item = bullet_with(markdown, ITEM_WORDS);
+            let sent = item.replace(&format!(" (\"{SCREEN_QUOTE}\")"), "");
+            assert_ne!(sent, item);
+            assert!(digest.contains(&format!("- {sent}")), "{digest}");
+            assert!(!digest.contains(SCREEN_QUOTE), "{digest}");
+            assert!(!digest.contains("left out of this digest"), "{digest}");
+        }
+    }
+
+    #[tokio::test]
+    async fn real_engine_reports_offer_their_lines_for_promotion() {
+        let at = 1_760_000_000_000;
+        for index in 0..2 {
+            // A note belongs to one source and one store, so each kind gets its own folder.
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path().join("vault");
+            let note = seed_note(&folder);
+            let (store, run) = real_reports(&folder).await.swap_remove(index);
+            let result = run.result.as_ref().unwrap();
+            let offered: Vec<String> = SECTIONS
+                .iter()
+                .flat_map(|spec| spec.sources)
+                .flat_map(|heading| section_bullets(&result.markdown, heading))
+                .collect();
+            let activity = bullet_with(&result.markdown, ACTIVITY_WORDS);
+            let item = bullet_with(&result.markdown, ITEM_WORDS);
+            for line in [activity, item] {
+                assert!(offered.iter().any(|text| text == line), "{offered:?}");
+                let cited = |id: &i64| line.contains(&format!("[frame {id}]"));
+                assert!(result.cited_frame_ids.iter().any(cited), "{line}");
+            }
+            let select = |texts: &[&str]| PromotionSelection {
+                run_id: run.run_id.clone(),
+                ..log_selection(texts)
+            };
+            // A row of the computed table is neither offered nor accepted.
+            for row in table_rows(&result.markdown) {
+                assert!(!offered.iter().any(|text| row.contains(text.as_str())));
+                assert!(!offered.iter().any(|text| text.contains(row)));
+                let error = prepare(&store, &select(&[row]), at).await.unwrap_err();
+                assert!(
+                    error.message.contains("no longer a bullet"),
+                    "{}",
+                    error.message
+                );
+            }
+            let proposal = prepare(&store, &select(&[activity, item]), at)
+                .await
+                .unwrap();
+            assert!(!confirm(&store, &proposal).await.unwrap().conflict);
+            let written = std::fs::read_to_string(&note).unwrap();
+            for line in [activity, item] {
+                assert!(written.contains(&format!("- {line}\n")), "{written}");
+            }
+        }
+    }
 }

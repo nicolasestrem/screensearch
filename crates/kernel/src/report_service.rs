@@ -32,6 +32,36 @@ fn error(code: &str, message: &str) -> ReportError {
     }
 }
 
+const NO_CONTENT: &str = "No captured content in this time range.";
+const TOO_SMALL: &str = "The model's context is too small to read a single capture. Raise sidecar.ctx_size (0 = automatic) or lower reports.reply_budget in the advanced settings file.";
+
+/// The factual output of a window without evidence: no model, no counts (`03 §8c` NO_DATA).
+fn nothing_to_report(markdown: &str) -> ReportOutput {
+    ReportOutput {
+        markdown: markdown.into(),
+        ..crate::reports::empty_output(0)
+    }
+}
+
+/// Why `[start, end)` has nothing to report, or `None` when it holds something to read. A
+/// window with nothing but left-out captures counts as empty (`03 §8c`); `left_out_counts` is
+/// false for a prompt search, which does not leave them out.
+async fn empty_window(
+    store: &dyn Store,
+    start: i64,
+    end: i64,
+    left_out_counts: bool,
+) -> traits::Result<Option<String>> {
+    if !store.report_has_usable_content(start, end).await? {
+        return Ok(Some(NO_CONTENT.into()));
+    }
+    if left_out_counts && crate::reports::only_left_out(store, start, end).await? {
+        let reason = crate::reports::ONLY_LEFT_OUT;
+        return Ok(Some(format!("Nothing to report. {reason}")));
+    }
+    Ok(None)
+}
+
 /// Resolves the provider only after successful evidence inspection. A failed
 /// database read never becomes an empty report. The provider resolver owns its
 /// installed-only versus interactive model policy.
@@ -52,8 +82,13 @@ where
             "Report window must have a positive duration.",
         ));
     }
-    let has_content = store
-        .report_has_usable_content(request.start, request.end)
+    let coverage_requested = request.range == ReportRange::MemoryDaily
+        || request
+            .prompt
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .is_none();
+    let empty = empty_window(store, request.start, request.end, coverage_requested)
         .await
         .map_err(|_| {
             error(
@@ -61,37 +96,13 @@ where
                 "Could not inspect the report evidence window.",
             )
         })?;
-    if !has_content {
+    if let Some(reason) = empty {
         return Ok(ReportExecution {
-            output: ReportOutput {
-                markdown: "No captured content in this time range.".into(),
-                cited_frame_ids: Vec::new(),
-                frame_ids: Vec::new(),
-                mode: ReportMode::Empty,
-                periods_total: 0,
-                periods_covered: 0,
-                frames_sampled: 0,
-                frames_summarized: 0,
-                passes: 0,
-                truncated: false,
-                pass_ceiling_reached: false,
-                blank_passes: 0,
-                pass_retries: 0,
-                frames_unsummarized: 0,
-                evidence_unreadable: false,
-                no_cited_line: false,
-                items_removed: 0,
-            },
+            output: nothing_to_report(&reason),
             model: None,
         });
     }
     let answer = resolve().await?;
-    let coverage_requested = request.range == ReportRange::MemoryDaily
-        || request
-            .prompt
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-            .is_none();
     let output = crate::reports::generate_report(
         store,
         answer.as_ref(),
@@ -125,6 +136,9 @@ where
                 "report generation failed"
             );
         }
+        if crate::reports::is_context_too_small(&e) {
+            return error("INVALID_CONFIG", TOO_SMALL);
+        }
         if crate::reports::is_blank_final_pass(&e) {
             return error(
                 "GENERATION_FAILED",
@@ -154,7 +168,7 @@ where
         return Err(error(
             "GENERATION_FAILED",
             if coverage_requested && output.passes == 0 {
-                "Report generation found nothing to read despite captured evidence. Reports leave out the lock screen, parts of Windows itself and captures without an app."
+                "Report generation found nothing to read despite captured evidence; retry."
             } else {
                 "Report generation produced no usable text despite captured evidence; check the local model or retry."
             },
@@ -271,8 +285,7 @@ where
     if consumed.is_empty() || all_dailies_no_data {
         // `03 §8e` permits NO_DATA only when the week has neither saved dailies nor
         // usable evidence.
-        let has_evidence = store
-            .report_has_usable_content(request.start, request.end)
+        let empty = empty_window(store, request.start, request.end, true)
             .await
             .map_err(|_| {
                 error(
@@ -280,7 +293,7 @@ where
                     "Could not inspect the report evidence window.",
                 )
             })?;
-        if has_evidence {
+        let Some(reason) = empty else {
             // The contract defines neither an output nor an outcome for captured frames
             // without saved dailies, and a weekly report that describes days without
             // citing their daily runs is a defect (`03 §8e`). Stop explicitly instead of
@@ -289,27 +302,9 @@ where
                 "GENERATION_FAILED",
                 "No saved daily reports cover this week; the weekly synthesis is built from saved daily reports and none were consumable for its local days, so none was generated.",
             ));
-        }
+        };
         return Ok(WeeklyExecution {
-            output: ReportOutput {
-                markdown: "No captured content in this time range.".into(),
-                cited_frame_ids: Vec::new(),
-                frame_ids: Vec::new(),
-                mode: ReportMode::Empty,
-                periods_total: 0,
-                periods_covered: 0,
-                frames_sampled: 0,
-                frames_summarized: 0,
-                passes: 0,
-                truncated: false,
-                pass_ceiling_reached: false,
-                blank_passes: 0,
-                pass_retries: 0,
-                frames_unsummarized: 0,
-                evidence_unreadable: false,
-                no_cited_line: false,
-                items_removed: 0,
-            },
+            output: nothing_to_report(&reason),
             model: None,
             // Provenance of what was inspected (`03 §8e`): the consumed dailies are
             // recorded even though nothing was synthesized — store order, exactly as the
@@ -348,6 +343,9 @@ where
                 error = %format_args!("{e:#}"),
                 "weekly synthesis failed"
             );
+        }
+        if crate::reports::is_context_too_small(&e) {
+            return error("INVALID_CONFIG", TOO_SMALL);
         }
         if crate::reports::is_blank_final_pass(&e) {
             return error(
@@ -589,7 +587,7 @@ mod tests {
                 height: 1,
                 image_path: "unused.jpg".into(),
                 content_hash: "unit-evidence".into(),
-                app_hint: None,
+                app_hint: Some("Code".into()),
                 window_title: None,
                 browser_url: None,
                 capture_trigger: None,
@@ -645,12 +643,24 @@ mod tests {
     /// content, but the coverage sampler finds none of it. The real in-memory store
     /// cannot express that split, so this decorator pins the probe and lets the honest-empty
     /// sampling defaults answer (no sampling trait methods are added anywhere).
-    struct ProbeMissesSamplerStore(store::SqliteStore);
+    /// With `rows_fail` the row read that follows the probe fails.
+    struct ProbeMissesSamplerStore {
+        inner: store::SqliteStore,
+        rows_fail: bool,
+    }
 
     #[async_trait::async_trait]
     impl Store for ProbeMissesSamplerStore {
         async fn report_has_usable_content(&self, _start: i64, _end: i64) -> anyhow::Result<bool> {
             Ok(true)
+        }
+        async fn report_frames_in_range(
+            &self,
+            _start: i64,
+            _end: i64,
+        ) -> traits::Result<Vec<traits::ReportFrame>> {
+            anyhow::ensure!(!self.rows_fail, "disk read failed");
+            Ok(Vec::new())
         }
         async fn timeline_buckets(
             &self,
@@ -670,17 +680,17 @@ mod tests {
         }
         // Required `Store` methods: delegate to a real (empty) in-memory store.
         async fn insert_frame(&self, f: traits::NewFrame) -> traits::Result<i64> {
-            self.0.insert_frame(f).await
+            self.inner.insert_frame(f).await
         }
         async fn insert_ocr(&self, frame_id: i64, ocr: traits::OcrResult) -> traits::Result<()> {
-            self.0.insert_ocr(frame_id, ocr).await
+            self.inner.insert_ocr(frame_id, ocr).await
         }
         async fn insert_vision(
             &self,
             frame_id: i64,
             v: traits::VisionAnalysis,
         ) -> traits::Result<()> {
-            self.0.insert_vision(frame_id, v).await
+            self.inner.insert_vision(frame_id, v).await
         }
         async fn upsert_text_embedding(
             &self,
@@ -691,7 +701,7 @@ mod tests {
             emb: &traits::Embedding,
             model: &str,
         ) -> traits::Result<()> {
-            self.0
+            self.inner
                 .upsert_text_embedding(frame_id, chunk_index, chunk_text, source, emb, model)
                 .await
         }
@@ -699,16 +709,16 @@ mod tests {
             &self,
             q: &traits::SearchQuery,
         ) -> traits::Result<Vec<traits::SearchHit>> {
-            self.0.hybrid_search(q).await
+            self.inner.hybrid_search(q).await
         }
         async fn get_enrichment_input(
             &self,
             frame_id: i64,
         ) -> traits::Result<Option<traits::FrameEnrichmentInput>> {
-            self.0.get_enrichment_input(frame_id).await
+            self.inner.get_enrichment_input(frame_id).await
         }
         async fn enqueue_job(&self, job: traits::NewJob) -> traits::Result<i64> {
-            self.0.enqueue_job(job).await
+            self.inner.enqueue_job(job).await
         }
         async fn claim_jobs(
             &self,
@@ -716,29 +726,60 @@ mod tests {
             limit: u32,
             now: i64,
         ) -> traits::Result<Vec<traits::Job>> {
-            self.0.claim_jobs(kinds, limit, now).await
+            self.inner.claim_jobs(kinds, limit, now).await
         }
         async fn complete_job(&self, id: i64) -> traits::Result<()> {
-            self.0.complete_job(id).await
+            self.inner.complete_job(id).await
         }
         async fn fail_job(&self, id: i64, err: &str, retry_at: Option<i64>) -> traits::Result<()> {
-            self.0.fail_job(id, err, retry_at).await
+            self.inner.fail_job(id, err, retry_at).await
         }
         async fn job_stats(&self) -> traits::Result<traits::JobStats> {
-            self.0.job_stats().await
+            self.inner.job_stats().await
         }
         async fn reset_stale_running_jobs(&self, older_than_ms: i64) -> traits::Result<u64> {
-            self.0.reset_stale_running_jobs(older_than_ms).await
+            self.inner.reset_stale_running_jobs(older_than_ms).await
         }
         async fn get_setting(&self, key: &str) -> traits::Result<Option<String>> {
-            self.0.get_setting(key).await
+            self.inner.get_setting(key).await
         }
         async fn set_setting(&self, key: &str, value: &str) -> traits::Result<()> {
-            self.0.set_setting(key, value).await
+            self.inner.set_setting(key, value).await
         }
         async fn delete_settings(&self, keys: &[&str]) -> traits::Result<Vec<String>> {
-            self.0.delete_settings(keys).await
+            self.inner.delete_settings(keys).await
         }
+    }
+
+    fn probe_store(rows_fail: bool) -> ProbeMissesSamplerStore {
+        ProbeMissesSamplerStore {
+            inner: store::SqliteStore::open_in_memory().unwrap(),
+            rows_fail,
+        }
+    }
+
+    /// The rows are read after the probe said yes. When that read fails, the window is unknown,
+    /// not empty, and no model is loaded for it.
+    #[tokio::test]
+    async fn a_failed_row_read_is_a_store_error_not_an_empty_report() {
+        let store = probe_store(true);
+        let config = ReportConfig::from_settings(24, &traits::ReportsAdvanced::default());
+        let day = execute(
+            &store,
+            ReportExecutionRequest {
+                range: ReportRange::MemoryDaily,
+                start: 0,
+                end: 86_400_000,
+                prompt: None,
+                timezone: Some("Etc/UTC"),
+                config,
+            },
+            || async { panic!("no model before the window is known") },
+            None,
+            &AtomicBool::new(false),
+        )
+        .await;
+        assert!(matches!(day, Err(ReportError { code, .. }) if code == "STORE_ERROR"));
     }
 
     /// Regression (reviewer r4285794717): a *positive* usable-content probe followed by a
@@ -746,7 +787,7 @@ mod tests {
     /// successful NO_DATA/Empty result, which would silently discard captured evidence.
     #[tokio::test]
     async fn positive_probe_with_missing_sampled_content_is_generation_failed_not_no_data() {
-        let store = ProbeMissesSamplerStore(store::SqliteStore::open_in_memory().unwrap());
+        let store = probe_store(false);
         let result = execute(
             &store,
             ReportExecutionRequest {

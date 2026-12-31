@@ -2187,6 +2187,15 @@ Inspect empty windows before acquiring a model. Store errors are FAILED, never N
 After a positive usable-content probe, coverage generation returning empty or blank prose is
 GENERATION_FAILED, never a successful empty note/NO_DATA. Prompt-based manual Recall may still
 return no-match output for a query with no relevant hits; blank model prose remains a failure.
+A window whose text-bearing captures are all left out by Selection by window (`§8b`) has nothing
+to report and ends NO_DATA, decided from the stored rows before any model is acquired (amended
+2026-12, `06` #177). This holds for daily and range windows, for a Recall report without a prompt,
+and for a week with no saved daily or with seven NO_DATA ones; a week that has saved dailies and
+misses others stays PARTIAL (`§8e`).
+When the answer context (`sidecar.ctx_size`) and `reports.reply_budget` leave no room for a single
+capture in any notes pass, the run ends FAILED with `INVALID_CONFIG` before any pass, and the
+message names both settings (amended 2026-12, `06` #178). It is not retried automatically. A week
+that already has lines written by code (`§8e`) is still written; its unread captures make it PARTIAL.
 
 Shutdown stops enqueue, sets cancellation, joins the report worker before sidecar shutdown and
 preserves recoverable durable state. Existing model-pass cancellation remains cooperative;
@@ -2213,9 +2222,12 @@ error surface; the later saved-read-only surface uses the `§7f` HTTP contract.
 - `SavedReport { markdown: String, model: Option<String>, frame_ids: Vec<i64>,
   session_ids: Vec<i64>, cited_frame_ids: Vec<i64>, frames_sampled: u32,
   frames_summarized: u32, periods_total: u32, periods_covered: u32, passes: u32,
-  truncated: bool }`. Frame IDs are the full distinct actually summarized union; citation IDs
+  truncated: bool, daily_run_ids: Vec<String> }`. Frame IDs are the full
+  distinct actually summarized union; citation IDs
   may keep the existing 200-item display cap. Session IDs snapshot known ownership at generation.
-  `truncated` is defined by "Coverage outcome" below.
+  `truncated` is defined by "Coverage outcome" below. `daily_run_ids` holds the saved daily runs a
+  weekly synthesis consumed (`§8e`); it is empty for other reports and defaults to empty when older
+  JSON lacks it. It is stored only, never part of the public shape (`§7f.6`).
 - `ReportRun { run_id: String, source_id: String, schedule_id: Option<String>,
   revision_of: Option<String>, window_start: i64, window_end: i64, timezone: String,
   local_date: String, phase: ReportRunPhase, outcome: Option<ReportOutcome>,
@@ -2334,7 +2346,7 @@ It does not transfer ownership of prior notes or rewrite historical provenance.
 OK requires all of: every sampled frame summarized (`frames_summarized = frames_sampled`), every active period with usable text represented, and no stop at the pass ceiling.
 PARTIAL is real loss: sampled evidence left unsummarized, the pass ceiling reached, a pass still blank after its retry, recorded evidence no longer retained, or an in-progress range. `truncated` records only the engine's own losses (the first three of those) and the relevance path's search-cap hit; sampling never sets it.
 PARTIAL also covers one failure that is not loss (amended 2026-12, `06` #174): the written part reports no activity although frames were summarized. It is detected by structure, not by wording: no Activity bullet cites a frame the run showed to the model. The banner names that reason, the computed section is kept, `truncated` stays false, and there is no automatic retry.
-OK and PARTIAL write saved content; PARTIAL names its reason. NO_DATA writes a factual no-data note without a model. BLOCKED/FAILED write no daily note and remain visible in app status. Every OK/PARTIAL note states its sampled and summarized counts; sampling never implies exhaustive capture. Missing later evidence is disclosed, not silently treated as still available.
+OK and PARTIAL write saved content; PARTIAL names its reason. NO_DATA writes a factual no-data note without a model; for a window with only left-out captures (`§8b` Selection by window; amended 2026-12, `06` #177) the note says that only such captures had text. BLOCKED/FAILED write no daily note and remain visible in app status. Every OK/PARTIAL note states its sampled and summarized counts; sampling never implies exhaustive capture. Missing later evidence is disclosed, not silently treated as still available.
 The rule applies to runs generated after this amendment; saved outcomes are immutable and never recomputed. Runs enqueued under this rule carry `coverage_rule: 3` in their configuration snapshot, and their notes carry the optional frontmatter key `coverage_rule: 3` (additive with a default, like `requested_range`, so no frontmatter schema bump). `2` means the same rule without the no-activity reason; its absence means the earlier rule.
 
 Path: `<selected folder>/ScreenSearch/Daily/YYYY-MM-DD.md`; index:
@@ -2461,7 +2473,10 @@ unchanged. Redact Bot API request URLs, including token-bearing path segments, f
 
 Derive a concise digest from `SavedReport.markdown` and its window/status/coverage; never invoke
 a second model. OK sends; PARTIAL sends with a prominent limitation that names its reason. The
-computed section is sent as plain lines, not as a table. Item quotes are screen text and are never
+computed section is sent as plain lines, not as a table: the five rows with the most time (the
+first five of the table, whose shared "Brief visits" row always stands last), then one line that
+says how many more the saved report lists (amended 2026-12, `06` #179). The saved report is
+unchanged. Item quotes are screen text and are never
 sent (amended 2026-12, `06` #174); quoted text of 15 letters or digits or more in any other line
 is replaced by an ellipsis for the same reason. NO_DATA/BLOCKED/FAILED do
 not send; persist skipped delivery with the precise reason. Mask supported patterns for API
@@ -2534,7 +2549,9 @@ independent review and separate merge authorization.
 - Uniqueness is `(schedule_id, window)`; retries — manual and the `§8c` automatic retry — reuse
   the run; Regenerate creates a linked
   revision, mirroring `§8c`. `kind` is not a deduplication dimension.
-- Truthful statuses reuse C4: `NO_DATA` for a week with no saved dailies and no evidence;
+- Truthful statuses reuse C4: `NO_DATA` for a week with no saved dailies and no evidence (a week
+  that holds only left-out captures counts as no evidence, `§8c`; a `NO_DATA` day stays a covered
+  day and does not make the week `PARTIAL`; amended 2026-12, `06` #177);
   `PARTIAL` when any day in the window lacks a saved daily report or its coverage is marked
   partial/truncated (the `§8c` Coverage outcome; a daily saved before this amendment keeps its
   stored outcome); `BLOCKED` when prerequisites (model) are missing; `FAILED` on execution
@@ -2592,7 +2609,10 @@ independent review and separate merge authorization.
 - Headings (amended 2026-12, `06` #173): the daily ones, `Activity` and `Possible decisions and follow-ups`, behind the
   computed section. The list is written from the dailies' recorded evidence under the same
   checks (`§8c` Cited lines), never copied from the dailies' own lists. The computed section
-  covers the week and is computed from stored captures. Code writes the frame and daily-run IDs
+  covers the week and is computed from stored captures. Its table lists rows of at least 5 minutes;
+  shorter rows are only counted and summed in one line after the table. When no row reaches 5
+  minutes, all rows are listed. The 5 minutes are fixed, not a setting; daily, range and Recall
+  tables are unchanged (amended 2026-12, `06` #180). Code writes the frame and daily-run IDs
   behind every line; a line that cannot be traced to the day it names is removed and counted, and
   the run fails only when no cited line is left. Lines that code writes about a day are not the
   model's activity: a week whose model-written part cites no capture is PARTIAL (`§8c`). A day whose

@@ -49,7 +49,10 @@ use traits::{
     REPORT_TIME_HEADING,
 };
 
-use crate::report_facts::{computed_section, local_clock, window_groups, FactsConfig, WindowGroup};
+use crate::report_facts::{
+    computed_section, is_left_out, local_clock, weekly_computed_section, window_groups,
+    FactsConfig, WindowGroup,
+};
 use crate::report_notes::{cited_frames, cites_any, normalize, spread, ShownFrame, ShownFrames};
 
 mod cited;
@@ -76,10 +79,14 @@ const MAX_REPORT_PASSES: u32 = 64;
 /// `frames_summarized` count still reflects the full union.
 const MAX_REPORT_CITATIONS: usize = 200;
 
-/// Bound on the insights read that feeds a report's context block (`03 §8b`/`§8e`, P8
-/// reports seam): the block is an additive context hint, not a dump of the insight table,
-/// so the read is capped exactly like `GET /v1/insights`' own default.
+/// Bound on the insights that feed a report's context block (`03 §8b`/`§8e`, P8 reports
+/// seam): the block is an additive context hint, not a dump of the insight table, so it is
+/// capped exactly like `GET /v1/insights`' own default. Counted after the date rule
+/// ([`dates_within`]), or rows of other days could use up the bound.
 const INSIGHTS_CONTEXT_LIMIT: u32 = 1000;
+/// Rows read before the date rule picks from them. Still bounded, because the read shares the
+/// connection capture writes through.
+const INSIGHTS_READ_LIMIT: u32 = 10_000;
 
 /// Token ceiling for the rendered insights block (a `est_tokens` estimate, the same
 /// conservative unit the fit gate uses).
@@ -640,7 +647,7 @@ pub async fn generate_weekly_synthesis(
         &mut runner,
         &periods,
         CitedFraming {
-            time_section: computed_section(&rows, facts, Some(timezone)),
+            time_section: weekly_computed_section(&rows, facts, Some(timezone)),
             instruction: instruction_with_insights(activity_instruction(&window), &insights_block),
             ready_bullets,
             ready_frame_ids,
@@ -665,6 +672,28 @@ pub async fn generate_weekly_synthesis(
     Ok(done.into_output(&runner, days.len() as u32, covered, evidence_unreadable))
 }
 
+/// Why there is nothing to report when reports leave out every capture that has text (`03 §8b`
+/// Selection by window). It speaks of text only: other apps may have been captured without any.
+/// `Index.md` cuts its topic at 100 characters, and the empty report should fit.
+pub(crate) const ONLY_LEFT_OUT: &str =
+    "Only the lock screen, parts of Windows or captures without an app had text.";
+
+/// Whether `[start, end)` holds text and reports leave out every capture that has any, so there
+/// is nothing to report (`03 §8c`). Read in slices, because the first readable capture settles it.
+pub(crate) async fn only_left_out(store: &dyn Store, start: i64, end: i64) -> Result<bool> {
+    let mut any_text = false;
+    for (from, to) in uniform_periods(start, end, MAX_PERIODS) {
+        let rows = store.report_frames_in_range(from, to).await?;
+        for frame in rows.iter().filter(|frame| frame.text_len > 0) {
+            if !is_left_out(frame) {
+                return Ok(false);
+            }
+            any_text = true;
+        }
+    }
+    Ok(any_text)
+}
+
 /// Saved activity lines a day keeps when its captures are gone.
 const SAVED_DAY_BULLETS: usize = 8;
 
@@ -676,7 +705,12 @@ fn saved_day_bullets(run: &ReportRun, date: &str, stored: bool) -> Vec<String> {
     let bullet = |text: &str| format!("{date}: {text} (daily run {})", run.run_id);
     let markdown = run.result.as_ref().map_or("", |result| &result.markdown);
     if run.outcome == Some(ReportOutcome::NoData) {
-        return vec![bullet("No screen content was captured.")];
+        // The saved note knows the reason even when the captures are gone.
+        return vec![bullet(if markdown.contains(ONLY_LEFT_OUT) {
+            ONLY_LEFT_OUT
+        } else {
+            "No screen content was captured."
+        })];
     }
     let mut items = section_items(markdown, |title| {
         title.eq_ignore_ascii_case(REPORT_ACTIVITY_HEADING)
@@ -688,7 +722,7 @@ fn saved_day_bullets(run: &ReportRun, date: &str, stored: bool) -> Vec<String> {
     }
     if items.is_empty() {
         return vec![bullet(if stored {
-            "Only the lock screen, parts of Windows itself or captures without an app were recorded."
+            ONLY_LEFT_OUT
         } else {
             "The captures of this day are no longer stored and its saved report lists no activity."
         })];
@@ -1489,6 +1523,24 @@ pub fn is_blank_final_pass(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<BlankFinalPass>())
 }
 
+/// The context window holds a notes prompt and its reply, but not one capture: a setting is too
+/// small, so no pass is run and no retry can help.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContextTooSmall;
+
+impl std::fmt::Display for ContextTooSmall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the answer context leaves no room for a capture in any notes pass")
+    }
+}
+
+impl std::error::Error for ContextTooSmall {}
+
+/// True when `error` (or any error in its chain) is [`ContextTooSmall`].
+pub fn is_context_too_small(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<ContextTooSmall>())
+}
+
 /// Retries a pass gets when it returns blank answer text or misses its first-data bound
 /// (`03 §8b` Blank passes; decision B). The retry counts in `passes`.
 const BLANK_PASS_RETRIES: u32 = 1;
@@ -2158,11 +2210,12 @@ async fn insights_context_for_window(
         from_ms: Some(window_start),
         to_ms: Some(window_end),
         kind: None,
-        limit: INSIGHTS_CONTEXT_LIMIT,
+        limit: INSIGHTS_READ_LIMIT,
     };
     match store.list_insights(filter).await {
         Ok(mut insights) => {
             insights.retain(|insight| dates_within(&insight.payload, window_start, window_end));
+            insights.truncate(INSIGHTS_CONTEXT_LIMIT as usize);
             let block = insights_context(&insights);
             tracing::debug!(
                 count = insights.len(),
@@ -2189,7 +2242,7 @@ fn instruction_with_insights(base: String, insights_block: &str) -> String {
     }
 }
 
-fn empty_output(periods_total: u32) -> ReportOutput {
+pub(crate) fn empty_output(periods_total: u32) -> ReportOutput {
     ReportOutput {
         markdown: "No screen activity was captured for this range — there is nothing to summarize."
             .to_string(),
@@ -2434,7 +2487,12 @@ mod tests {
     }
 
     /// `n` captures of one window of `app`, a second apart.
-    async fn seed_window(store: &SqliteStore, day_start: i64, n: usize, app: &str) -> Vec<i64> {
+    pub(in crate::reports) async fn seed_window(
+        store: &SqliteStore,
+        day_start: i64,
+        n: usize,
+        app: &str,
+    ) -> Vec<i64> {
         let mut ids = Vec::new();
         for i in 0..n {
             let at = day_start + (i as i64) * 1000;
@@ -3301,7 +3359,7 @@ mod tests {
         assert!(err.message.contains("did not cite"));
     }
 
-    fn weekly_run(
+    pub(in crate::reports) fn weekly_run(
         run_id: &str,
         start: i64,
         end: i64,
@@ -3346,13 +3404,13 @@ mod tests {
     }
 
     /// The Monday-anchored ISO week 2026-10-12 … 2026-10-19 (`Etc/UTC`, seven dates).
-    fn week_bounds() -> (i64, i64) {
+    pub(in crate::reports) fn week_bounds() -> (i64, i64) {
         (stamp("2026-10-12T00:00:00Z"), stamp("2026-10-19T00:00:00Z"))
     }
 
     /// The seven local calendar dates of [`week_bounds`], computed independently of the
     /// engine under test.
-    fn week_dates() -> Vec<String> {
+    pub(in crate::reports) fn week_dates() -> Vec<String> {
         (0..7)
             .map(|offset| {
                 (chrono::NaiveDate::from_ymd_opt(2026, 10, 12).unwrap()
@@ -5592,7 +5650,7 @@ mod tests {
         (start, end)
     }
 
-    async fn week(
+    pub(in crate::reports) async fn week(
         store: &SqliteStore,
         answer: Arc<dyn AnswerProvider>,
         start: i64,
@@ -5733,5 +5791,433 @@ mod tests {
         assert!(output.passes <= MAX_REPORT_PASSES);
         assert_eq!(output.frames_unsummarized, 0);
         assert!(!output.truncated, "thinning is sampling, not truncation");
+    }
+
+    #[test]
+    fn insight_dates_for_every_kind() {
+        use traits::{
+            OpenLoopPayload, ResumptionPayload, SemanticNeighbourPayload, SessionNeighbour,
+            ThreadActivityPayload,
+        };
+        const S: i64 = 1_000;
+        const E: i64 = 2_000;
+        let thread = |a, b| {
+            InsightPayload::ThreadActivity(ThreadActivityPayload {
+                thread_id: 1,
+                title: "t".into(),
+                session_count: 1,
+                active_ms: 1,
+                first_touched_at: a,
+                last_touched_at: b,
+            })
+        };
+        let recurrence = |a, b| {
+            let InsightPayload::Recurrence(mut p) = recurrence_insight_at(0, 1, "x").payload else {
+                unreachable!()
+            };
+            p.first_seen_at = a;
+            p.second_seen_at = b;
+            InsightPayload::Recurrence(p)
+        };
+        let resumption = |a, b| {
+            InsightPayload::Resumption(ResumptionPayload {
+                thread_id: 1,
+                title: "t".into(),
+                previous_session_id: 1,
+                previous_ended_at: a,
+                resumed_session_id: 2,
+                resumed_at: b,
+                gap_ms: 1,
+                last_doing: None,
+            })
+        };
+        let neighbour = |a, b| {
+            InsightPayload::SemanticNeighbour(SemanticNeighbourPayload {
+                session_id: 1,
+                session_title: None,
+                session_started_at: a,
+                neighbours: vec![
+                    SessionNeighbour {
+                        session_id: 2,
+                        title: None,
+                        started_at: S,
+                        similarity: 0.9,
+                    },
+                    SessionNeighbour {
+                        session_id: 3,
+                        title: None,
+                        started_at: b,
+                        similarity: 0.8,
+                    },
+                ],
+            })
+        };
+        let open = |a, _b| {
+            InsightPayload::OpenLoop(OpenLoopPayload {
+                source: OpenLoopSource::AbandonedThread,
+                mark_id: None,
+                frame_id: None,
+                note: None,
+                thread_id: Some(1),
+                title: None,
+                opened_at: a,
+                idle_ms: 1,
+            })
+        };
+        type Payload<'a> = &'a dyn Fn(i64, i64) -> InsightPayload;
+        let pairs: [(&str, Payload<'_>); 4] = [
+            ("thread", &thread),
+            ("recurrence", &recurrence),
+            ("resumption", &resumption),
+            ("neighbour", &neighbour),
+        ];
+        for (kind, payload) in pairs {
+            assert!(dates_within(&payload(S, E - 1), S, E), "{kind}");
+            assert!(
+                !dates_within(&payload(S - 1, E - 1), S, E),
+                "{kind}: first date"
+            );
+            assert!(
+                !dates_within(&payload(S, E), S, E),
+                "{kind}: last date, end exclusive"
+            );
+        }
+        for (at, inside) in [(S, true), (E - 1, true), (S - 1, false), (E, false)] {
+            assert_eq!(dates_within(&open(at, 0), S, E), inside);
+        }
+    }
+
+    #[tokio::test]
+    async fn insight_own_dates_decide_in_every_report() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let (start, end) = ok_week(&store, 2).await;
+        seed_window(&store, start + 3_600_000, 5, "chrome").await;
+        let mut sessions = Vec::new();
+        for at in [start + 100, start + 200] {
+            sessions.push(
+                store
+                    .insert_session(NewSession {
+                        started_at: at,
+                        ended_at: Some(at + 50),
+                        kind: SessionKind::Ai,
+                        tool: None,
+                        host: Some(SessionHost::Desktop),
+                        context_key: "k".into(),
+                        confidence: 0.9,
+                        frozen: false,
+                    })
+                    .await
+                    .unwrap(),
+            );
+        }
+        // Both rows carry the same 30-day generation window, as the generator writes them.
+        for (name, seen) in [
+            ("inside-dates", start + 1_000),
+            ("outside-dates", start - 5 * DAY_MS),
+        ] {
+            let mut row = recurrence_insight_citing(
+                start - 20 * DAY_MS,
+                start + 10 * DAY_MS,
+                name,
+                (sessions[0], sessions[1]),
+            );
+            let InsightPayload::Recurrence(p) = &mut row.payload else {
+                unreachable!()
+            };
+            p.first_seen_at = seen;
+            p.second_seen_at = start + 2_000;
+            store.insert_insight(row).await.unwrap();
+        }
+        let instructions = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let answer = Arc::new(RecordingAnswer {
+            instructions: instructions.clone(),
+        });
+        for range in [ReportRange::Daily, ReportRange::MemoryDaily] {
+            generate_report(
+                &store,
+                &*answer,
+                range,
+                start,
+                start + DAY_MS,
+                None,
+                Some("Etc/UTC"),
+                cfg(),
+                None,
+                &AtomicBool::new(false),
+            )
+            .await
+            .unwrap();
+            let seen = std::mem::take(&mut *instructions.lock().unwrap()).join("\n");
+            assert!(seen.contains("inside-dates"), "{range:?}");
+            assert!(!seen.contains("outside-dates"), "{range:?}");
+        }
+        week(&store, answer, start, end).await.unwrap();
+        let seen = instructions.lock().unwrap().join("\n");
+        assert!(seen.contains("inside-dates") && !seen.contains("outside-dates"));
+        assert!(
+            seen.contains("2026-W42")
+                && seen.contains("2026-10-12 00:00 to 2026-10-19 00:00 local time"),
+            "{seen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn weekly_reads_only_recorded_evidence() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let (start, end) = ok_week(&store, 3).await;
+        let extra = seed_window(&store, start + 3_600_000, 3, "chrome").await;
+        let answer: Arc<dyn AnswerProvider> = Arc::new(FakeAnswer {
+            calls: Arc::new(AtomicUsize::new(0)),
+            big: false,
+        });
+        let out = week(&store, answer, start, end).await.unwrap().output;
+        assert_eq!(out.frames_sampled, 21);
+        assert!(extra.iter().all(|id| !out.frame_ids.contains(id)));
+        assert!(
+            out.markdown.starts_with("## Estimated time on screen"),
+            "{}",
+            out.markdown
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_pass_ceiling_is_partial() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let text = "oversized frame text ".repeat(900);
+        for day in 0..31 {
+            seed_day_text(&store, day * DAY_MS, 3, &text).await;
+        }
+        let answer = ScriptedAnswer::new(|_, _| false);
+        let output = generate_report(
+            &store,
+            &answer,
+            ReportRange::MemoryDaily,
+            0,
+            31 * DAY_MS,
+            None,
+            Some("Etc/UTC"),
+            cfg_with(3, 0),
+            None,
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+        assert!(output.pass_ceiling_reached);
+        assert!(output.truncated);
+        assert!(output.frames_unsummarized > 0);
+        assert!(output.passes <= MAX_REPORT_PASSES, "{}", output.passes);
+        assert!(!output.no_cited_line, "the notes that were read are kept");
+    }
+
+    #[tokio::test]
+    async fn recap_labels_section_and_no_insights() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let ids = seed_window(&store, 1_000, 4, "Code").await;
+        let other = seed_window(&store, 1_500, 4, "chrome").await;
+        let mut s = Vec::new();
+        for key in ["a", "b"] {
+            s.push(
+                store
+                    .insert_session(NewSession {
+                        started_at: 0,
+                        ended_at: Some(10_000),
+                        kind: SessionKind::Focus,
+                        tool: None,
+                        host: Some(SessionHost::Desktop),
+                        context_key: key.into(),
+                        confidence: 0.9,
+                        frozen: false,
+                    })
+                    .await
+                    .unwrap(),
+            );
+        }
+        store.assign_frames_session(&ids, Some(s[0])).await.unwrap();
+        store
+            .assign_frames_session(&other, Some(s[1]))
+            .await
+            .unwrap();
+        let mut row = recurrence_insight_citing(0, DAY_MS, "window-insight", (s[0], s[1]));
+        let InsightPayload::Recurrence(p) = &mut row.payload else {
+            unreachable!()
+        };
+        p.first_seen_at = 1_100;
+        p.second_seen_at = 1_200;
+        store.insert_insight(row).await.unwrap();
+        let instructions = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let answer = RecordingAnswer {
+            instructions: instructions.clone(),
+        };
+        let out =
+            generate_session_recap(&store, &answer, s[0], cfg(), None, &AtomicBool::new(false))
+                .await
+                .unwrap();
+        assert!(out.markdown.starts_with("## Estimated time on screen"));
+        assert!(!out.markdown.contains("chrome"));
+        assert!(!instructions
+            .lock()
+            .unwrap()
+            .join("\n")
+            .contains("window-insight"));
+    }
+
+    #[tokio::test]
+    async fn a_week_drops_an_item_of_another_day_and_still_saves() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let (start, end) = ok_week(&store, 2).await;
+        let other = &week_dates()[5];
+        let id = store
+            .report_frames_in_range(start, start + DAY_MS)
+            .await
+            .unwrap()[0]
+            .frame_id;
+        let text = store.ocr_texts(&[id]).await.unwrap()[&id].clone();
+        let quote: String = text.chars().take(60).collect();
+        let answer = FixedMarkdownAnswer(format!("- [frame {id}] shipped the parser\nDECISION [frame {id}] Move it to {other} | \"{quote}\""));
+        let output = week(&store, Arc::new(answer), start, end)
+            .await
+            .unwrap()
+            .output;
+        assert!(output.markdown.contains("shipped the parser"));
+        assert!(
+            !output.markdown.contains("Move it to"),
+            "{}",
+            output.markdown
+        );
+        assert!(output.items_removed >= 1);
+    }
+
+    /// A week whose captures are all the lock screen, one NO_DATA daily per day.
+    async fn locked_week(store: &SqliteStore, dailies: bool) -> (i64, i64) {
+        let (start, end) = week_bounds();
+        for (offset, date) in week_dates().iter().enumerate() {
+            let from = start + offset as i64 * DAY_MS;
+            seed_window(store, from + 1_000, 2, "LockApp").await;
+            if dailies {
+                let id = format!("daily-{date}");
+                let none = ReportOutcome::NoData;
+                let run = weekly_run(&id, from, from + DAY_MS, date, Vec::new(), false, none);
+                store.create_report_run(run).await.unwrap();
+            }
+        }
+        (start, end)
+    }
+
+    #[tokio::test]
+    async fn a_week_of_left_out_captures_has_nothing_to_report() {
+        for dailies in [true, false] {
+            let store = SqliteStore::open_in_memory().unwrap();
+            let (start, end) = locked_week(&store, dailies).await;
+            let answer = FakeAnswer {
+                calls: Arc::new(AtomicUsize::new(0)),
+                big: false,
+            };
+            let done = week(&store, Arc::new(answer), start, end).await.unwrap();
+            assert_eq!(done.output.mode, ReportMode::Empty);
+            assert!(done.model.is_none());
+            assert!(done.output.markdown.contains("Only the lock screen"));
+            assert_eq!(done.missing_local_dates.is_empty(), dailies);
+        }
+    }
+
+    /// The maintainer's ruling of 2026-12-30: a day that saw only the lock screen is a measured
+    /// day, so it does not make its week PARTIAL, and the week says what the day held.
+    #[tokio::test]
+    async fn a_left_out_day_does_not_make_its_week_partial() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let (start, end) = week_bounds();
+        let locked = 2;
+        for (offset, date) in week_dates().iter().enumerate() {
+            let from = start + offset as i64 * DAY_MS;
+            let app = if offset == locked { "LockApp" } else { "Code" };
+            let frames = seed_window(&store, from + 1_000, 2, app).await;
+            let id = format!("daily-{date}");
+            let run = |frames, outcome| {
+                weekly_run(&id, from, from + DAY_MS, date, frames, false, outcome)
+            };
+            let run = if offset == locked {
+                // Saved the way the app saves it: from what the service returns for the day.
+                let day = crate::report_service::execute(
+                    &store,
+                    crate::report_service::ReportExecutionRequest {
+                        range: ReportRange::MemoryDaily,
+                        start: from,
+                        end: from + DAY_MS,
+                        prompt: None,
+                        timezone: Some("Etc/UTC"),
+                        config: cfg(),
+                    },
+                    || async { panic!("nothing to read must not resolve a model") },
+                    None,
+                    &AtomicBool::new(false),
+                )
+                .await
+                .unwrap();
+                assert_eq!(day.output.mode, ReportMode::Empty);
+                let mut run = run(day.output.frame_ids, ReportOutcome::NoData);
+                run.result.as_mut().unwrap().markdown = day.output.markdown;
+                run
+            } else {
+                run(frames, ReportOutcome::Ok)
+            };
+            store.create_report_run(run).await.unwrap();
+        }
+        let answer = FakeAnswer {
+            calls: Arc::new(AtomicUsize::new(0)),
+            big: false,
+        };
+        let done = week(&store, Arc::new(answer), start, end).await.unwrap();
+        assert!(done.missing_local_dates.is_empty());
+        assert!(!done.output.truncated && !done.output.evidence_unreadable);
+        assert_eq!(done.daily_run_ids.len(), 7);
+        let date = &week_dates()[locked];
+        let line = format!("{date}: Only the lock screen");
+        assert!(
+            done.output.markdown.contains(&line),
+            "{}",
+            done.output.markdown
+        );
+    }
+
+    /// The bound counts the insights of the window, not every row whose generation span touches it.
+    #[tokio::test]
+    async fn insights_of_other_days_do_not_use_up_the_bound() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut sessions = Vec::new();
+        for at in [100, 200] {
+            let session = NewSession {
+                started_at: at,
+                ended_at: Some(at + 50),
+                kind: SessionKind::Ai,
+                tool: None,
+                host: Some(SessionHost::Desktop),
+                context_key: "k".into(),
+                confidence: 0.9,
+                frozen: false,
+            };
+            sessions.push(store.insert_session(session).await.unwrap());
+        }
+        let sessions = (sessions[0], sessions[1]);
+        for index in 0..=i64::from(INSIGHTS_CONTEXT_LIMIT) {
+            let name = if index == 0 {
+                "inside-dates"
+            } else {
+                "outside-dates"
+            };
+            let mut row = recurrence_insight_citing(0, 30 * DAY_MS + index, name, sessions);
+            let InsightPayload::Recurrence(p) = &mut row.payload else {
+                unreachable!()
+            };
+            p.first_seen_at = if index == 0 { 1_000 } else { 9 * DAY_MS };
+            p.second_seen_at = p.first_seen_at + 1_000;
+            store.insert_insight(row).await.unwrap();
+        }
+        let block = insights_context_for_window(&store, 0, DAY_MS).await;
+        assert!(block.contains("inside-dates"), "{block}");
+        assert!(!block.contains("outside-dates"));
+
+        // And it still bounds the insights that do belong to the window.
+        let block = insights_context_for_window(&store, 0, 10 * DAY_MS).await;
+        assert!(block.contains("of the 1000 insights read"), "{block}");
     }
 }

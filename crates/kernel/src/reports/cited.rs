@@ -8,14 +8,14 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use traits::{
-    ChunkLabel, ReportFrame, ReportMode, ReportOutput, RetrievedChunk, Store,
-    PROMPT_BYTES_PER_TOKEN,
+    estimate_prompt_tokens, ChunkLabel, ReportFrame, ReportMode, ReportOutput, RetrievedChunk,
+    Store, PROMPT_BYTES_PER_TOKEN,
 };
 
 use super::{
     batch_count, emit, normalize, report_citations, selected_texts, split_chunks_into_batches,
-    BlankFinalPass, PassBudget, PassRunner, PassStage, ReportProgress, ShownFrame, ShownFrames,
-    MAX_REPORT_PASSES, MIN_FRAMES_PER_PERIOD,
+    BlankFinalPass, ContextTooSmall, PassBudget, PassRunner, PassStage, ReportProgress, ShownFrame,
+    ShownFrames, MAX_REPORT_PASSES, MIN_FRAMES_PER_PERIOD,
 };
 use crate::report_facts::{
     merge_smallest, select_frames, WindowGroup, WindowKey, OTHER_SCREEN_FRAMES,
@@ -50,6 +50,17 @@ struct NotesJob {
     key: WindowKey,
     heading: String,
     chunks: Vec<RetrievedChunk>,
+}
+
+impl NotesJob {
+    /// Whether the pass can show the model at least the start of its first capture.
+    fn has_room(&self, budget: PassBudget) -> bool {
+        let content = budget.content_budget(NOTES_SYSTEM_PROMPT, &notes_instruction(&self.heading));
+        self.chunks.first().is_some_and(|chunk| {
+            let header = chunk.prompt_cost() - estimate_prompt_tokens(chunk.text.trim());
+            content > header
+        })
+    }
 }
 
 /// What a cited run needs beyond its periods.
@@ -398,6 +409,12 @@ pub(super) async fn run_cited(
         .collect();
     let shown = &shown;
     let jobs = plan_jobs(&selected, &texts, budget);
+    if framing.ready_bullets.is_empty()
+        && !jobs.is_empty()
+        && !jobs.iter().any(|job| job.has_room(budget))
+    {
+        return Err(ContextTooSmall.into());
+    }
     let notes_passes = jobs.len();
     let total = jobs.len() as u32;
     let mut read: Vec<i64> = Vec::new();
@@ -1111,31 +1128,233 @@ mod tests {
         }
     }
 
+    /// The daily memory report of the first hour, through the service that decides its outcome.
+    async fn service<F, Fut>(
+        store: &SqliteStore,
+        config: ReportConfig,
+        resolve: F,
+    ) -> std::result::Result<crate::report_service::ReportExecution, traits::ReportError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<
+            Output = std::result::Result<std::sync::Arc<dyn AnswerProvider>, traits::ReportError>,
+        >,
+    {
+        let request = crate::report_service::ReportExecutionRequest {
+            range: ReportRange::MemoryDaily,
+            start: 0,
+            end: 3_600_000,
+            prompt: None,
+            timezone: Some("Etc/UTC"),
+            config,
+        };
+        let cancel = AtomicBool::new(false);
+        crate::report_service::execute(store, request, resolve, None, &cancel).await
+    }
+
     #[tokio::test]
-    async fn a_day_of_left_out_captures_names_the_real_reason() {
+    async fn a_day_of_left_out_captures_has_nothing_to_report() {
         let store = SqliteStore::open_in_memory().unwrap();
         for minute in 0..3 {
             frame(&store, minute, 0, "LockApp", "09:41 Tuesday").await;
         }
-        let model = std::sync::Arc::new(Model::new(obedient));
-        let failed = crate::report_service::execute(
-            &store,
-            crate::report_service::ReportExecutionRequest {
-                range: ReportRange::MemoryDaily,
+        let no_model = || async { panic!("nothing to read must not resolve a model") };
+        let done = service(&store, cfg(), no_model).await.unwrap();
+        assert_eq!(done.output.mode, ReportMode::Empty);
+        assert!(done.model.is_none());
+        assert!(done.output.markdown.contains("Only the lock screen"));
+    }
+
+    /// Recall without a prompt leaves the same captures out. With one it searches all of them, so
+    /// it must not be told that there is nothing.
+    #[tokio::test]
+    async fn recall_leaves_captures_out_only_without_a_prompt() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        frame(&store, 1, 0, "LockApp", "09:41 Tuesday").await;
+        for (range, prompt, asks_model) in [
+            (ReportRange::Daily, None, false),
+            (ReportRange::Weekly, None, false),
+            (ReportRange::Custom, None, false),
+            (ReportRange::Custom, Some("  "), false),
+            (ReportRange::Custom, Some("Tuesday"), true),
+        ] {
+            let request = crate::report_service::ReportExecutionRequest {
+                range,
                 start: 0,
                 end: 3_600_000,
-                prompt: None,
-                timezone: Some("Etc/UTC"),
+                prompt,
+                timezone: None,
                 config: cfg(),
-            },
-            || async { Ok(model as std::sync::Arc<dyn AnswerProvider>) },
-            None,
-            &AtomicBool::new(false),
-        )
-        .await;
-        let error = failed.err().expect("nothing to write about");
-        assert_eq!(error.code, "GENERATION_FAILED");
-        assert!(error.message.contains("lock screen"), "{}", error.message);
+            };
+            let resolve = || async {
+                Err(traits::ReportError {
+                    code: "ASKED".into(),
+                    message: String::new(),
+                })
+            };
+            let cancel = AtomicBool::new(false);
+            let done =
+                crate::report_service::execute(&store, request, resolve, None, &cancel).await;
+            assert_eq!(done.is_err(), asks_model, "{range:?} {prompt:?}");
+            match done {
+                Ok(done) => assert_eq!(done.output.mode, ReportMode::Empty),
+                Err(error) => assert_eq!(error.code, "ASKED"),
+            }
+        }
+    }
+
+    /// `Index.md` cuts a topic at 100 characters.
+    #[test]
+    fn the_empty_report_fits_in_the_index() {
+        let text = format!("Nothing to report. {}", crate::reports::ONLY_LEFT_OUT);
+        assert!(text.chars().count() <= 100, "{text}");
+    }
+
+    /// One capture of another screen or of an app is something to read.
+    #[tokio::test]
+    async fn one_readable_capture_among_left_out_ones_is_reported() {
+        for (app, role) in [
+            ("Code", None),
+            ("LockApp", Some(TextRole::Unknown)),
+            ("SearchHost", Some(TextRole::Unknown)),
+        ] {
+            let store = SqliteStore::open_in_memory().unwrap();
+            frame(&store, 1, 0, "LockApp", "09:41 Tuesday").await;
+            frame_with(&store, 50, 1, app, "some work", role).await;
+            let model = std::sync::Arc::new(Model::new(obedient));
+            let done = service(&store, cfg(), || async {
+                Ok(model as std::sync::Arc<dyn AnswerProvider>)
+            })
+            .await
+            .unwrap();
+            // The lock screen is left out on every monitor.
+            let expected = if app == "LockApp" {
+                ReportMode::Empty
+            } else {
+                ReportMode::SinglePass
+            };
+            assert_eq!(done.output.mode, expected, "{app}");
+        }
+    }
+
+    /// Answers only what its context window can hold, like the real packer.
+    struct SmallContext {
+        ctx: u32,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl AnswerProvider for SmallContext {
+        async fn answer(
+            &self,
+            _query: &str,
+            _context: &[RetrievedChunk],
+            _opts: AnswerOpts,
+            _tx: tokio::sync::mpsc::Sender<AnswerDelta>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn summarize(
+            &self,
+            _system: &str,
+            _instruction: &str,
+            _context: &[RetrievedChunk],
+            _opts: AnswerOpts,
+        ) -> Result<(String, Vec<i64>)> {
+            panic!("report passes must use summarize_report_pass");
+        }
+        async fn summarize_report_pass(
+            &self,
+            system: &str,
+            instruction: &str,
+            context: &[RetrievedChunk],
+            pass: ReportPassOpts,
+        ) -> Result<(String, Vec<i64>)> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let reply = traits::effective_reply_budget(pass.max_tokens, self.ctx);
+            let reserve = traits::report_pass_reserve(system, instruction, reply);
+            if self.ctx as usize <= reserve {
+                return Ok(("There is nothing to note.".into(), Vec::new()));
+            }
+            let ids = context.iter().map(|chunk| chunk.frame_id).collect();
+            Ok((obedient(system, context), ids))
+        }
+        fn answer_context_budget(&self) -> Option<u32> {
+            Some(self.ctx)
+        }
+    }
+
+    /// Codex on #200: both values are allowed, and together they leave no room for a capture.
+    #[tokio::test]
+    async fn a_context_without_room_for_a_capture_names_the_setting() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        frame(&store, 1, 0, "Code", "editing the parser").await;
+        for (ctx, reply_budget, fits) in
+            [(1_024, 384, false), (512, 256, false), (8_192, 2_048, true)]
+        {
+            let small = std::sync::Arc::new(SmallContext {
+                ctx,
+                calls: Default::default(),
+            });
+            let provider = small.clone();
+            let config = ReportConfig {
+                reply_budget,
+                ..cfg()
+            };
+            let done = service(&store, config, || async {
+                Ok(provider as std::sync::Arc<dyn AnswerProvider>)
+            })
+            .await;
+            assert_eq!(done.is_ok(), fits, "{ctx}");
+            if let Err(error) = done {
+                assert_eq!(error.code, "INVALID_CONFIG", "a retry cannot help");
+                assert!(
+                    error.message.contains("sidecar.ctx_size"),
+                    "{}",
+                    error.message
+                );
+                assert_eq!(small.calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+            }
+        }
+    }
+
+    /// A week fails the same way, unless code already has a line for one of its days: then it is
+    /// written, and the captures nobody read make it PARTIAL.
+    #[tokio::test]
+    async fn a_week_without_room_is_written_only_with_a_line_from_code() {
+        use crate::reports::tests::{seed_window, week, week_bounds, week_dates, weekly_run};
+        for locked_day in [None, Some(2)] {
+            let store = SqliteStore::open_in_memory().unwrap();
+            let (start, end) = week_bounds();
+            for (day, date) in week_dates().iter().enumerate() {
+                let from = start + day as i64 * 86_400_000;
+                let locked = locked_day == Some(day);
+                let app = if locked { "LockApp" } else { "Code" };
+                let frames = seed_window(&store, from + 1_000, 2, app).await;
+                let (ids, outcome) = if locked {
+                    (Vec::new(), traits::ReportOutcome::NoData)
+                } else {
+                    (frames, traits::ReportOutcome::Ok)
+                };
+                let id = format!("daily-{date}");
+                let run = weekly_run(&id, from, from + 86_400_000, date, ids, false, outcome);
+                store.create_report_run(run).await.unwrap();
+            }
+            let small = std::sync::Arc::new(SmallContext {
+                ctx: 512,
+                calls: Default::default(),
+            });
+            let done = week(&store, small.clone(), start, end).await;
+            if locked_day.is_some() {
+                let done = done.unwrap();
+                assert!(done.output.truncated, "the unread days are a loss");
+                assert!(done.output.markdown.contains("(daily run daily-"));
+            } else {
+                assert_eq!(done.err().unwrap().code, "INVALID_CONFIG");
+                assert_eq!(small.calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+            }
+        }
     }
 
     #[tokio::test]
@@ -1294,5 +1513,305 @@ mod tests {
             selected.iter().all(|groups| groups.len() == 2),
             "2 * 31 fit"
         );
+    }
+
+    async fn recall(
+        store: &SqliteStore,
+        answer: &dyn AnswerProvider,
+        prompt: Option<&str>,
+        minutes: i64,
+        cfg: ReportConfig,
+    ) -> ReportOutput {
+        generate_report(
+            store,
+            answer,
+            ReportRange::Custom,
+            0,
+            minutes * 60_000,
+            prompt,
+            None,
+            cfg,
+            None,
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn recall_uncited_follows_the_shown_frames() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let mut id = 0;
+        for minute in 0..3 {
+            id = frame(&store, minute, 0, "Code", "editing the parser").await;
+        }
+        for (reply, uncited) in [
+            (format!("Worked on it [frame {id}]."), false),
+            (format!("Worked on it [frame {id} | Code: x]."), false),
+            ("Worked on it [frame 999].".to_string(), true),
+            ("No activity.".to_string(), true),
+        ] {
+            for min_frames in [20, 0] {
+                let r = reply.clone();
+                let model = Model::new(move |_: &str, _: &[RetrievedChunk]| r.clone());
+                let out = recall(
+                    &store,
+                    &model,
+                    None,
+                    60,
+                    ReportConfig {
+                        map_reduce_min_frames: min_frames,
+                        ..cfg()
+                    },
+                )
+                .await;
+                assert_eq!(out.no_cited_line, uncited, "{reply}");
+                assert!(!out.truncated);
+                assert!(out.markdown.ends_with(&reply));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn focus_prompt_labels() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let here = frame_with(
+            &store,
+            1,
+            0,
+            "Code",
+            "quarterly planning sheet",
+            Some(TextRole::Content),
+        )
+        .await;
+        let side = frame_with(
+            &store,
+            1,
+            1,
+            "Code",
+            "quarterly planning notes",
+            Some(TextRole::Unknown),
+        )
+        .await;
+        let model = Model::new(|_: &str, _: &[RetrievedChunk]| "x".to_string());
+        recall(&store, &model, Some("quarterly planning"), 60, cfg()).await;
+        let seen = model
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, p)| p.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            seen.contains(&format!("[frame {here} | Code: Code window]")),
+            "{seen}"
+        );
+        assert!(
+            seen.contains(&format!("[frame {side} | another screen]")),
+            "{seen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn later_passes_read_notes_never_numbered_as_frames() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        for day in 0..3 {
+            for minute in 0..4 {
+                frame(&store, day * 1_440 + minute, 0, "Code", "some work").await;
+            }
+        }
+        for app in 0..3 {
+            for minute in 0..4 {
+                frame(
+                    &store,
+                    100 + app * 10 + minute,
+                    0,
+                    &format!("app{app}"),
+                    "some work",
+                )
+                .await;
+            }
+        }
+        let model = Model::new(obedient);
+        memory(&store, &model, 3 * 1_440).await.unwrap();
+        let passes = model.prompts(ACTIVITY_SYSTEM_PROMPT);
+        assert!(!passes.is_empty());
+        for p in &passes {
+            assert!(p.contains("Notes:"));
+            assert!(!p.contains("[frame 0]"), "{p}");
+            assert!(p.contains("[frame 1]"));
+        }
+        let model =
+            Model::new(|_: &str, c: &[RetrievedChunk]| format!("did it [frame {}]", c[0].frame_id));
+        recall(
+            &store,
+            &model,
+            None,
+            3 * 1_440,
+            ReportConfig {
+                map_reduce_min_frames: 0,
+                ..cfg()
+            },
+        )
+        .await;
+        let seen = model.seen.lock().unwrap();
+        assert!(seen.len() > 3);
+        let last = &seen.last().unwrap().1;
+        assert!(last.contains("Notes:"), "{last}");
+        assert!(!last.contains("[frame 0]"), "{last}");
+    }
+
+    #[tokio::test]
+    async fn times_use_the_saved_zone() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        for minute in 0..5 {
+            frame(&store, minute, 0, "Code", "editing the parser").await;
+        }
+        let model = Model::new(obedient);
+        // Kolkata is UTC+05:30: neither UTC nor a likely zone of the machine that runs the test.
+        let out = generate_report(
+            &store,
+            &model,
+            ReportRange::MemoryDaily,
+            0,
+            3_600_000,
+            None,
+            Some("Asia/Kolkata"),
+            cfg(),
+            None,
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+        assert!(
+            out.markdown.contains("| 05:30 | 05:34 |"),
+            "{}",
+            out.markdown
+        );
+        assert!(
+            out.markdown.contains("- 05:30: note [frame 1]"),
+            "{}",
+            out.markdown
+        );
+        let notes = Model::new(obedient);
+        for app in 0..2 {
+            for minute in 0..4 {
+                frame(
+                    &store,
+                    10 + app * 10 + minute,
+                    0,
+                    &format!("app{app}"),
+                    "some work",
+                )
+                .await;
+            }
+        }
+        generate_report(
+            &store,
+            &notes,
+            ReportRange::MemoryDaily,
+            0,
+            3_600_000,
+            None,
+            Some("Asia/Kolkata"),
+            cfg(),
+            None,
+            &AtomicBool::new(false),
+        )
+        .await
+        .unwrap();
+        assert!(notes.prompts(ACTIVITY_SYSTEM_PROMPT)[0]
+            .contains("1970-01-01 05:30 to 1970-01-01 06:30 local time"));
+    }
+
+    #[tokio::test]
+    async fn lowercase_kind_leaks_quote_into_activity() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let id = frame(&store, 5, 0, "Code", "We will ship the release on Friday").await;
+        let model = Model::new(move |system: &str, _: &[RetrievedChunk]| {
+            if system == NOTES_SYSTEM_PROMPT {
+                format!("Decision [frame {id}] Ship it | \"ship the release on Friday\"")
+            } else {
+                "1 DECISION".into()
+            }
+        });
+        let output = memory(&store, &model, 60).await.unwrap();
+        let (activity, _) = output.markdown.split_once(REPORT_ITEMS_HEADING).unwrap();
+        assert!(
+            !activity.contains("ship the release on Friday"),
+            "{activity}"
+        );
+    }
+
+    #[tokio::test]
+    async fn items_without_activity_are_partial_and_a_blank_selection_is_not_a_loss() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        for minute in 0..5 {
+            frame(
+                &store,
+                minute,
+                0,
+                "Code",
+                "we will ship the release on Friday",
+            )
+            .await;
+        }
+        let item = |context: &[RetrievedChunk]| {
+            format!(
+                "DECISION [frame {}] Ship it | \"ship the release on Friday\"",
+                context[0].frame_id
+            )
+        };
+        let only_item = Model::new(move |system: &str, context: &[RetrievedChunk]| {
+            if system == NOTES_SYSTEM_PROMPT {
+                item(context)
+            } else {
+                String::new()
+            }
+        });
+        let output = memory(&store, &only_item, 60).await.unwrap();
+        assert!(
+            output
+                .markdown
+                .contains("Ship it (\"ship the release on Friday\") [frame "),
+            "{}",
+            output.markdown
+        );
+        assert!(output.no_cited_line, "an item is not activity");
+        assert!(
+            !output.truncated && output.blank_passes == 0,
+            "the blank selection pass lost nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn removed_activity_bullets_reach_the_saved_count() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        for app in 0..2 {
+            for minute in 0..4 {
+                frame(
+                    &store,
+                    app * 10 + minute,
+                    0,
+                    &format!("app{app}"),
+                    "some work",
+                )
+                .await;
+            }
+        }
+        let model = Model::new(|system: &str, context: &[RetrievedChunk]| {
+            let reply = obedient(system, context);
+            if system == ACTIVITY_SYSTEM_PROMPT {
+                format!("{reply}\n- invented")
+            } else {
+                reply
+            }
+        });
+        let output = memory(&store, &model, 60).await.unwrap();
+        assert_eq!(output.items_removed, 1);
+        assert!(output
+            .markdown
+            .ends_with("1 line was removed because its source could not be checked."));
     }
 }

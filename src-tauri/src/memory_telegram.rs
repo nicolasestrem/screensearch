@@ -119,8 +119,13 @@ fn names_heading(line: &str, heading: &str) -> bool {
         .eq_ignore_ascii_case(heading)
 }
 
+/// Rows of the computed table a digest sends (`03 §8d`). The saved table is sorted by time, so
+/// these are the longest ones; more would push the follow-ups out of the message.
+const DIGEST_TIME_ROWS: usize = 5;
+
 /// The saved report as the digest may carry it (`03 §8d`): the computed section as plain
-/// lines and no item quote. A report without those two sections comes out unchanged.
+/// lines, cut to its first rows, and no item quote. A report without those two sections comes
+/// out unchanged.
 /// Runs on the raw markdown, before masking, so a mask can never damage a quote's bounds.
 fn digest_body(markdown: &str, daily_run_ids: &[String]) -> String {
     let lines: Vec<&str> = markdown.lines().collect();
@@ -139,7 +144,7 @@ fn digest_body(markdown: &str, daily_run_ids: &[String]) -> String {
     }
     let mut out: Vec<String> = Vec::new();
     let mut table_rows = None;
-    for line in report {
+    for (at, line) in report.iter().enumerate() {
         if names_heading(line, REPORT_TIME_HEADING) {
             table_rows = Some(0usize);
         } else if heading_title(line).is_some() {
@@ -149,8 +154,15 @@ fn digest_body(markdown: &str, daily_run_ids: &[String]) -> String {
             Some(rows) if line.trim_start().starts_with('|') => {
                 *rows += 1;
                 // The first two table lines are the column names and their separator.
-                if *rows > 2 {
-                    out.push(time_line(line));
+                match rows.saturating_sub(2) {
+                    0 => {}
+                    row if row <= DIGEST_TIME_ROWS => out.push(time_line(line)),
+                    row if row == DIGEST_TIME_ROWS + 1 => {
+                        let rest = report[at..].iter();
+                        let more = rest.take_while(|l| l.trim_start().starts_with('|')).count();
+                        out.push(format!("and {more} more in the saved report"));
+                    }
+                    _ => {}
                 }
             }
             _ => out.push(without_quoted_text(line)),
@@ -995,6 +1007,78 @@ mod tests {
         let body = cited_body("").replace("| 20 min | 10:00 | 10:30 |", "| 20 min |");
         let digest = body_of(&saved_run(body));
         assert!(digest.contains("Browser, a | b *c*, 20 min\n"), "{digest}");
+    }
+
+    /// [`cited_body`] with `rows` table rows, `Window 1` first, and `after` behind the table.
+    fn body_with_rows(rows: usize, after: &str, items: &str) -> String {
+        let table: String = (1..=rows)
+            .map(|n| format!("| App | Window {n} | 9 min | 09:00 | 11:00 |\n"))
+            .collect();
+        let body = cited_body(items);
+        let (start, rest) = body.split_once("| Code |").unwrap();
+        let (_, end) = rest.split_once("\n\n").unwrap();
+        format!("{start}{table}{after}\n{end}")
+    }
+
+    #[test]
+    fn only_the_five_longest_table_rows_are_sent() {
+        let sent = |n: usize| format!("App, Window {n}: 9 min (09:00 to 11:00)\n");
+        let five: String = (1..=5).map(sent).collect();
+        for (rows, more) in [
+            (5, ""),
+            (6, "and 1 more in the saved report\n"),
+            (89, "and 84 more in the saved report\n"),
+        ] {
+            let body = body_with_rows(rows, "", "");
+            for run in [saved_run(body.clone()), weekly_saved_run(body.clone())] {
+                let digest = body_of(&run);
+                assert!(
+                    digest.contains(&format!("\n\n{five}{more}\n## Activity")),
+                    "{digest}"
+                );
+                assert_eq!(digest.contains("more in the saved report"), rows > 5);
+            }
+        }
+        // The table may be the last thing in the report.
+        let body = body_with_rows(6, "", "");
+        let (table_only, _) = body.split_once("\n\n## Activity").unwrap();
+        let digest = body_of(&saved_run(table_only.into()));
+        assert!(
+            digest.ends_with(&format!("{five}and 1 more in the saved report")),
+            "{digest}"
+        );
+    }
+
+    #[test]
+    fn a_long_time_table_leaves_room_for_the_follow_ups() {
+        let item = "- 10:05: Keep the old format (\"SCREEN one\") [frame 120]";
+        let body = body_with_rows(400, "", item);
+        for run in [saved_run(body.clone()), weekly_saved_run(body)] {
+            let digest = body_of(&run);
+            assert!(
+                digest.ends_with("- 10:05: Keep the old format [frame 120]"),
+                "{digest}"
+            );
+            assert!(!digest.contains("Digest shortened"));
+        }
+    }
+
+    /// `03 §8e`: a week counts its short rows in one sentence behind the table. It says
+    /// something else than the rows this digest leaves out, so both are sent.
+    #[test]
+    fn the_sentence_about_folded_rows_follows_the_rows_left_out() {
+        let folded = "41 rows under 5 min are not listed; together about 38 min.";
+        for (rows, before) in [
+            (3, "App, Window 3: 9 min (09:00 to 11:00)"),
+            (7, "and 2 more in the saved report"),
+        ] {
+            let body = body_with_rows(rows, &format!("\n{folded}\n"), "");
+            let digest = body_of(&weekly_saved_run(body));
+            assert!(
+                digest.contains(&format!("{before}\n\n{folded}\n\n## Activity")),
+                "{digest}"
+            );
+        }
     }
 
     /// A window title can quote the screen like any other line; the row keeps its times.
