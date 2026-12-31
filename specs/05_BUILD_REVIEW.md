@@ -46,8 +46,10 @@ on these weeks. Reading 10,000 insights took 239 ms in a debug build; the copy h
 
 **Not run:** no report was written by a real model with this change, and no digest was sent to Telegram.
 
-**CI tests of `crates/store`** (`07`): the changed allocator file passed 20 of 20 local runs. The failure itself was
-never reproduced here, so only GitHub can show that it is gone.
+**CI tests of `crates/store`** (`07`): the changed allocator file passed 20 of 20 local runs. With the database
+locked by a second connection for 7 s (temporary test, removed) a plain insert failed with "database is locked" and the
+insert with the retry went through. The CI failure itself was never reproduced here, so only GitHub can show that it is
+gone.
 
 ### 2026-12-30 - Report quality arc, Part 1: build and verification (`06` #173-#176, A167)
 
