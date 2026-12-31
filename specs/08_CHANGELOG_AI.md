@@ -8,6 +8,12 @@ those archives are frozen and this live file carries only the current arc.
 
 ## Current arc
 
+### 2026-12-31 - Two contradictions in `03` corrected (`06` #181, #182)
+
+Text only, after the maintainer's ruling. `03 §7f.6` now says that `daily_run_ids` is no part of a public
+response; `03 §8c` names the headings that reports have today. Both follow the code, which is unchanged. The unset
+`synchronous` of the store stays as it is (`07`). Branch `spec-saved-report-fields`.
+
 ### 2026-12-31 - Report quality arc, leftovers of Part 1 (`06` #177-#180)
 
 A window whose text-bearing captures are all left out ends NO_DATA before a model is acquired

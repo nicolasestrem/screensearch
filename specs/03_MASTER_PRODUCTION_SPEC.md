@@ -1358,9 +1358,10 @@ No path, app name, title or text in any health field.
   Unknown/unallowlisted errors project as null, not private diagnostic text.
 - `ReportPage { items: Vec<ReportSummary>, next_cursor: Option<String> }` with explicit terminal
   null. `ReportDetail` contains all ReportSummary fields plus `result: Option<SavedReport>`.
-  The §8c SavedReport fields are the complete public saved-result shape: markdown, model,
-  frame_ids, session_ids, cited_frame_ids, frames_sampled, frames_summarized, periods_total,
-  periods_covered, passes, truncated. PARTIAL and `truncated` follow the `§8c` Coverage outcome;
+  The §8c SavedReport fields except `daily_run_ids` are the complete public saved-result shape:
+  markdown, model, frame_ids, session_ids, cited_frame_ids, frames_sampled, frames_summarized,
+  periods_total, periods_covered, passes, truncated. `daily_run_ids` is never part of an
+  HTTP or MCP response (amended 2026-12, `06` #181). PARTIAL and `truncated` follow the `§8c` Coverage outcome;
   stored values are never recomputed. Preserve immutable saved values, full distinct summarized
   IDs and generation-time session provenance. **Resolved visibility rule (§7f.10, Nico GO):**
   `result` is `Some` for any valid persisted `SavedReport` regardless of the run's current
@@ -2364,9 +2365,11 @@ strings; `window_start`, `window_end` RFC3339 UTC strings; `model` nullable stri
 `frames_sampled`, `frames_summarized`, `periods_total`, `periods_covered` integers;
 `truncated` boolean; `frame_ids`, `session_ids` integer arrays. Full frame-ID count equals
 frames_summarized; NO_DATA uses empty arrays and null model. Encode scalar strings as JSON-compatible YAML scalars; typed roundtrip tests required.
-Body headings cover activity, explicitly evidenced decisions, open questions and next steps;
-tentative screen text is never promoted into a commitment. Existing manual report prose stays
-compatible; the daily-memory output framing uses the actual dated window, never hardcoded today.
+Body headings of a report with activity (amended 2026-12, `06` #182): the computed time section,
+when there is one, then `Activity` and `Possible decisions and follow-ups` ("Cited lines" below).
+Reports saved before that rule keep their headings. Tentative screen text is never promoted into a
+commitment. On-demand Recall reports keep their free prose, without fixed headings. The
+daily-memory output framing uses the actual dated window, never hardcoded today.
 
 **Cited lines (amended 2026-12, `06` #173).** A durable report is written in two steps. The model takes short notes per
 window; from the notes it writes the activity bullets. A long window writes its Activity in
@@ -2377,7 +2380,8 @@ the written bullets leave out keeps its first note, and so does an active period
 speaks for. When a window gave no note that cites one of its captures, its uncited lines count as
 removed. Code writes the headings; the model writes only
 the lines under them. A report written by the built-in model has one item list, headed "Possible
-decisions and follow-ups", in place of the three item headings. It holds at most 10 lines. Every
+decisions and follow-ups", in place of the three item headings of older reports (`Explicitly
+evidenced decisions`, `Open questions`, `Next steps`). It holds at most 10 lines. Every
 line carries the cited frame's local time and a short exact quote, and code checks that the quote
 stands in the cited frame's stored text (letters and digits only, case ignored; at least 15 of
 them). A line that ends in an item quote but is no valid item is removed, never read as activity. An item that

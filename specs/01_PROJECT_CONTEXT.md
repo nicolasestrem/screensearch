@@ -135,7 +135,8 @@ for self-contained contracts and source-inspected inventory.
   **18 module crates** plus `src-tauri` (the Tauri composition root) and a React/TS UI.
 
 - **Merged on `main`, unreleased:** the report repair (`06` #173–#176; PR #200, `fc3fdcf`, 2026-12-30;
-  `03 §8b`/`§8c`/`§8e`).
+  `03 §8b`/`§8c`/`§8e`) and its leftovers (`06` #177–#180; PR #202, `057dd67`, 2026-12-31;
+  `03 §8b` to `§8e`).
 
 - **v0.4.8 (2026-12-07), a fix release:** dev builds never touch the Windows launch-at-login
   entry, and a release build re-points it at itself on launch (`06` #170, PR #192, `262a8bf`; `03 §7d`).
