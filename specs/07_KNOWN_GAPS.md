@@ -538,14 +538,14 @@ installation.
   Status: open. On a busy day the prototype cut 78 and 82 notes to fit one final pass (`06` A167).
   The change that should prevent it has not been tried on a real day.
 - **A window with nothing but left-out captures fails instead of saying so.** Owner: agent. Status:
-  decided 2026-12-30, built in this PR. When every capture was the lock screen, the Windows shell or had no
+  decided 2026-12-30, built in PR #202. When every capture was the lock screen, the Windows shell or had no
   app, the run ended FAILED (`GENERATION_FAILED`), and a day that failed this way made its week PARTIAL.
   Maintainer's ruling: such a window says "nothing to report". It now ends NO_DATA and does not make its
   week PARTIAL (`06` #177; `03 §8c`, `§8e`).
 - **A week with pruned days can read "0 frames sampled, 14 summarized".** Owner: maintainer. Status: open.
   `03 §8c` makes the count equal to the full frame-id list, which also holds the frames that pruned
   days recorded. Correct by that rule, confusing to read.
-- **The insights read stops at 1,000 rows before the date filter.** Owner: agent. Status: fixed in this PR.
+- **The insights read stops at 1,000 rows before the date filter.** Owner: agent. Status: fixed in PR #202.
   With more rows than that, an insight that belongs to the window could be missed. The limit now counts
   after the date filter. The read before it is bounded at 10,000 rows, because it shares the connection
   capture writes through.
@@ -553,17 +553,17 @@ installation.
   on screen, not that the model read it right: in a hand check 3 of 43 items were wrong about who decided or
   whether a step was done, and 13 were noise (`05`). A larger model (Part 2) is the planned answer.
 - **A long time table pushes the follow-ups out of the Telegram digest.** Owner: maintainer. Status: decided
-  2026-12-31, built in this PR (`06` #179). The computed section comes first and could fill the digest's length
+  2026-12-31, built in PR #202 (`06` #179). The computed section comes first and could fill the digest's length
   bound: on real reports the longest day and the week sent no item. The digest now sends the five rows with
   the most time and says how many more the saved report lists (`03 §8d`).
 - **The ellipsis rule of the Telegram digest.** Owner: maintainer. Status: decided 2026-12-30, the maintainer
   keeps the rule; built in PR #200. Quoted text of 15 letters or digits or more in any line other than an item is sent as an ellipsis
   (`03 §8d`). A167 covers item quotes only; the rule was added because the model can quote the screen in
   an activity line too.
-- **The time table of a week is long.** Owner: maintainer. Status: decided 2026-12-31, built in this
-  PR (`06` #180). A real week gave 89 rows, many of them "other windows" rows under one minute, because an app
+- **The time table of a week is long.** Owner: maintainer. Status: decided 2026-12-31, built in PR
+  #202 (`06` #180). A real week gave 89 rows, many of them "other windows" rows under one minute, because an app
   above the limit always gets that row. Rows under 5 minutes are now summed in one line (`03 §8e`).
-- **Rules of the cited engine that no test would miss.** Owner: agent. Status: tests added in this PR. Breaking
+- **Rules of the cited engine that no test would miss.** Owner: agent. Status: tests added in PR #202. Breaking
   the insight date rule per kind, the note labels of later passes, the saved time zone, the focus-prompt
   labels, the pass-ceiling mark or the weekly evidence limit failed no kernel test, and no test fed real
   engine output through the digest and promotion.
@@ -582,13 +582,13 @@ installation.
   `text_spans.role` has no index and a schema change is outside this arc; long ranges are read in slices.
 - **The one-day baseline is one day on one PC.** Owner: maintainer. Status: open. One empty report in 50
   runs shows that the fault exists; it is not a reliable failure rate for other days.
-- **A very small model context fails even a tiny report.** Owner: agent. Status: fixed in this PR by a clear
+- **A very small model context fails even a tiny report.** Owner: agent. Status: fixed in PR #202 by a clear
   message. Codex's last comment on PR #200, confirmed: with `sidecar.ctx_size = 1024` and
   `reports.reply_budget = 384` no capture fits beside the prompt and the reply. It also happens with 512
   and 256. The run now ends `INVALID_CONFIG` and names both settings (`06` #178; `03 §8c`); the
   prompt is left as it is. The default settings are not affected.
 - **Two timing tests of `crates/store` failed in the Windows CI.** Owner: agent. Status: tests changed in
-  this PR, cause inferred. On 2026-12-30 run 52819529496 failed in
+  PR #202, cause inferred. On 2026-12-30 run 52819529496 failed in
   `capture_waits_at_most_one_bounded_background_write` (561.7 ms against 500 ms) and run 52822328762 in
   `concurrent_handles_allocate_unique_increasing_ids` ("database is locked"). In the second run five tests
   on separate database files stood still for about 5.5 s at once, which points to the runner's disk. Neither
@@ -597,6 +597,7 @@ installation.
   approval 2026-12-31) and still demands the ids 1 to 80, each once and rising. A test added in PR #200 no
   longer flushes 1,201 inserts beside the capture test, whose limit is unchanged; a long stall of the runner
   could still fail that one.
-- **The store never sets `synchronous`.** Owner: maintainer. Status: open, no change proposed yet. SQLite's
+- **The store never sets `synchronous`.** Owner: maintainer. Status: left as it is (maintainer's ruling
+  2026-12-31); look at it again if delayed captures are noticed. SQLite's
   default (FULL) flushes the disk at every commit, so one slow flush can hold a capture longer than the
   250 ms bound of a background write. `03` does not name the setting.
